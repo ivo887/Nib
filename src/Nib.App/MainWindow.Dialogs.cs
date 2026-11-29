@@ -16,111 +16,98 @@ namespace Nib.App;
 /// <summary>The overflow menu and the few dialogs (page setup, settings). Everything rarely used lives here, not on the toolbar.</summary>
 public sealed partial class MainWindow
 {
+    private bool _dialogOpen;
+
+    /// <summary>
+    /// The only way Nib shows a ContentDialog. WinUI allows one open dialog per window: a second ShowAsync (double-clicking
+    /// the gear, a menu command fired while a rename box is up) threw "Only a single ContentDialog can be open at any time"
+    /// and surfaced it as a "That didn't work" toast. A second request is now simply ignored (returns None, i.e. cancelled).
+    /// </summary>
+    private async Task<ContentDialogResult> ShowDialogAsync(ContentDialog content)
+    {
+        if (_dialogOpen) return ContentDialogResult.None;
+        _dialogOpen = true;
+        try { return await content.ShowAsync(); }
+        finally { _dialogOpen = false; }
+    }
+
+    /// <summary>
+    /// The toolbar's "…" menu. An action menu, so every top-level command has an icon; shortcuts come from the live key
+    /// map (MenuKit); groups run from most to least frequent, with Settings last.
+    /// </summary>
     private void BuildOverflowMenu()
     {
         var m = _toolbar.Overflow;
         m.Items.Clear();
 
-        // Page: how the page looks and how you move around it.
-        var page = Sub(m, "Page", "");
-        Item(page, "Page setup…", "", () => _ = PageSetupAsync());
-        Item(page, "Insert space", "", () => SelectTool(ToolKind.InsertSpace));
-        _snapMenuItem = new ToggleMenuFlyoutItem { Text = "Snap to shapes and lines", IsChecked = Settings.ShapeSnap };
-        _snapMenuItem.Click += (_, _) => { SetShapeSnap(_snapMenuItem.IsChecked); BuildToolbarControls(); };
-        page.Items.Add(_snapMenuItem);
-        m.Opening += (_, _) => _snapMenuItem.IsChecked = Settings.ShapeSnap;
-        var zoom = Sub(page, "Zoom", "");
-        FillZoom(zoom);
+        MenuKit.Item(m, "Quick switch…", "\uE721", () => OpenCommandPalette(PaletteTab.All), "QuickSwitch");
+        MenuKit.Item(m, "New page", "\uE710", () => Run(NewPageAsync(0)), "NewPage");
+        MenuKit.Separator(m);
 
-        // Text: paragraph styles and tags.
-        var text = Sub(m, "Text and tags", "");
-        var para = Sub(text, "Paragraph style", null);
-        Item(para, "Normal", null, () => _editor?.SetParagraphKind(ParagraphKind.Normal));
-        Item(para, "Heading 1", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading1));
-        Item(para, "Heading 2", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading2));
-        Item(para, "Heading 3", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading3));
-        Item(para, "Bulleted list", null, () => _editor?.SetParagraphKind(ParagraphKind.Bullet));
-        Item(para, "Numbered list", null, () => _editor?.SetParagraphKind(ParagraphKind.Numbered));
-        var tags = Sub(text, "Tag", "");
+        MenuKit.Item(m, "Insert space", "\uE75B", () => SelectTool(ToolKind.InsertSpace));
+        var text = MenuKit.Sub(m, "Text & tags", "\uE8D2");
+        var para = MenuKit.Sub(text, "Paragraph style");
+        MenuKit.Item(para, "Normal", null, () => _editor?.SetParagraphKind(ParagraphKind.Normal));
+        MenuKit.Item(para, "Heading 1", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading1));
+        MenuKit.Item(para, "Heading 2", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading2));
+        MenuKit.Item(para, "Heading 3", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading3));
+        MenuKit.Separator(para);
+        MenuKit.Item(para, "Bulleted list", null, () => _editor?.SetParagraphKind(ParagraphKind.Bullet));
+        MenuKit.Item(para, "Numbered list", null, () => _editor?.SetParagraphKind(ParagraphKind.Numbered));
+        var tags = MenuKit.Sub(text, "Tag");
         foreach (var t in TagDefinition.BuiltIn)
         {
             int shortcut = t.Shortcut;
-            Item(tags, $"{t.Name}	Ctrl+{shortcut}", null, () => ApplyTagShortcut(shortcut));
+            MenuKit.Item(tags, t.Name, null, () => ApplyTagShortcut(shortcut), "Tag" + shortcut);
         }
-        Item(tags, "Tag summary", null, () => _ = ShowTagSummaryAsync());
+        MenuKit.Separator(tags);
+        MenuKit.Item(tags, "Tag summary", null, () => OpenCommandPalette(PaletteTab.Tags));
+        MenuKit.Separator(m);
 
-        // Export.
-        var export = Sub(m, "Export PDF", "");
-        FillExport(export);
-
-        // View: where things sit on screen.
-        var view = Sub(m, "View", "");
-        Item(view, "Focus mode (F11)", "", ToggleFocusMode);
-        Item(view, "Notebooks sidebar", "", ToggleSidebar);
-        var dock = Sub(view, "Toolbar position", "");
+        MenuKit.Item(m, "Page setup…", "\uE7C3", () => Run(PageSetupAsync()));
+        var dock = MenuKit.Sub(m, "Toolbar position", "\uE8A0");
         foreach (var side in new[] { DockSide.Top, DockSide.Bottom, DockSide.Left, DockSide.Right })
         {
             var s = side;
-            Item(dock, s.ToString(), null, () => { ApplyDock(s); _lastEffectiveDock = (DockSide)255; ApplyResponsiveLayout(); _settings.SaveSoon(); });
+            MenuKit.Radio(dock, s.ToString(), "OverflowToolbarDock", Settings.ToolbarDock == s,
+                () => { ApplyDock(s, animate: true); _lastEffectiveDock = s; _settings.SaveSoon(); });
         }
-        Item(view, "Customize toolbar…", "", () => _ = SettingsDialogAsync("Toolbar"));
+        MenuKit.Separator(dock);
+        MenuKit.Item(dock, "Customize toolbar…", null, () => Run(SettingsDialogAsync("Workspace")));
+        FillExport(MenuKit.Sub(m, "Export", "\uEA90"));
+        MenuKit.Item(m, "Focus mode", "\uE740", ToggleFocusMode, "FullPage");
+        MenuKit.Separator(m);
 
-        m.Items.Add(new MenuFlyoutSeparator());
-        Item(m, "Settings…", "", () => _ = SettingsDialogAsync());
-    }
-
-    private ToggleMenuFlyoutItem _snapMenuItem = new();
-
-    private static MenuFlyoutSubItem Sub(object parent, string text, string? glyph)
-    {
-        var sub = new MenuFlyoutSubItem { Text = text };
-        if (glyph is not null) sub.Icon = new FontIcon { Glyph = glyph };
-        if (parent is MenuFlyout f) f.Items.Add(sub);
-        else if (parent is MenuFlyoutSubItem s) s.Items.Add(sub);
-        return sub;
+        MenuKit.Item(m, "Settings…", "\uE713", () => Run(SettingsDialogAsync()));
     }
 
     private void FillZoom(object parent)
     {
-        Item(parent, "Page width", null, () => _engine?.ZoomPreset(ZoomPreset.PageWidth));
-        Item(parent, "100%", null, () => _engine?.ZoomPreset(ZoomPreset.Actual));
-        Item(parent, "Fit page", null, () => _engine?.ZoomPreset(ZoomPreset.FitPage));
-        Item(parent, "Zoom in", null, () => _engine?.ZoomBy(1.25f));
-        Item(parent, "Zoom out", null, () => _engine?.ZoomBy(0.8f));
+        MenuKit.Item(parent, "Zoom in", null, () => _engine?.ZoomBy(1.25f), "ZoomIn");
+        MenuKit.Item(parent, "Zoom out", null, () => _engine?.ZoomBy(0.8f), "ZoomOut");
+        MenuKit.Separator(parent);
+        MenuKit.Item(parent, "Actual size", null, () => _engine?.ZoomPreset(ZoomPreset.Actual), "Zoom100");
+        MenuKit.Item(parent, "Page width", null, () => _engine?.ZoomPreset(ZoomPreset.PageWidth));
+        MenuKit.Item(parent, "Whole page", null, () => _engine?.ZoomPreset(ZoomPreset.FitPage));
     }
 
     private void FillExport(object parent)
     {
-        Item(parent, "This page", null, () => _ = ExportPageAsync());
-        Item(parent, "This section", null, () => { if (_section is not null) _ = SectionCommandAsync(new SectionItem(_section), "export"); });
-        Item(parent, "This notebook", null, () => _ = ExportNotebookAsync());
-
-        void Add(MenuFlyoutItemBase item)
-        {
-            if (parent is MenuFlyout f) f.Items.Add(item);
-            else if (parent is MenuFlyoutSubItem sub) sub.Items.Add(item);
-        }
-        Add(new MenuFlyoutSeparator());
+        MenuKit.Item(parent, "This page", null, () => Run(ExportPageAsync()));
+        MenuKit.Item(parent, "This section", null, () => { if (_section is not null) Run(SectionCommandAsync(_section, "export")); });
+        MenuKit.Item(parent, "This notebook", null, () => Run(ExportNotebookAsync()));
+        MenuKit.Separator(parent);
 
         // The format used by the three commands above (also in Settings → Saving).
-        var format = new MenuFlyoutSubItem { Text = "Format" };
+        var format = MenuKit.Sub(parent, "Format");
         foreach (var (fmt, label) in new[] { (ExportFormat.Pdf, "PDF document"), (ExportFormat.Png, "PNG image"), (ExportFormat.Svg, "SVG drawing") })
         {
             var f = fmt;
-            var radio = new RadioMenuFlyoutItem { Text = label, GroupName = "NibExportFormat", IsChecked = Settings.ExportFormat == f };
-            radio.Click += (_, _) => { Settings.ExportFormat = f; _settings.SaveSoon(); };
-            format.Items.Add(radio);
+            MenuKit.Radio(format, label, "NibExportFormat", Settings.ExportFormat == f, () => { Settings.ExportFormat = f; _settings.SaveSoon(); });
         }
-        Add(format);
-
-        var bg = new ToggleMenuFlyoutItem { Text = "Include page background", IsChecked = Settings.ExportBackground };
-        bg.Click += (_, _) => { Settings.ExportBackground = bg.IsChecked; _settings.SaveSoon(); };
-        Add(bg);
-        Add(new MenuFlyoutSeparator());
-
-        var backup = new MenuFlyoutItem { Text = "Back up all notebooks…", Icon = new FontIcon { Glyph = "\uE74E" } };
-        backup.Click += (_, _) => _ = BackUpAsync();
-        Add(backup);
+        MenuKit.Toggle(parent, "Include page background", Settings.ExportBackground, on => { Settings.ExportBackground = on; _settings.SaveSoon(); });
+        MenuKit.Separator(parent);
+        MenuKit.Item(parent, "Back up all notebooks…", null, () => Run(BackUpAsync()));
     }
 
     /// <summary>Handles the toolbar's command buttons (the ones that are not drawing tools).</summary>
@@ -142,22 +129,13 @@ public sealed partial class MainWindow
                 f.ShowAt(anchor);
                 break;
             }
-            case "page-setup": _ = PageSetupAsync(); break;
+            case "page-setup": Run(PageSetupAsync()); break;
             case "focus": ToggleFocusMode(); break;
-            case "sidebar": ToggleSidebar(); break;
-            case "settings": _ = SettingsDialogAsync(); break;
-            case "nav": ShowNavigator(anchor); break;
+            case "sidebar": ToggleNavigator(fromButton: true); break;
+            case "settings": Run(SettingsDialogAsync()); break;
+            case "nav": OpenCommandPalette(PaletteTab.All); break;
             case "exit-focus": ToggleFocusMode(); break;
         }
-    }
-
-    private static void Item(object parent, string text, string? glyph, Action a)
-    {
-        var mi = new MenuFlyoutItem { Text = text };
-        if (glyph is not null) mi.Icon = new FontIcon { Glyph = glyph };
-        mi.Click += (_, _) => a();
-        if (parent is MenuFlyout f) f.Items.Add(mi);
-        else if (parent is MenuFlyoutSubItem s) s.Items.Add(mi);
     }
 
     // ---------------------------------------------------------------- export
@@ -188,7 +166,7 @@ public sealed partial class MainWindow
         {
             ShowToast("Exporting…");
             var path = await export();
-            if (path is null) { Toast.Visibility = Visibility.Collapsed; return; }
+            if (path is null) { _toastTimer?.Stop(); UiAnimator.HideOverlay(Toast, slideY: 8f, originX: 0.5f, originY: 1f, scaleFromOrigin: true); return; }
             ShowToast("Saved " + System.IO.Path.GetFileName(path.TrimEnd('\\', '/')));
         }
         catch (Exception e)
@@ -205,6 +183,7 @@ public sealed partial class MainWindow
         if (snapshot is null) return;
         var result = await PageSetupDialogAsync(snapshot.Layout, forDefaults: false);
         if (result is not { } r) return;
+        _currentLayout = r.Layout;
         _engine.SetLayout(r.Layout);
         var d = ToDefaults(r.Layout);
         if (r.Scope == 1 && _section is not null)
@@ -212,81 +191,127 @@ public sealed partial class MainWindow
             var sec = _section;
             await _storage!.Write(s => s.SetSectionDefaults(sec.Id, d));
             _section = sec with { Defaults = d };
+            await ReloadTreeAsync();
         }
         else if (r.Scope == 2 && _notebook is not null)
         {
             var nb = _notebook;
             await _storage!.Write(s => s.SetNotebookDefaults(nb.Id, d));
             _notebook = nb with { Defaults = d };
+            await ReloadTreeAsync();
         }
     }
 
     /// <summary>Paper, background and page mode. Scope 0 = this page, 1 = also section default, 2 = also notebook default.</summary>
     private async Task<(PageLayout Layout, int Scope)?> PageSetupDialogAsync(PageLayout current, bool forDefaults)
     {
+        bool dark = Root.ActualTheme == ElementTheme.Dark;
         var bg = current.Background;
-        var panel = new StackPanel { Spacing = 12, MinWidth = 340 };
+        var panel = new StackPanel { Spacing = 10, MinWidth = 430 };
 
-        var kind = new ComboBox { Header = "Background", HorizontalAlignment = HorizontalAlignment.Stretch };
+        Border SectionCard(string title, params UIElement[] items)
+        {
+            var stack = new StackPanel { Spacing = 4 };
+            stack.Children.Add(new TextBlock { Text = title, FontSize = 13.5, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 0, 0, 4) });
+            for (int i = 0; i < items.Length; i++) stack.Children.Add(items[i]);
+            return new Border
+            {
+                Background = DesignTokens.SettingsCardBackground(dark),
+                BorderBrush = DesignTokens.CardBorder(dark),
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(16, 12, 16, 12),
+                Child = stack,
+            };
+        }
+
+        Grid Row(string label, UIElement control)
+        {
+            var g = new Grid { ColumnSpacing = 16, Padding = new Thickness(0, 5, 0, 5) };
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+            g.Children.Add(new TextBlock { Text = label, FontSize = 13.5, VerticalAlignment = VerticalAlignment.Center });
+            if (control is FrameworkElement fe) Grid.SetColumn(fe, 1);
+            g.Children.Add(control);
+            return g;
+        }
+
+        var kind = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
         string[] kinds = { "Blank", "Lined", "Squares", "Dot grid", "Graph paper", "Cornell notes" };
         foreach (var k in kinds) kind.Items.Add(k);
         kind.SelectedIndex = bg.Kind switch
         {
             BackgroundKind.Lined => 1, BackgroundKind.Grid => 2, BackgroundKind.Dots => 3, BackgroundKind.Graph => 4, BackgroundKind.Cornell => 5, _ => 0,
         };
-        panel.Children.Add(kind);
 
-        var rule = new ComboBox { Header = "Line spacing", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var rule = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
         rule.Items.Add("Narrow ruled (¼ in)"); rule.Items.Add("College ruled (9⁄32 in)"); rule.Items.Add("Wide ruled (11⁄32 in)");
         rule.SelectedIndex = bg.Rule switch { LineRule.Narrow => 0, LineRule.Wide => 2, _ => 1 };
-        panel.Children.Add(rule);
 
-        var grid = new NumberBox { Header = "Grid size (mm)", Minimum = 1, Maximum = 50, SmallChange = 1, SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
-            Value = Math.Round(PageUnits.ToMillimeters(bg.Kind is BackgroundKind.Grid or BackgroundKind.Dots or BackgroundKind.Graph ? bg.Spacing : PageUnits.FromMillimeters(5)), 1) };
-        panel.Children.Add(grid);
+        var grid = new NumberBox
+        {
+            Width = 140,
+            Minimum = 1,
+            Maximum = 50,
+            SmallChange = 1,
+            SpinButtonPlacementMode = NumberBoxSpinButtonPlacementMode.Inline,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            Value = Math.Round(PageUnits.ToMillimeters(bg.Kind is BackgroundKind.Grid or BackgroundKind.Dots or BackgroundKind.Graph ? bg.Spacing : PageUnits.FromMillimeters(5)), 1),
+        };
 
-        var lineColor = new ComboBox { Header = "Line color", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var lineColor = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
         (string Name, uint Color)[] lineColors = { ("Blue", 0xFFB9D3EA), ("Gray", 0xFFCFCFD4), ("Green", 0xFFC6E3C8), ("Dark", 0xFF8C8C96) };
         foreach (var lc in lineColors) lineColor.Items.Add(lc.Name);
         lineColor.SelectedIndex = Math.Max(0, Array.FindIndex(lineColors, c => c.Color == bg.LineColor));
-        panel.Children.Add(lineColor);
 
-        var paperColor = new ComboBox { Header = "Paper color", HorizontalAlignment = HorizontalAlignment.Stretch };
+        var paperColor = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
         (string Name, uint Color)[] papers = { ("White", 0xFFFFFFFF), ("Cream", 0xFFFBF6E9), ("Light gray", 0xFFF2F2F4), ("Mint", 0xFFEFF7F1) };
         foreach (var p in papers) paperColor.Items.Add(p.Name);
         paperColor.SelectedIndex = Math.Max(0, Array.FindIndex(papers, c => c.Color == bg.PaperColor));
-        panel.Children.Add(paperColor);
 
-        var margin = new ToggleSwitch { Header = "Margin line", IsOn = bg.MarginLine };
-        panel.Children.Add(margin);
+        var margin = new ToggleSwitch { IsOn = bg.MarginLine, MinWidth = 0, OnContent = "", OffContent = "", HorizontalAlignment = HorizontalAlignment.Right };
 
-        var mode = new ComboBox { Header = "Page", HorizontalAlignment = HorizontalAlignment.Stretch };
+        bool hasCustomPaper = current.Mode == PageMode.Fixed && current.Paper.Name == "Custom";
+        var mode = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
         mode.Items.Add("A4"); mode.Items.Add("A5"); mode.Items.Add("Letter"); mode.Items.Add("Infinite canvas");
-        mode.SelectedIndex = current.Mode == PageMode.Infinite ? 3 : current.Paper.Name switch { "A5" => 1, "Letter" => 2, _ => 0 };
-        panel.Children.Add(mode);
+        if (hasCustomPaper) mode.Items.Add($"Custom ({current.Paper.WidthMm:0.#} × {current.Paper.HeightMm:0.#} mm)");
+        mode.SelectedIndex = current.Mode == PageMode.Infinite ? 3
+            : hasCustomPaper ? 4
+            : current.Paper.Name switch { "A5" => 1, "Letter" => 2, _ => 0 };
 
-        var landscape = new ToggleSwitch { Header = "Landscape", IsOn = current.Landscape };
-        panel.Children.Add(landscape);
+        var landscape = new ToggleSwitch { IsOn = current.Landscape, MinWidth = 0, OnContent = "", OffContent = "", HorizontalAlignment = HorizontalAlignment.Right };
+
+        var modeRow = Row("Page size", mode);
+        var landscapeRow = Row("Landscape orientation", landscape);
+        panel.Children.Add(SectionCard("Paper", modeRow, landscapeRow));
+
+        var kindRow = Row("Background pattern", kind);
+        var ruleRow = Row("Line spacing", rule);
+        var gridRow = Row("Grid size (mm)", grid);
+        var lineColorRow = Row("Line color", lineColor);
+        var paperColorRow = Row("Paper tint", paperColor);
+        var marginRow = Row("Margin line", margin);
+        panel.Children.Add(SectionCard("Pattern & colors", kindRow, ruleRow, gridRow, lineColorRow, paperColorRow, marginRow));
 
         RadioButtons? scope = null;
         if (!forDefaults)
         {
-            scope = new RadioButtons { Header = "Apply to" };
-            scope.Items.Add("This page");
+            scope = new RadioButtons();
+            scope.Items.Add("This page only");
             scope.Items.Add("This page and new pages in this section");
             scope.Items.Add("This page and new pages in this notebook");
             scope.SelectedIndex = 0;
-            panel.Children.Add(scope);
+            panel.Children.Add(SectionCard("Apply to", scope));
         }
 
         void Sync()
         {
             int k = kind.SelectedIndex;
-            rule.Visibility = k is 1 or 5 ? Visibility.Visible : Visibility.Collapsed;
-            grid.Visibility = k is 2 or 3 or 4 ? Visibility.Visible : Visibility.Collapsed;
-            lineColor.Visibility = k == 0 ? Visibility.Collapsed : Visibility.Visible;
-            margin.Visibility = k == 1 ? Visibility.Visible : Visibility.Collapsed;
-            landscape.Visibility = mode.SelectedIndex == 3 ? Visibility.Collapsed : Visibility.Visible;
+            ruleRow.Visibility = k is 1 or 5 ? Visibility.Visible : Visibility.Collapsed;
+            gridRow.Visibility = k is 2 or 3 or 4 ? Visibility.Visible : Visibility.Collapsed;
+            lineColorRow.Visibility = k == 0 ? Visibility.Collapsed : Visibility.Visible;
+            marginRow.Visibility = k == 1 ? Visibility.Visible : Visibility.Collapsed;
+            landscapeRow.Visibility = mode.SelectedIndex == 3 ? Visibility.Collapsed : Visibility.Visible;
         }
         kind.SelectionChanged += (_, _) => Sync();
         mode.SelectionChanged += (_, _) => Sync();
@@ -301,7 +326,9 @@ public sealed partial class MainWindow
             DefaultButton = ContentDialogButton.Primary,
             XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme,
         };
-        if (await dialog.ShowAsync() != ContentDialogResult.Primary) return null;
+        dialog.Resources["ContentDialogMinWidth"] = 480.0;
+        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
+        if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return null;
 
         var rules = new[] { LineRule.Narrow, LineRule.College, LineRule.Wide };
         var r = rules[Math.Clamp(rule.SelectedIndex, 0, 2)];
@@ -322,7 +349,13 @@ public sealed partial class MainWindow
         {
             Background = newBg,
             Mode = mode.SelectedIndex == 3 ? PageMode.Infinite : PageMode.Fixed,
-            Paper = mode.SelectedIndex switch { 1 => PaperSize.A5, 2 => PaperSize.Letter, _ => PaperSize.A4 },
+            Paper = mode.SelectedIndex switch
+            {
+                1 => PaperSize.A5,
+                2 => PaperSize.Letter,
+                4 when hasCustomPaper => current.Paper,
+                _ => PaperSize.A4,
+            },
             Landscape = landscape.IsOn,
         };
         return (layout, scope?.SelectedIndex ?? 0);

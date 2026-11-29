@@ -56,6 +56,7 @@ public sealed record Paragraph
     {
         get
         {
+            if (Runs.Length == 0) return string.Empty;
             if (Runs.Length == 1) return Runs[0].Text;
             var sb = new StringBuilder();
             foreach (var r in Runs) sb.Append(r.Text);
@@ -70,7 +71,9 @@ public sealed record Paragraph
     {
         bool has = TagIds.Contains(tagId);
         if (has == on) return this;
-        return this with { TagIds = on ? TagIds.Add(tagId) : TagIds.Remove(tagId), Checked = on && Checked };
+        var next = on ? TagIds.Add(tagId) : TagIds.Remove(tagId);
+        bool keepChecked = on ? Checked : (Checked && tagId != TagDefinition.ToDo && next.Length > 0);
+        return this with { TagIds = next, Checked = keepChecked };
     }
 }
 
@@ -131,6 +134,7 @@ public sealed class TextContainer : ISpatialItem
 
     /// <summary>Renderer cache (text layout). Ink-thread owned.</summary>
     public object? RenderCache { get; set; }
+    private float _estimatedHeight = -1f;
 
     int ISpatialItem.QueryStamp { get; set; }
 
@@ -143,7 +147,10 @@ public sealed class TextContainer : ISpatialItem
 
     public TextContainer(long id, long z, float x, float y, float width, RichText text, float measuredHeight = 0)
     {
-        Id = id; Z = z; X = x; Y = y; Width = MathF.Max(width, 40f); Text = text; MeasuredHeight = measuredHeight;
+        Id = id; Z = z; X = x; Y = y;
+        Width = float.IsFinite(width) ? MathF.Max(width, 40f) : 40f;
+        Text = text;
+        MeasuredHeight = float.IsFinite(measuredHeight) && measuredHeight > 0f ? measuredHeight : 0f;
     }
 
     /// <summary>Rough height before the renderer has measured the layout.</summary>
@@ -151,15 +158,20 @@ public sealed class TextContainer : ISpatialItem
     {
         get
         {
+            if (_estimatedHeight >= 0f) return _estimatedHeight;
             float h = 0;
-            foreach (var p in Text.Paragraphs)
+            var paras = Text.Paragraphs;
+            for (int i = 0; i < paras.Length; i++)
             {
-                float size = p.Runs.Length > 0 ? p.Runs[0].Style.SizeUnits : TextStyle.Default.SizeUnits;
-                int chars = p.PlainText.Length;
+                var p = paras[i];
+                var runs = p.Runs;
+                float size = runs.Length > 0 ? runs[0].Style.SizeUnits : TextStyle.Default.SizeUnits;
+                int chars = 0;
+                for (int r = 0; r < runs.Length; r++) chars += runs[r].Text.Length;
                 int lines = Math.Max(1, (int)MathF.Ceiling(chars * size * 0.5f / Width));
                 h += lines * size * 1.35f;
             }
-            return MathF.Max(h, 20f);
+            return _estimatedHeight = MathF.Max(h, 20f);
         }
     }
 

@@ -37,12 +37,12 @@ internal static class AppPaths
 }
 
 /// <summary>Command-line switches (used by the performance runner and for development).</summary>
-internal sealed record LaunchOptions(bool PerfMode, string? PerfOut, string? PerfScenario, bool DebugOverlay, string? DataFolder, int WaitForPid = 0)
+internal sealed record LaunchOptions(bool PerfMode, string? PerfOut, string? PerfScenario, bool DebugOverlay, string? DataFolder, int WaitForPid = 0, string? UiCheckOut = null)
 {
     public static LaunchOptions Parse(string[] args)
     {
         bool perf = false, overlay = false;
-        string? perfOut = null, scenario = null, data = null;
+        string? perfOut = null, scenario = null, data = null, uiCheck = null;
         int waitFor = 0;
         for (int i = 1; i < args.Length; i++)
         {
@@ -54,10 +54,11 @@ internal sealed record LaunchOptions(bool PerfMode, string? PerfOut, string? Per
                 case "--overlay": overlay = true; break;
                 case "--data" when i + 1 < args.Length: data = args[++i]; break;
                 case "--wait-for" when i + 1 < args.Length: int.TryParse(args[++i], out waitFor); break;
+                case "--ui-check" when i + 1 < args.Length: uiCheck = args[++i]; break;
             }
         }
         if (data is not null) Environment.SetEnvironmentVariable("NIB_DATA", data);
-        return new LaunchOptions(perf, perfOut, scenario, overlay, data, waitFor);
+        return new LaunchOptions(perf, perfOut, scenario, overlay, data, waitFor, uiCheck);
     }
 }
 
@@ -87,6 +88,7 @@ internal sealed class SettingsStore
     private readonly string _path;
     private Timer? _timer;
     private readonly object _gate = new();
+    private readonly object _ioGate = new();
     public AppSettings Current { get; }
     /// <summary>No settings file existed: Nib is running for the first time on this machine (device defaults apply).</summary>
     public bool IsFirstRun { get; }
@@ -95,8 +97,9 @@ internal sealed class SettingsStore
     {
         _path = path;
         AppSettings? loaded = null;
+        // Access denied happens too (antivirus, Controlled Folder Access, a OneDrive file being synced): start with defaults.
         try { if (File.Exists(path)) loaded = NibJson.DeserializeSettings(File.ReadAllText(path)); }
-        catch (IOException) { }
+        catch (Exception e) when (e is IOException or UnauthorizedAccessException) { CrashLog.Write(e); }
         IsFirstRun = loaded is null && !File.Exists(path);
         Current = loaded ?? new AppSettings();
         if (Current.Pens.Count == 0) Current.Pens.AddRange(Nib.Core.Ink.PenPreset.DefaultFavorites());
@@ -117,7 +120,12 @@ internal sealed class SettingsStore
     /// <summary>Synchronous save (app exit).</summary>
     public void SaveNow()
     {
-        lock (_gate) _pendingJson = NibJson.Serialize(Current);
+        lock (_gate)
+        {
+            _timer?.Dispose();
+            _timer = null;
+            _pendingJson = NibJson.Serialize(Current);
+        }
         WritePending();
     }
 
@@ -125,15 +133,25 @@ internal sealed class SettingsStore
 
     private void WritePending()
     {
-        string? json;
-        lock (_gate) { json = _pendingJson; _pendingJson = null; }
-        if (json is null) return;
-        try
+        lock (_ioGate)
         {
-            string tmp = _path + ".tmp";
-            File.WriteAllText(tmp, json);
-            File.Move(tmp, _path, overwrite: true);
+            string? json;
+            lock (_gate) { json = _pendingJson; _pendingJson = null; }
+            if (json is null) return;
+            try
+            {
+                string tmp = _path + ".tmp";
+                File.WriteAllText(tmp, json);
+                File.Move(tmp, _path, overwrite: true);
+            }
+            catch (Exception e)
+            {
+                // This runs on a timer thread, where an escaping exception ends the app. Windows Defender's Controlled Folder
+                // Access, antivirus or a OneDrive lock can deny the write; the next change tries again. Logged once per session.
+                if (!_writeFailureLogged) { _writeFailureLogged = true; CrashLog.Write(e); }
+            }
         }
-        catch (IOException) { }
     }
+
+    private bool _writeFailureLogged;
 }

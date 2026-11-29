@@ -10,7 +10,8 @@
            UpgradeCode="00c28849-332e-446b-ba7f-609536a7a5e6"
            Scope="perUser" Compressed="yes" InstallerVersion="500">
 
-    <MajorUpgrade DowngradeErrorMessage="A newer version of Nib is already installed." />
+    <MajorUpgrade AllowSameVersionUpgrades="yes" Schedule="afterInstallValidate"
+                  DowngradeErrorMessage="A newer version of Nib is already installed." />
     <MediaTemplate EmbedCab="yes" CompressionLevel="high" />
 
     <Icon Id="NibIcon" SourceFile="$(IconFile)" />

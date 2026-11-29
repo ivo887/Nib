@@ -16,7 +16,7 @@ public readonly record struct RectI(int X, int Y, int Width, int Height)
         return r > l && b > t ? new RectI(l, t, r - l, b - t) : default;
     }
 
-    public bool Contains(RectI o) => o.X >= X && o.Y >= Y && o.Right <= Right && o.Bottom <= Bottom;
+    public bool Contains(RectI o) => !IsEmpty && !o.IsEmpty && o.X >= X && o.Y >= Y && o.Right <= Right && o.Bottom <= Bottom;
 }
 
 public enum ScreenEdge { None, Left, Top, Right, Bottom }
@@ -53,7 +53,7 @@ public static class SafeAreaCalculator
 
     public static Insets Compute(in ScreenContext c)
     {
-        double s = c.RasterizationScale <= 0 ? 1 : c.RasterizationScale;
+        double s = c.RasterizationScale > 0 && double.IsFinite(c.RasterizationScale) ? c.RasterizationScale : 1;
         var client = c.ClientRectScreen;
         if (client.IsEmpty) return Insets.Zero;
 
@@ -89,8 +89,13 @@ public static class SafeAreaCalculator
         if (!occ.IsEmpty)
         {
             bool spansWidth = occ.Width >= client.Width * 0.6;
+            bool spansHeight = occ.Height >= client.Height * 0.6;
             if (spansWidth && occ.Bottom >= client.Bottom - 1) b = Math.Max(b, (client.Bottom - occ.Y) / s);
             else if (spansWidth && occ.Y <= client.Y + 1) t = Math.Max(t, (occ.Bottom - client.Y) / s);
+            else if (spansHeight && occ.X <= client.X + 1) l = Math.Max(l, (occ.Right - client.X) / s);
+            else if (spansHeight && occ.Right >= client.Right - 1) r = Math.Max(r, (client.Right - occ.X) / s);
+            else if (occ.Bottom >= client.Bottom - 1) b = Math.Max(b, (client.Bottom - occ.Y) / s);
+            else if (occ.Y <= client.Y + 1) t = Math.Max(t, (occ.Bottom - client.Y) / s);
             else if (occ.X <= client.X + 1) l = Math.Max(l, (occ.Right - client.X) / s);
             else if (occ.Right >= client.Right - 1) r = Math.Max(r, (client.Right - occ.X) / s);
             else b = Math.Max(b, (client.Bottom - occ.Y) / s); // floating panel: assume it covers the lower part
@@ -114,6 +119,7 @@ public static class PlacementCalculator
     /// <summary>Moves (and if needed shrinks) a window rect so it lies entirely inside the work area.</summary>
     public static RectI ClampToWorkArea(RectI window, RectI workArea)
     {
+        if (workArea.IsEmpty) return window;
         int w = Math.Clamp(window.Width, Math.Min(MinWidth, workArea.Width), workArea.Width);
         int h = Math.Clamp(window.Height, Math.Min(MinHeight, workArea.Height), workArea.Height);
         int x = Math.Clamp(window.X, workArea.X, workArea.Right - w);
@@ -138,20 +144,30 @@ public static class PlacementCalculator
     {
         if (newWork.IsEmpty) return window;
         if (Fills(window, oldWork))
-            return new RectI(newWork.X + (window.X - oldWork.X), newWork.Y + (window.Y - oldWork.Y),
-                             newWork.Width - (oldWork.Width - window.Width), newWork.Height - (oldWork.Height - window.Height));
+        {
+            int w = newWork.Width - (oldWork.Width - window.Width);
+            int h = newWork.Height - (oldWork.Height - window.Height);
+            if (w > 0 && h > 0)
+                return new RectI(newWork.X + (window.X - oldWork.X), newWork.Y + (window.Y - oldWork.Y), w, h);
+            return ClampToWorkArea(new RectI(newWork.X, newWork.Y, Math.Max(w, 1), Math.Max(h, 1)), newWork);
+        }
         return ClampToWorkArea(window, newWork);
     }
 
     public static SavedPlacement ToSaved(RectI window, RectI workArea, bool maximized, bool fullScreen) =>
-        new((window.X - workArea.X) / (double)workArea.Width,
-            (window.Y - workArea.Y) / (double)workArea.Height,
-            window.Width / (double)workArea.Width,
-            window.Height / (double)workArea.Height,
-            maximized, fullScreen);
+        workArea.IsEmpty
+            ? new SavedPlacement(0, 0, 1, 1, maximized, fullScreen)
+            : new((window.X - workArea.X) / (double)workArea.Width,
+                  (window.Y - workArea.Y) / (double)workArea.Height,
+                  window.Width / (double)workArea.Width,
+                  window.Height / (double)workArea.Height,
+                  maximized, fullScreen);
 
     public static RectI FromSaved(SavedPlacement p, RectI workArea)
     {
+        if (workArea.IsEmpty) return default;
+        if (!double.IsFinite(p.RelX) || !double.IsFinite(p.RelY) || !double.IsFinite(p.RelWidth) || !double.IsFinite(p.RelHeight))
+            return DefaultFor(workArea);
         var r = new RectI(
             workArea.X + (int)Math.Round(p.RelX * workArea.Width),
             workArea.Y + (int)Math.Round(p.RelY * workArea.Height),
@@ -169,78 +185,194 @@ public static class PlacementCalculator
 }
 
 /// <summary>
-/// Chooses how the shell arranges itself for the available size: on narrow or portrait windows the
-/// sidebar overlays instead of pushing the page, and a top/bottom toolbar switches to its compact form.
+/// Single collapsible tree navigator layout rules: overlays by default so opening/closing never reflows the canvas,
+/// and supports explicit pinning on wide windows.
 /// </summary>
-public static class ResponsiveLayout
+public static class NavigatorLayoutRules
 {
-    public const double CompactWidth = 720;
-    public const double SidebarWidth = 280;
-    public const double SidebarStrip = 44;
+    // Two compact columns (sections rail + pages) since the 2026-11-29 side-menu redesign.
+    public const double DefaultWidth = 320;
+    public const double MinWidthForPinned = 900;
 
-    public readonly record struct ShellLayout(bool SidebarOverlays, bool CompactToolbar, double SidebarWidth);
+    public readonly record struct Decision(bool Inline, bool IsOpen, double Width);
 
-    public static ShellLayout Decide(double widthDips, double heightDips, DockSide dock)
+    public static Decision Decide(double windowWidthDips, bool wantOpen, bool pinned, bool focusMode)
     {
-        bool portrait = heightDips > widthDips;
-        bool narrow = widthDips < CompactWidth;
-        bool compactToolbar = (dock is DockSide.Top or DockSide.Bottom) ? widthDips < 560 : heightDips < 560;
-        double sidebar = Math.Min(SidebarWidth, Math.Max(220, widthDips * 0.3));
-        return new ShellLayout(SidebarOverlays: narrow || (portrait && widthDips < 1000), CompactToolbar: compactToolbar, SidebarWidth: sidebar);
+        double w = double.IsFinite(windowWidthDips) ? Math.Max(0, windowWidthDips) : 0;
+        double paneW = Math.Clamp(w > 0 ? Math.Min(DefaultWidth, w * 0.86) : DefaultWidth, 280, 340);
+        bool inline = !focusMode && pinned && w >= MinWidthForPinned;
+        return new Decision(inline, wantOpen, paneW);
     }
 }
 
-/// <summary>How the notebook rail (left) is shown.</summary>
-public enum RailMode : byte
+/// <summary>Edge-snapping math for dragging the floating toolbar dock toward any canvas edge.</summary>
+public static class ToolbarDockMath
 {
-    /// <summary>Icons and names.</summary>
-    Expanded = 0,
-    /// <summary>A thin strip of notebook badges.</summary>
-    Compact = 1,
-    /// <summary>Not on screen; opens as a drawer over the page on demand (very narrow windows).</summary>
-    Hidden = 2,
-}
-
-/// <summary>How the page list (right) is shown.</summary>
-public enum PagePaneMode : byte
-{
-    /// <summary>Beside the page.</summary>
-    Inline = 0,
-    /// <summary>A drawer over the page, opened on demand.</summary>
-    Overlay = 1,
-}
-
-/// <summary>What the shell shows for a given window size (all sizes in DIPs).</summary>
-public readonly record struct PaneLayout(RailMode Rail, PagePaneMode Pages, double RailWidth, double PageWidth, bool CompactToolbar, bool CompactTabs, double PageWidthLeft);
-
-/// <summary>
-/// The OneNote-style shell: a notebook rail, section tabs along the top and a page list beside the page. Wide windows
-/// show all of it; as the window narrows the page list becomes a drawer, then the rail shrinks to badges, then hides,
-/// so the page itself always keeps at least <see cref="MinPageWidth"/> DIPs.
-/// </summary>
-public static class PaneLayoutRules
-{
-    public const double ExpandedRailWidth = 220, CompactRailWidth = 56, MinPageWidth = 520;
-    public const double ExpandedAt = 1280, CompactAt = 760, PagesInlineAt = 980;
-
-    public static PaneLayout Decide(double widthDips, double heightDips, DockSide dock, bool railWantsCompact = false, bool pagesHidden = false)
+    public static DockSide NearestEdge(double x, double y, double width, double height)
     {
-        double w = Math.Max(0, widthDips), h = Math.Max(0, heightDips);
-        bool portrait = h > w;
+        if (!double.IsFinite(x) || !double.IsFinite(y) || !double.IsFinite(width) || !double.IsFinite(height) || width <= 1 || height <= 1)
+            return DockSide.Top;
 
-        RailMode rail = w >= ExpandedAt ? (railWantsCompact ? RailMode.Compact : RailMode.Expanded)
-                      : w >= CompactAt ? RailMode.Compact
-                      : RailMode.Hidden;
-        double railW = rail switch { RailMode.Expanded => ExpandedRailWidth, RailMode.Compact => CompactRailWidth, _ => 0 };
-        double pageW = Math.Clamp(w * 0.2, 200, 260);
+        double nx = Math.Clamp(x / width, 0.0, 1.0);
+        double ny = Math.Clamp(y / height, 0.0, 1.0);
+        double dTop = ny;
+        double dBottom = 1.0 - ny;
+        double dLeft = nx;
+        double dRight = 1.0 - nx;
 
-        // A tall, narrow window (portrait tablet) cannot afford a second column even at 1000 DIPs.
-        bool roomForPages = w >= PagesInlineAt && !(portrait && w < 1100);
-        PagePaneMode pages = roomForPages && !pagesHidden && w - railW - pageW >= MinPageWidth ? PagePaneMode.Inline : PagePaneMode.Overlay;
-        double used = railW + (pages == PagePaneMode.Inline ? pageW : 0);
+        double min = dTop;
+        DockSide side = DockSide.Top;
+        if (dBottom < min) { min = dBottom; side = DockSide.Bottom; }
+        if (dLeft < min) { min = dLeft; side = DockSide.Left; }
+        if (dRight < min) { side = DockSide.Right; }
+        return side;
+    }
+}
 
-        bool compactToolbar = dock is DockSide.Top or DockSide.Bottom ? w < 560 : h < 560;
-        return new PaneLayout(rail, pages, railW, pageW, compactToolbar, CompactTabs: w < 700, PageWidthLeft: w - used);
+/// <summary>2D projection and hit-mapping math for the canvas boundary & viewport minimap.</summary>
+public static class MinimapMath
+{
+    public readonly record struct Rect2D(double X, double Y, double Width, double Height);
+
+    public readonly record struct Layout(
+        Rect2D WorldPageRect,
+        Rect2D PageRect,
+        Rect2D ContentRect,
+        Rect2D ViewportRect,
+        bool HasContent);
+
+    public static bool ComputeWorld(in Input.ScrollState scroll, out Geometry.RectF world)
+    {
+        var h = scroll.Horizontal;
+        var v = scroll.Vertical;
+        double vw = Math.Max(1.0, h.ViewportSize);
+        double vh = Math.Max(1.0, v.ViewportSize);
+        var vis = new Geometry.RectF((float)h.Value, (float)v.Value, (float)(h.Value + vw), (float)(v.Value + vh));
+
+        if (!scroll.IsInfinite && !scroll.PageBounds.IsEmpty)
+        {
+            world = scroll.PageBounds;
+            if (!scroll.ContentBounds.IsEmpty) world = world.Union(scroll.ContentBounds);
+            return world.Width > 0 && world.Height > 0;
+        }
+
+        double left = Math.Min(h.Minimum, vis.Left);
+        double right = Math.Max(h.Maximum + vw, vis.Right);
+        double top = Math.Min(v.Minimum, vis.Top);
+        double bottom = Math.Max(v.Maximum + vh, vis.Bottom);
+        world = new Geometry.RectF((float)left, (float)top, (float)right, (float)bottom);
+        if (!scroll.ContentBounds.IsEmpty) world = world.Union(scroll.ContentBounds);
+        return world.Width > 0 && world.Height > 0;
+    }
+
+    public static bool Project(
+        in Input.ScrollState scroll,
+        double mapWidth,
+        double mapHeight,
+        out Layout layout,
+        double padding = 6.0)
+    {
+        layout = default;
+        if (mapWidth <= padding * 2 || mapHeight <= padding * 2 || !ComputeWorld(scroll, out var world))
+            return false;
+
+        double availW = mapWidth - padding * 2;
+        double availH = mapHeight - padding * 2;
+        double scale = Math.Min(availW / world.Width, availH / world.Height);
+        if (!double.IsFinite(scale) || scale <= 0) return false;
+
+        double ox = padding + (availW - world.Width * scale) * 0.5;
+        double oy = padding + (availH - world.Height * scale) * 0.5;
+
+        Rect2D Map(Geometry.RectF r) => new(
+            ox + (r.Left - world.Left) * scale,
+            oy + (r.Top - world.Top) * scale,
+            Math.Max(2.0, r.Width * scale),
+            Math.Max(2.0, r.Height * scale));
+
+        var vis = new Geometry.RectF(
+            (float)scroll.Horizontal.Value,
+            (float)scroll.Vertical.Value,
+            (float)(scroll.Horizontal.Value + Math.Max(1.0, scroll.Horizontal.ViewportSize)),
+            (float)(scroll.Vertical.Value + Math.Max(1.0, scroll.Vertical.ViewportSize)));
+        // Clamp viewport visual box cleanly within world+small margin so fixed pages fitting an axis highlight the whole axis.
+        var clampedVis = new Geometry.RectF(
+            Math.Max(world.Left, vis.Left),
+            Math.Max(world.Top, vis.Top),
+            Math.Min(world.Right, vis.Right),
+            Math.Min(world.Bottom, vis.Bottom));
+        if (clampedVis.Width <= 0 || clampedVis.Height <= 0) clampedVis = vis;
+
+        var pageRect = !scroll.PageBounds.IsEmpty ? Map(scroll.PageBounds) : Map(world);
+        bool hasContent = !scroll.ContentBounds.IsEmpty;
+        var contentRect = hasContent ? Map(scroll.ContentBounds) : default;
+        var rawVp = Map(clampedVis);
+        double minW = Math.Min(6.0, pageRect.Width);
+        double minH = Math.Min(6.0, pageRect.Height);
+        double vpW = Math.Clamp(rawVp.Width, minW, pageRect.Width);
+        double vpH = Math.Clamp(rawVp.Height, minH, pageRect.Height);
+        double vpX = Math.Clamp(rawVp.X + (rawVp.Width - vpW) * 0.5, pageRect.X, pageRect.X + pageRect.Width - vpW);
+        double vpY = Math.Clamp(rawVp.Y + (rawVp.Height - vpH) * 0.5, pageRect.Y, pageRect.Y + pageRect.Height - vpH);
+        layout = new Layout(
+            WorldPageRect: new Rect2D(world.Left, world.Top, world.Width, world.Height),
+            PageRect: pageRect,
+            ContentRect: contentRect,
+            ViewportRect: new Rect2D(vpX, vpY, vpW, vpH),
+            HasContent: hasContent);
+        return true;
+    }
+
+    public static (float PageX, float PageY) MapPointToScroll(
+        double mx,
+        double my,
+        double mapWidth,
+        double mapHeight,
+        in Input.ScrollState scroll,
+        double padding = 6.0)
+    {
+        if (!ComputeWorld(scroll, out var world) || mapWidth <= padding * 2 || mapHeight <= padding * 2)
+            return ((float)scroll.Horizontal.Value, (float)scroll.Vertical.Value);
+
+        double availW = mapWidth - padding * 2;
+        double availH = mapHeight - padding * 2;
+        double scale = Math.Min(availW / world.Width, availH / world.Height);
+        if (!double.IsFinite(scale) || scale <= 0)
+            return ((float)scroll.Horizontal.Value, (float)scroll.Vertical.Value);
+
+        double ox = padding + (availW - world.Width * scale) * 0.5;
+        double oy = padding + (availH - world.Height * scale) * 0.5;
+        double cx = (mx - ox) / scale + world.Left;
+        double cy = (my - oy) / scale + world.Top;
+        double tx = cx - scroll.Horizontal.ViewportSize * 0.5;
+        double ty = cy - scroll.Vertical.ViewportSize * 0.5;
+        tx = Math.Clamp(tx, scroll.Horizontal.Minimum, scroll.Horizontal.Maximum);
+        ty = Math.Clamp(ty, scroll.Vertical.Minimum, scroll.Vertical.Maximum);
+        return ((float)tx, (float)ty);
+    }
+}
+
+/// <summary>Responsive stepping for the redesigned top bar so app functions never overlap native window caption buttons.</summary>
+public static class TopBarLayoutRules
+{
+    public readonly record struct Mode(
+        bool ShowSearchText,
+        bool ShowSearchHint,
+        bool CompactSearch,
+        bool ShowDivider,
+        bool CompactZoom,
+        double MaxSummaryWidth,
+        double MaxSearchWidth);
+
+    public static Mode Decide(double windowWidthDips)
+    {
+        double w = double.IsFinite(windowWidthDips) ? Math.Max(0, windowWidthDips) : 0;
+        if (w < 460)
+            return new Mode(ShowSearchText: false, ShowSearchHint: false, CompactSearch: true, ShowDivider: false, CompactZoom: true, MaxSummaryWidth: 110, MaxSearchWidth: 32);
+        if (w < 580)
+            return new Mode(ShowSearchText: false, ShowSearchHint: false, CompactSearch: true, ShowDivider: false, CompactZoom: false, MaxSummaryWidth: 180, MaxSearchWidth: 32);
+        if (w < 880)
+            return new Mode(ShowSearchText: true, ShowSearchHint: false, CompactSearch: false, ShowDivider: true, CompactZoom: false, MaxSummaryWidth: 220, MaxSearchWidth: 300);
+        return new Mode(ShowSearchText: true, ShowSearchHint: true, CompactSearch: false, ShowDivider: true, CompactZoom: false, MaxSummaryWidth: 260, MaxSearchWidth: 420);
     }
 }
 

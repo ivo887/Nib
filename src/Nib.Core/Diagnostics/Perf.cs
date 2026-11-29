@@ -56,9 +56,9 @@ public sealed class LatencyHistogram
 
     public void Record(double ms)
     {
-        if (double.IsNaN(ms) || ms < 0) return;
-        int b = (int)(ms / BucketMs);
-        if (b > Buckets) b = Buckets;
+        if (!double.IsFinite(ms) || ms < 0) return;
+        double raw = ms / BucketMs;
+        int b = raw >= Buckets ? Buckets : (int)raw;
         _counts[b]++;
         _sum += ms;
         if (ms > _max) _max = ms;
@@ -70,7 +70,8 @@ public sealed class LatencyHistogram
     {
         long total = Count;
         if (total == 0) return 0;
-        long target = (long)Math.Ceiling(total * Math.Clamp(p, 0, 100) / 100.0);
+        double clamped = double.IsNaN(p) ? 0 : Math.Clamp(p, 0, 100);
+        long target = Math.Max(1L, (long)Math.Ceiling(total * clamped / 100.0));
         long acc = 0;
         for (int i = 0; i <= Buckets; i++)
         {
@@ -115,6 +116,7 @@ public sealed class PerfCounters
     {
         InkInputToPresent.Reset(); FrameInterval.Reset(); PanFrameInterval.Reset(); RenderTime.Reset();
         UiStall.Reset(); PageSwitch.Reset(); ToolApply.Reset();
+        LastFrameMs = 0; LastInkLatencyMs = 0; LastUiStallMs = 0;
         DroppedFrames = 0;
     }
 }
@@ -186,7 +188,12 @@ public static class PerfVerdict
     public static PerfReport Evaluate(PerfMeasurements m, PerfTargets t)
     {
         var r = new PerfReport { Scenario = m.Scenario, RefreshHz = m.RefreshHz, BatterySaver = m.BatterySaver };
-        double period = 1000.0 / Math.Max(m.RefreshHz, 1);
+        double hz = double.IsFinite(m.RefreshHz) && m.RefreshHz > 1 ? m.RefreshHz : 60;
+        double period = 1000.0 / hz;
+
+        bool hasAnyMeasurement = m.InputToPresentMs.Count > 0 || m.PanFrameIntervalsMs.Count > 0
+            || m.UiStallsMs.Count > 0 || m.ColdStartMs.HasValue || m.WarmStartMs.HasValue
+            || m.PageSwitchMs.Count > 0 || m.ToolApplyMs.Count > 0 || m.ResizeReflowFrames.Count > 0;
 
         if (m.InputToPresentMs.Count > 0)
         {
@@ -207,6 +214,7 @@ public static class PerfVerdict
             double pct = 100.0 * dropped / m.PanFrameIntervalsMs.Count;
             r.Metrics.Add(new("Pan/zoom dropped frames", pct, t.MaxDroppedFramePercent, "%", pct <= t.MaxDroppedFramePercent));
         }
+        if (hasAnyMeasurement)
         {
             double max = 0;
             foreach (var s in m.UiStallsMs) if (s > max) max = s;
@@ -242,7 +250,8 @@ public static class PerfVerdict
         if (values.Count == 0) return 0;
         var sorted = values.ToArray();
         Array.Sort(sorted);
-        double rank = Math.Clamp(p, 0, 100) / 100.0 * (sorted.Length - 1);
+        double clamped = double.IsNaN(p) ? 0 : Math.Clamp(p, 0, 100);
+        double rank = clamped / 100.0 * (sorted.Length - 1);
         int lo = (int)Math.Floor(rank), hi = (int)Math.Ceiling(rank);
         return sorted[lo] + (sorted[hi] - sorted[lo]) * (rank - lo);
     }

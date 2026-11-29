@@ -55,22 +55,41 @@ public sealed class Page
     public static Page Load(long id, long sectionId, string title, PageLayout layout, IEnumerable<Stroke> strokes, IEnumerable<TextContainer> texts)
     {
         var p = new Page(id, title, layout) { SectionId = sectionId };
+        if (strokes is IReadOnlyCollection<Stroke> strokeColl)
+        {
+            p._strokes.Capacity = Math.Max(p._strokes.Capacity, strokeColl.Count);
+            p._strokesById.EnsureCapacity(strokeColl.Count);
+        }
+        bool strokesSorted = true;
+        long prevStrokeZ = long.MinValue;
         foreach (var s in strokes)
         {
             if (!p._strokesById.TryAdd(s.Id, s)) continue;
             p._strokes.Add(s);
             p.StrokeIndex.Insert(s);
+            if (s.Z < prevStrokeZ) strokesSorted = false;
+            prevStrokeZ = s.Z;
             if (s.Z > p._maxZ) p._maxZ = s.Z;
         }
-        p._strokes.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        if (!strokesSorted) p._strokes.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+
+        if (texts is IReadOnlyCollection<TextContainer> textColl)
+        {
+            p._texts.Capacity = Math.Max(p._texts.Capacity, textColl.Count);
+            p._textsById.EnsureCapacity(textColl.Count);
+        }
+        bool textsSorted = true;
+        long prevTextZ = long.MinValue;
         foreach (var t in texts)
         {
             if (!p._textsById.TryAdd(t.Id, t)) continue;
             p._texts.Add(t);
             p.TextIndex.Insert(t);
+            if (t.Z < prevTextZ) textsSorted = false;
+            prevTextZ = t.Z;
             if (t.Z > p._maxZ) p._maxZ = t.Z;
         }
-        p._texts.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        if (!textsSorted) p._texts.Sort(static (a, b) => a.Z.CompareTo(b.Z));
         return p;
     }
 
@@ -109,8 +128,9 @@ public sealed class Page
     // ---- Batched edits: many small replacements (an eraser sweep) reported to observers as one change. ----
 
     private bool _batching;
-    private readonly List<Stroke> _batchRemoved = new();
-    private readonly List<Stroke> _batchAdded = new();
+    private readonly Dictionary<long, Stroke> _batchRemovedMap = new();
+    private readonly Dictionary<long, Stroke> _batchAddedMap = new();
+    private static readonly Comparison<Stroke> ByZ = static (a, b) => a.Z.CompareTo(b.Z);
 
     /// <summary>
     /// Region (page units) that really changed for the change being reported to observers; renderers repaint only
@@ -122,8 +142,8 @@ public sealed class Page
     public void BeginBatch()
     {
         _batching = true;
-        _batchRemoved.Clear();
-        _batchAdded.Clear();
+        _batchRemovedMap.Clear();
+        _batchAddedMap.Clear();
     }
 
     /// <summary>
@@ -133,34 +153,60 @@ public sealed class Page
     public (Stroke[] Removed, Stroke[] Added) EndBatch(RectF? dirty)
     {
         _batching = false;
-        var removed = _batchRemoved.ToArray();
-        var added = _batchAdded.ToArray();
-        _batchRemoved.Clear();
-        _batchAdded.Clear();
+        var removed = _batchRemovedMap.Count == 0 ? Array.Empty<Stroke>() : ToArray(_batchRemovedMap);
+        var added = _batchAddedMap.Count == 0 ? Array.Empty<Stroke>() : ToArray(_batchAddedMap);
+        _batchRemovedMap.Clear();
+        _batchAddedMap.Clear();
         if (removed.Length == 0 && added.Length == 0) return (removed, added);
         Version++;
         DirtyHint = dirty;
-        for (int i = 0; i < _observers.Count; i++) _observers[i].OnStrokesChanged(this, removed, added);
-        DirtyHint = null;
+        try
+        {
+            for (int i = 0; i < _observers.Count; i++) _observers[i].OnStrokesChanged(this, removed, added);
+        }
+        finally
+        {
+            DirtyHint = null;
+        }
         float bottom = float.NegativeInfinity;
         for (int i = 0; i < added.Length; i++) if (added[i].Bounds.Bottom > bottom) bottom = added[i].Bounds.Bottom;
         if (added.Length > 0) GrowSheetsFor(bottom);
         return (removed, added);
     }
 
+    private static Stroke[] ToArray(Dictionary<long, Stroke> map)
+    {
+        var arr = new Stroke[map.Count];
+        map.Values.CopyTo(arr, 0);
+        return arr;
+    }
+
+    /// <summary>Applies stroke edits directly inside an active batch (avoids per-frame command and array copies during erasing).</summary>
+    public void BatchReplaceStrokes(IReadOnlyList<Stroke>? removed, IReadOnlyList<Stroke>? added) =>
+        ReplaceStrokes(removed, added);
+
     internal void ReplaceStrokes(IReadOnlyList<Stroke>? removed, IReadOnlyList<Stroke>? added)
     {
         removed ??= NoStrokes;
         added ??= NoStrokes;
+        if (removed.Count == 0 && added.Count == 0) return;
         if (_batching)
         {
-            // Net bookkeeping: removing something added earlier in this batch just cancels it.
+            // Net bookkeeping: only record strokes that truly existed on the page; removing something added earlier in this batch cancels it.
             for (int i = 0; i < removed.Count; i++)
             {
-                int k = _batchAdded.FindIndex(a => a.Id == removed[i].Id);
-                if (k >= 0) _batchAdded.RemoveAt(k); else _batchRemoved.Add(removed[i]);
+                long id = removed[i].Id;
+                if (!_strokesById.TryGetValue(id, out var existing)) continue;
+                if (!_batchAddedMap.Remove(id))
+                    _batchRemovedMap.TryAdd(id, existing);
             }
-            for (int i = 0; i < added.Count; i++) _batchAdded.Add(added[i]);
+            for (int i = 0; i < added.Count; i++)
+            {
+                var s = added[i];
+                if (!_batchAddedMap.ContainsKey(s.Id) && _strokesById.TryGetValue(s.Id, out var existing))
+                    _batchRemovedMap.TryAdd(s.Id, existing);
+                _batchAddedMap[s.Id] = s;
+            }
             ApplyStrokeChanges(removed, added);
             return;
         }
@@ -177,30 +223,150 @@ public sealed class Page
 
     private void ApplyStrokeChanges(IReadOnlyList<Stroke> removed, IReadOnlyList<Stroke> added)
     {
+        // Fast path: 1-for-1 in-place replacement with identical Id and Z (e.g. recolor or transform of a single stroke).
+        if (removed.Count == 1 && added.Count == 1)
+        {
+            var rem0 = removed[0];
+            var add0 = added[0];
+            if (rem0.Id == add0.Id && rem0.Z == add0.Z && _strokesById.TryGetValue(rem0.Id, out var cur0) && cur0.Z == add0.Z)
+            {
+                _strokesById[add0.Id] = add0;
+                int idx = IndexOfZ(_strokes, cur0.Z, cur0);
+                if (idx >= 0) _strokes[idx] = add0;
+                if (cur0.Bounds == add0.Bounds) StrokeIndex.ReplaceInPlace(cur0, add0, cur0.Bounds);
+                else { StrokeIndex.Remove(cur0, cur0.Bounds); StrokeIndex.Insert(add0); }
+                if (add0.Z > _maxZ) _maxZ = add0.Z;
+                return;
+            }
+        }
+
+        if (removed.Count + added.Count <= 16)
+        {
+            for (int i = 0; i < removed.Count; i++)
+            {
+                var s = removed[i];
+                if (!_strokesById.TryGetValue(s.Id, out var current)) continue;
+                _strokesById.Remove(s.Id);
+                StrokeIndex.Remove(current, current.Bounds);
+                int idx = IndexOfZ(_strokes, current.Z, current);
+                if (idx >= 0) _strokes.RemoveAt(idx);
+            }
+            for (int i = 0; i < added.Count; i++)
+            {
+                var s = added[i];
+                if (_strokesById.TryGetValue(s.Id, out var dup))
+                {
+                    // Defensive: replacing an id that was not listed as removed.
+                    StrokeIndex.Remove(dup, dup.Bounds);
+                    int di = IndexOfZ(_strokes, dup.Z, dup);
+                    if (di >= 0) _strokes.RemoveAt(di);
+                }
+                _strokesById[s.Id] = s;
+                if (_strokes.Count == 0 || s.Z >= _strokes[^1].Z) _strokes.Add(s);
+                else _strokes.Insert(InsertionIndex(_strokes, s.Z), s);
+                StrokeIndex.Insert(s);
+                if (s.Z > _maxZ) _maxZ = s.Z;
+            }
+            return;
+        }
+
+        // Fast path for bulk in-place 1-for-1 replacements preserving Id and Z (e.g. bulk Recolor, Move, Transform, InsertSpace, and their Undo/Redo).
+        if (removed.Count == added.Count)
+        {
+            bool sameIdsAndZ = true;
+            for (int i = 0; i < removed.Count; i++)
+            {
+                var r = removed[i];
+                var a = added[i];
+                if (r.Id != a.Id || r.Z != a.Z || !_strokesById.TryGetValue(r.Id, out var cur) || cur.Z != a.Z)
+                {
+                    sameIdsAndZ = false;
+                    break;
+                }
+            }
+            if (sameIdsAndZ)
+            {
+                bool directReplace = added.Count * 8 < _strokes.Count;
+                for (int i = 0; i < added.Count; i++)
+                {
+                    var a = added[i];
+                    ref var slot = ref System.Runtime.InteropServices.CollectionsMarshal.GetValueRefOrNullRef(_strokesById, a.Id);
+                    var cur = slot;
+                    slot = a;
+                    if (directReplace)
+                    {
+                        int idx = IndexOfZ(_strokes, cur.Z, cur);
+                        if (idx >= 0) _strokes[idx] = a;
+                    }
+                    if (cur.Bounds == a.Bounds) StrokeIndex.ReplaceInPlace(cur, a, cur.Bounds);
+                    else { StrokeIndex.Remove(cur, cur.Bounds); StrokeIndex.Insert(a); }
+                    if (a.Z > _maxZ) _maxZ = a.Z;
+                }
+                if (!directReplace)
+                {
+                    var span = System.Runtime.InteropServices.CollectionsMarshal.AsSpan(_strokes);
+                    for (int i = 0; i < span.Length; i++)
+                    {
+                        ref var s = ref span[i];
+                        if (_strokesById.TryGetValue(s.Id, out var updated) && !ReferenceEquals(s, updated))
+                            s = updated;
+                    }
+                }
+                return;
+            }
+        }
+
+        // Bulk edit fast path (paste, delete, undo/redo of large batches): single O(N) compaction instead of repeated RemoveAt/Insert shifts.
         for (int i = 0; i < removed.Count; i++)
         {
-            var s = removed[i];
-            if (!_strokesById.TryGetValue(s.Id, out var current)) continue;
-            _strokesById.Remove(s.Id);
-            StrokeIndex.Remove(current, current.Bounds);
-            int idx = IndexOfZ(_strokes, current.Z, current);
-            if (idx >= 0) _strokes.RemoveAt(idx);
+            long id = removed[i].Id;
+            if (_strokesById.Remove(id, out var current))
+                StrokeIndex.Remove(current, current.Bounds);
         }
+        bool hadDupes = false;
         for (int i = 0; i < added.Count; i++)
         {
             var s = added[i];
             if (_strokesById.TryGetValue(s.Id, out var dup))
             {
-                // Defensive: replacing an id that was not listed as removed.
+                StrokeIndex.Remove(dup, dup.Bounds);
+                hadDupes = true;
+            }
+        }
+        if (removed.Count > 0 || hadDupes)
+        {
+            int write = 0;
+            for (int read = 0; read < _strokes.Count; read++)
+            {
+                var cur = _strokes[read];
+                if (_strokesById.TryGetValue(cur.Id, out var live) && ReferenceEquals(live, cur))
+                    _strokes[write++] = cur;
+            }
+            if (write < _strokes.Count) _strokes.RemoveRange(write, _strokes.Count - write);
+        }
+
+        bool needSort = false;
+        long lastZ = _strokes.Count > 0 ? _strokes[^1].Z : long.MinValue;
+        _strokes.EnsureCapacity(_strokes.Count + added.Count);
+        _strokesById.EnsureCapacity(_strokesById.Count + added.Count);
+        for (int i = 0; i < added.Count; i++)
+        {
+            var s = added[i];
+            if (_strokesById.TryGetValue(s.Id, out var dup))
+            {
                 StrokeIndex.Remove(dup, dup.Bounds);
                 int di = IndexOfZ(_strokes, dup.Z, dup);
                 if (di >= 0) _strokes.RemoveAt(di);
+                lastZ = _strokes.Count > 0 ? _strokes[^1].Z : long.MinValue;
             }
             _strokesById[s.Id] = s;
-            _strokes.Insert(InsertionIndex(_strokes, s.Z), s);
+            _strokes.Add(s);
+            if (s.Z < lastZ) needSort = true;
+            lastZ = s.Z;
             StrokeIndex.Insert(s);
             if (s.Z > _maxZ) _maxZ = s.Z;
         }
+        if (needSort) _strokes.Sort(ByZ);
     }
 
     internal void PutText(TextContainer t)
@@ -237,6 +403,7 @@ public sealed class Page
     /// </summary>
     public void UpdateMeasuredHeight(long textId, float height)
     {
+        if (!float.IsFinite(height) || height < 0f) return;
         if (!_textsById.TryGetValue(textId, out var t) || MathF.Abs(t.MeasuredHeight - height) < 0.5f) return;
         var updated = t.WithMeasuredHeight(height);
         updated.RenderCache = t.RenderCache;

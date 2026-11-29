@@ -1,173 +1,336 @@
 # Nib
 
-A pen-first note-taking app for Windows, built to beat OneNote on the two things that matter most when
-you write by hand: **ink that keeps up with the pen**, and **a UI that stays out of the way**.
+A pen-first note-taking app for Windows 11. Nib is built around two promises: **ink that keeps up with the pen**,
+and **a calm, native-feeling interface that stays out of the way**.
 
-C# · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Native AOT
+C# 14 · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Native AOT
 
-This repository is the **MVP**: low-latency inking with pressure and tilt, four pen models, notebooks,
-sections and pages, backgrounds, text containers, tags, vector PDF export, work-area-correct layout,
-one compact toolbar, and an automated performance suite.
+## Contents
 
-## Documents
+- [Highlights](#highlights)
+- [Install](#install)
+- [Build from source](#build-from-source)
+- [Using Nib](#using-nib)
+- [Appearance](#appearance)
+- [Performance profiles](#performance-profiles)
+- [Settings](#settings)
+- [Keyboard shortcuts](#keyboard-shortcuts)
+- [Command-line options](#command-line-options)
+- [Where your data lives](#where-your-data-lives)
+- [Repository layout](#repository-layout)
+- [How it works](#how-it-works)
+- [Testing](#testing)
+- [Known limitations](#known-limitations)
+- [Further documents](#further-documents)
 
-| | |
-|---|---|
-| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Stack choices (and where they deviate from the brief), projects, threading, rendering pipeline, data model, file format |
-| [docs/ROADMAP.md](docs/ROADMAP.md) | MVP (this repo) → v1 → v2 |
-| [docs/ONENOTE-PARITY.md](docs/ONENOTE-PARITY.md) | Each OneNote feature: done / v1 / v2 / excluded, with reasons |
-| [docs/TEST-CHECKLIST.md](docs/TEST-CHECKLIST.md) | Perf targets, camera latency procedure, pen, palm, taskbar, DPI, monitor and export tests |
-| [docs/DEVICE-YOGA7.md](docs/DEVICE-YOGA7.md) | Tuning for the Lenovo Yoga 7 2-in-1 14ILL10 (Core Ultra 7 256V, OLED, Yoga Pen): what changes, Windows settings, tuned build, on-device checks |
+## Highlights
 
-## Build and run
+- **Low-latency ink.** Nib has its own ink engine. The pen is read on a dedicated input thread and drawn straight
+  into a Win2D swap chain with pointer prediction, so the UI thread never sits between the pen and the pixels.
+- **Seven nibs and a highlighter, with real pen physics.** Ballpoint, fountain, pencil, brush, calligraphy, marker
+  and watercolor, reacting to pressure, tilt and (for calligraphy) barrel twist.
+- **Everything you need on one floating toolbar.** Pen, highlighter, eraser, lasso, text, shapes, fill bucket,
+  undo and redo. Drag it to any edge of the page, for either hand.
+- **A two-column side menu.** A rail with your notebooks, Recent, Starred, Tags and sections, next to the page
+  list of the section you're browsing. Pin it beside the page or let it float over the page.
+- **Search everything with Ctrl+K.** Pages across all notebooks, recent pages, starred pages, tags and commands.
+- **Two visual styles.** Fluent, the Windows 11 look with Mica, and Aurora, floating glass with depth and a
+  pointer-tracked light. Both follow your accent color, your wallpaper or a color you pick.
+- **Tuned to the hardware.** Performance profiles adjust worker threads, the tile cache and visual effects to
+  the CPU and GPU, from a 15 W Kaby Lake laptop to a Lunar Lake 2-in-1.
+- **Native AOT, per-user install.** A self-contained build that starts fast and installs without admin rights.
 
-You need Windows 10 2004 (19041) or later (Windows 11 recommended), the .NET 10 SDK, and Visual Studio
-2026 with the *WinUI application development* workload. The command line alone also works.
+## Install
+
+**Build, install and launch in one step:** close Nib, then run
 
 ```powershell
-# Debug run (x64; use -p:Platform=ARM64 on ARM devices)
-dotnet build src\Nib.App -c Debug -p:Platform=x64
-.\src\Nib.App\bin\x64\Debug\net10.0-windows10.0.22621.0\win-x64\Nib.exe
-
-# Release: Native AOT, self-contained, xcopy-deployable folder
-dotnet publish src\Nib.App -c Release -r win-x64 -p:Platform=x64 -o artifacts\app-win-x64
-
-# Release tuned for a Core Ultra 200V (Lunar Lake) such as the Yoga 7 2-in-1's 256V (AVX2/FMA/BMI2)
-dotnet publish src\Nib.App -c Release -r win-x64 -p:Platform=x64 -p:NibCpu=lunarlake -o artifacts\app-yoga7
-
-# Unit tests (platform-independent core, storage and export)
-dotnet test tests\Nib.Core.Tests -c Release
-
-# Full performance gate: unit tests, AOT publish, automated perf run; exit code 0 = all targets met
-.\perf\run-perf.ps1 -Label "my device"
+installer\build-and-install.cmd
 ```
 
-## Installer
+It builds the MSI, closes Nib gracefully so it autosaves, installs the new build over the old one and relaunches
+it. The result is written to `artifacts\build-status.txt` (`OK …`, `BUILD_FAILED` or `INSTALL_FAILED`). The full
+logs are in `artifacts\build-log.txt` and `artifacts\install-log.txt`.
+
+**Just the installer:**
 
 ```powershell
-.\installer\build-installer.ps1                  # artifacts\Nib-0.1.0-x64.msi, runs on any x64 PC
+.\installer\build-installer.ps1                  # artifacts\Nib-<version>-x64.msi, runs on any x64 PC
 .\installer\build-installer.ps1 -Cpu lunarlake   # tuned for Core Ultra 200V only (AVX2/BMI2/FMA)
 .\installer\build-installer.ps1 -Platform ARM64
 ```
 
-A per-user MSI (no admin rights): installs to `%LOCALAPPDATA%\Programs\Nib`, adds a Start menu shortcut,
-upgrades in place when the version in `Directory.Build.props` goes up, and never touches your notebooks in
-`%LOCALAPPDATA%\Nib`. It is built with WiX 6 as a repo-local tool (`dotnet-tools.json`); WiX 7 asks for an
-OSMF EULA acceptance, so the version is pinned to 6.0.2. The installer is unsigned, so SmartScreen may warn.
+The MSI installs per user to `%LOCALAPPDATA%\Programs\Nib` (no admin rights needed) and adds a Start menu
+shortcut. It upgrades in place when the version in `Directory.Build.props` goes up, and it never touches your
+notebooks in `%LOCALAPPDATA%\Nib`. It's built with WiX 6, a repo-local tool pinned to 6.0.2 in
+`dotnet-tools.json`, because WiX 7 asks for an OSMF EULA acceptance. The installer isn't signed, so SmartScreen
+may warn.
 
-In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** as the startup project,
-and press F5.
+## Build from source
 
-Command-line options: `--data <folder>` uses a different data folder, `--overlay` shows the debug
-overlay, and `--perf --perf-out <folder> --perf-scenario <name>` runs the harness used by the perf runner.
+You need Windows 10 2004 (19041) or later (Windows 11 recommended), the .NET 10 SDK, and Visual Studio 2026 with
+the *WinUI application development* workload. The command line alone also works.
 
-Data is stored in `%LOCALAPPDATA%\Nib\` as `notebooks.db` (SQLite), `settings.json` and `crash.log`.
+```powershell
+# Debug build and run (x64; use -p:Platform=ARM64 on ARM devices)
+dotnet build src\Nib.App -c Debug -p:Platform=x64
+.\src\Nib.App\bin\x64\Debug\net10.0-windows10.0.22621.0\win-x64\Nib.exe
 
-## Using it
+# Release build (what the checks below use)
+dotnet build src\Nib.App -c Release -p:Platform=x64 -r win-x64
 
-* **Toolbar:** by default favorite pens, highlighter, eraser, lasso, text, undo/redo, zoom, insert space, full-screen focus mode,
-  settings and the overflow menu (⋯). Tap the active tool again to edit it (kind, color, width, pressure
-  curve, tilt, stabilizer, with a live preview). **+** adds a favorite pen. Choose which buttons show, and in
-  what order, in Settings → Toolbar (page setup, export, focus mode and the sidebar toggle can be added
-  too). The ⋯ menu is grouped as Page, Text and tags, Export PDF and View.
-* **Layout (OneNote style):** a **notebook rail** on the left (badges and names), **section tabs** along the top
-  (colored edge, drag to reorder, right-click for rename / color / move / export), and the **page list** on the
-  right (subpages indented, drag to reorder). Notebooks are customized the same way as sections: drag to reorder,
-  right-click for rename, color, page defaults, export and delete (the last notebook cannot be deleted). The title bar has a **notebook › section ▾** navigator that opens a
-  dropdown with all three levels. Wide windows show everything; as the window narrows the page list becomes a
-  drawer (the page icon at the end of the section bar), then the notebook list shrinks to badges, then hides
-  behind the ☰ button, and the tabs fold into one dropdown. Settings → Toolbar swaps the sides for left-handed
-  use and can keep either list collapsed. The look is Windows 11: Mica material, a floating rounded toolbar and
-  the page as a bordered card.
-* **Full-screen focus mode (F11):** the title bar, tabs and lists disappear and the toolbar becomes a floating
-  **dock** (on the edge chosen under Toolbar position) with the notebook / section / page navigator first, a
-  sidebar button that brings both lists back as drawers, and an exit button before the ⋯ menu.
-* **Window:** follows the screen. Maximized windows follow the work area as the taskbar moves, resizes or
-  auto-hides, and so does a restored window that filled it; no window can be made smaller than 480 × 360 DIPs;
-  placement is remembered per monitor; the toolbar shrinks its buttons (or moves to the bottom edge) when the
-  title bar is too narrow for it.
-* **Settings** (gear button, or ⋯ → Settings) has sections: **Pen** (eraser type and size, barrel button,
-  prediction), **Pointer** (style: nib outline, dot, crosshair, ring or none; size: follow the pen or
-  fixed; color: pen color or custom with opacity and thickness; the Windows cursor: automatic (hidden while Nib draws its own pointer), cross, arrow or hidden (while hidden, the system cross is briefly made transparent and restored when the pointer leaves the page, the window loses focus or Nib closes, even after a crash); optional center dot; show it while drawing or
-  only while hovering; live preview), **Touch** (finger drawing, palm rejection delay and size, two- and
-  three-finger tap gestures), **Toolbar** (position, button size, buttons and order, sidebar side),
-  **Appearance** (theme, window material: Mica, Mica Alt, Acrylic or solid), **Shortcuts** (click a box and press the new key combination; duplicates are refused)
-  and **Device**.
-* **Shape and line snapping:** draw a line, circle, ellipse, triangle or rectangle and keep the pen still for a
-  moment (default 0.6 s): it turns into the clean shape, drawn with the same pen. Lines and boxes lock to
-  horizontal, vertical and 45 degrees when close, and a snapped line keeps following the pen until you lift,
-  so you can set its length. Marks that are not clearly a shape are left alone. Switch it on and off with the
-  toolbar button (◇), ⋯ → Page → Snap to shapes and lines, or Settings → Pen, where the hold time and angle
-  locking are set.
-* **Nib types:** tap the active pen to open its flyout and pick one of seven nibs, each with its own width and
-  feel (unless you customized them): **Ballpoint** (even line, ignores tilt), **Fountain** (flat nib), **Pencil**
-  (lean it to shade), **Brush** (press to spread the bristles, lean to lay them flat), **Calligraphy** (crisp
-  chisel edge that turns with tilt and barrel twist), **Marker** (translucent felt tip that broadens when
-  leaned) and **Watercolor** (a pale wash that sits under your ink: press for pigment, lean to spread it). The
-  chosen color shows a tick and a ring, and the preview stroke sweeps the tilt so you can see what each nib does.
-* **Tilt:** every nib except the ballpoint reacts to how the pen is held (tilt, and barrel twist for
-  calligraphy), at the strength set per pen in its flyout. Settings → Pen → Pen tilt switches tilt off, sets a
-  dead zone so a held-still pen does not jitter, and flips the left/right or up/down axis for digitizers that
-  report it the other way round.
-* **Saving and exporting:** Settings → Saving moves the notebook folder (OneDrive, another drive, a network folder:
-  your notebooks and settings are copied there at the next start and your old copy is kept), backs up all
-  notebooks to one `.nibpkg` file and restores from one, and sets the default export format (**PDF**, **PNG**
-  at 96 to 600 dpi, or **SVG**), whether to include the paper pattern, and whether exports ask where to save or
-  go straight to a folder. ⋯ → Export PDF… exports the page, section or notebook in that format (sections and
-  notebooks as PNG/SVG go into a folder, one image per sheet).
-* **Pen:** the tail eraser just works. The barrel button is set in Settings. Hovering shows the nib.
-* **Touch:** two fingers pan and pinch. Two-finger tap undoes, three-finger tap redoes. A finger never
-  draws unless you turn on *Draw with finger* in Settings.
-* **Page setup** (overflow menu): background, line spacing, grid size, colors, margin line, paper
-  size, orientation, or infinite canvas. Apply it to the page, the section or the notebook.
-* **Shortcuts** (OneNote defaults; change them in Settings → Shortcuts): Ctrl+N new page,
-  Ctrl+Alt+N subpage, Ctrl+T section, Ctrl+Alt+[ / ] promote/demote, Ctrl+PgUp/PgDn previous/next page,
-  Ctrl+1–5 tags, Ctrl+Z/Y, Ctrl+Shift+E export PDF, Ctrl+Shift+B sidebar, F11 focus mode.
+# Native AOT, self-contained, xcopy-deployable folder
+dotnet publish src\Nib.App -c Release -r win-x64 -p:Platform=x64 -o artifacts\app-win-x64
+
+# Native AOT tuned for a Core Ultra 200V (Lunar Lake), such as the Yoga 7 2-in-1's 256V
+dotnet publish src\Nib.App -c Release -r win-x64 -p:Platform=x64 -p:NibCpu=lunarlake -o artifacts\app-yoga7
+```
+
+The AOT link step needs `vswhere` on PATH: add `C:\Program Files (x86)\Microsoft Visual Studio\Installer`.
+
+In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** as the startup project and press F5.
+
+## Using Nib
+
+### The window
+
+| Area | What it does |
+|---|---|
+| **Top bar** | ☰ shows or hides the side menu. Next to it are the notebook › section breadcrumb and the page title (click to rename). The search pill in the middle opens Ctrl+K search. On the right are zoom (shown while zoomed), the page and view menu, and Settings. |
+| **Side menu** | Left column: the notebook switcher (with a menu to create, rename, recolor, move, export or delete notebooks), Recent, Starred, Tags, and the sections of the current notebook with their color dots. Right column: the pages of the section you're browsing, with title and last-edited time; subpages are indented. Clicking a section browses it without leaving your page, and clicking a page opens it. Drag pages to reorder them, or drop them on a section to move them; sections reorder the same way. The search box at the top searches every notebook. **Pin** it beside the page (wide windows), or let it **float** over the page with a soft edge shadow. It can sit on the left or the right. |
+| **Toolbar** | A floating dock over the page. Drag its handle to the top, bottom, left or right edge. Choose its buttons and their order in Settings › Workspace. |
+| **Minimap** | A small overview in the corner when the page is zoomed in or larger than the window. Drag the frame to move around the page. |
+| **Section tabs** | An optional strip of section tabs above the page (View menu or Settings › Workspace). |
+| **Focus mode (F11)** | Hides the top bar and side menu. The toolbar becomes a dock that also carries navigation, zoom, the side menu and an exit button. |
+
+### Tools
+
+| Key | Tool | Notes |
+|---|---|---|
+| 1 | **Pen** | One slot with presets. Tap the active pen to choose the nib, color, width, pressure curve, tilt and stabilizer, with a live preview stroke. |
+| 2 | **Highlighter** | Sits behind the ink. |
+| 3 | **Eraser** | Stroke or pixel erasing, with an adjustable size. The pen's tail eraser always works. |
+| 4 | **Lasso** | Select ink and text, then move, resize, rotate, recolor, cut, copy, paste or delete. A selection bar floats next to the selection. |
+| 5 | **Text** | Text boxes with headings, bullets, numbering, bold, italic, underline and spell check. |
+| 6 | **Shapes** | Draw a line, circle, ellipse, triangle or rectangle and hold the pen still for a moment to snap it clean. Lines and boxes lock to horizontal, vertical and 45° when close. Optionally fills closed shapes. |
+| 7 | **Fill bucket** | Fills an enclosed area under the ink. Small gaps still count as closed. |
+| | **Insert space** | Drag down or right to push content away, up or left to pull it back (add it to the toolbar). |
+
+**Nibs:** Ballpoint (even line, ignores tilt), Fountain (flat nib), Pencil (lean it to shade), Brush (press to
+spread the bristles, lean to lay them flat), Calligraphy (a crisp chisel that turns with tilt and barrel twist),
+Marker (a translucent felt tip that broadens when leaned), Watercolor (a pale wash under your ink: press for
+pigment, lean to spread it). The highlighter has its own tool.
+
+**Colors:** every color popover (pen, highlighter, fill, selection) has the palette, up to six recent colors
+shared by all tools, an eyedropper that picks a color from the page, and "More colors" for a full picker with
+hex and RGB/HSV entry.
+
+**Tags:** To Do (checkbox), Important, Question, Remember for later and Definition, on Ctrl+1 to Ctrl+5. The
+Tags view in the side menu lists tagged items across notebooks.
+
+### Pages
+
+- Fixed pages (A4, A5 or Letter, portrait or landscape) that add sheets as you write, or an infinite
+  canvas.
+- Backgrounds: blank, lined, squares, dot grid, graph paper and Cornell notes, with adjustable spacing, paper
+  color, line color and margin line. Set them per page, or as defaults for a section or notebook (Page setup).
+- Undo and redo per page (1,000 steps, kept for the 32 most recently left pages).
+
+### Pen, touch and touchpad
+
+- **Pen:** pressure, tilt and twist where the pen reports them. The barrel button can erase, lasso, right-click or
+  do nothing. Hovering shows a pointer shaped like the nib (or a dot, crosshair or ring; see Settings › Pointer).
+- **Touch:** two fingers pan and pinch-zoom with inertia. A two-finger tap undoes and a three-finger tap redoes.
+  Fingers don't draw unless you turn on *Draw with finger*. Palm rejection ignores touch while the pen is near,
+  for a short time after it leaves, and for contacts the size of a palm.
+- **Touchpad:** two-finger scrolling and pinch-zoom track your fingers 1:1.
+- **Mouse:** the wheel scrolls and Ctrl+wheel zooms.
+
+### Search (Ctrl+K)
+
+The search palette has tabs for All, Recent, Starred (favorites), Tags and Commands. Type to jump to any page in
+any notebook, or run commands such as new page, background, toolbar position, focus mode or export.
+
+### Export and backup
+
+- Export a page, section or notebook as **PDF** (vector ink, highlighter and pencil blended like on screen),
+  **PNG** (96 to 600 dpi) or **SVG**, with or without the paper pattern. Exports either ask where to save or go
+  straight to a folder (Settings › Saving & Export).
+- Back up all notebooks to one `.nibpkg` file and restore from it.
+- Move the notebook folder to another drive or OneDrive. Network drives are refused, because the database can be
+  damaged there.
+
+## Appearance
+
+Everything here is in **Settings › Appearance** and applies live.
+
+| Setting | Choices |
+|---|---|
+| **App theme** | Follow Windows, Light or Dark. |
+| **Accent color** | **Windows accent color** (default; leans a little toward the wallpaper), **Wallpaper colors**, or a **Custom color** from the color picker. It applies to both visual styles. With Wallpaper or Custom, the top bar takes a wash of the chosen color so it blends with the side menu. |
+| **Visual style** | **Automatic** (Aurora with the Immersive profile, Fluent otherwise), **Fluent** or **Aurora**. Ultra Fast always shows Fluent. |
+| **Window material** | Mica, Mica Alt, Acrylic or a solid color (Fluent only; Aurora brings its own backdrop). |
+| **Dark pages** | Show pages inverted in the dark theme (exports keep the real colors), optionally on pure black for OLED panels. |
+| **Animations** | A master switch, plus pane transitions, overlays, smooth canvas zoom and scroll, and press feedback, at Snappy, Normal or Relaxed pace. |
+
+### Fluent
+
+The Windows 11 look: Mica or Acrylic chrome tinted by your accent and wallpaper, acrylic menus and flyouts, and a
+calm tonal hierarchy from the title bar to the popovers.
+
+### Aurora
+
+A spatial glass style inspired by visionOS and adapted to Windows 11. It keeps Segoe and the Fluent icons, sits on
+Mica, and puts accent indicators where Windows does.
+
+- A deep backdrop gradient with soft color glows in your accent and secondary hue.
+- Thin frosted panels (side menu, toolbar, minimap, selection bar, search palette, menus) with bright glass edges,
+  a capsule toolbar with round buttons, and pill-shaped search and toasts.
+- **Pointer light:** a soft highlight lights each panel under its content and follows the mouse or a hovering
+  pen. The compositor places it from Windows' own pointer position, so tracking needs no app code per move and
+  costs nothing while the pointer is elsewhere.
+- **Depth:** the toolbar and minimap float on layered shadows. Small controls lift slightly while the pointer is
+  over them (a critically damped spring, no wobble), and the minimap card rises with a deeper shadow. Large panels
+  brighten their edge instead of scaling, fully when keyboard focus is inside.
+- **Readable:** every palette is computed for the chosen color, so text meets WCAG AA (4.5:1) and focus edges meet
+  3:1 for any accent. Unit tests check this for nine accents. Pages and ink keep their own colors; only the chrome
+  changes, because Nib is a reading and writing app first.
+- **Accessible motion:** touch never moves the light or lifts controls. With Windows' *Animation effects* off, the
+  light stays still and nothing lifts. With *Transparency effects* off, surfaces turn solid.
+
+## Performance profiles
+
+**Settings › Performance › Profile.** Ink latency is the top priority in every profile.
+
+| Profile | What it does |
+|---|---|
+| **Auto** (default) | Tuned to the detected hardware. On Lunar Lake (Core Ultra 200V) the ink thread is pinned to the P-cores while writing, there are 4 workers and the display refresh rate is boosted. On a 15 W ULV CPU (i5-8250U, UHD 620) it uses 2 workers, a lean tile cache and thermal-safe pacing, and it backs off on battery saver. |
+| **Balanced** | Full visual quality with low-latency ink on any PC. |
+| **Ultra Fast** | The lowest CPU, GPU and memory use: solid chrome and overlays, animations off, no wallpaper decoding, a throttled minimap and a lean cache. |
+| **Immersive** | Balanced's ink and cache budgets, every translucent surface kept on (even on battery saver), and the Aurora style under Automatic. |
+
+*Boost while writing* raises the display refresh rate and pins ink to the performance cores while the pen is
+near. Stroke prediction adapts to the display's refresh rate automatically, or you can set a fixed horizon.
+
+## Settings
+
+| Section | What's there |
+|---|---|
+| **Performance** | Profile, boost while writing, stroke prediction, debug overlay. |
+| **Pen & Tilt** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips. |
+| **Pointer** | Style (nib outline, dot, crosshair, ring, none), size, color, opacity, thickness, center dot, show while drawing, and the Windows cursor over the page. |
+| **Touch** | Draw with finger, palm rejection delay and size, two- and three-finger taps. |
+| **Workspace** | Toolbar position, button size, buttons and their order, side menu side, pinned side menu, section tabs, minimap. |
+| **Appearance** | Theme, accent color, visual style, window material, dark pages, animations (see [Appearance](#appearance)). |
+| **Saving & Export** | Notebook folder, backup and restore, export format, PNG resolution, paper pattern, save location. |
+| **Shortcuts** | Click a box and press the new key combination; duplicates are refused. |
+| **Device** | The detected display, pen and CPU, the active tuning and the prediction horizon. |
+
+## Keyboard shortcuts
+
+These are the defaults, which follow OneNote where it has an equivalent. Change them in Settings › Shortcuts;
+menus always show the current key next to each command.
+
+| Shortcut | Action |
+|---|---|
+| Ctrl+K | Search and quick switch |
+| Ctrl+N / Ctrl+Alt+N | New page / new subpage |
+| Ctrl+T | New section |
+| Ctrl+PgUp / Ctrl+PgDn | Previous / next page |
+| Ctrl+Alt+[ / Ctrl+Alt+] | Promote / demote page |
+| Ctrl+Z / Ctrl+Y | Undo / redo |
+| Ctrl+X / Ctrl+C / Ctrl+V / Delete | Cut / copy / paste / delete the selection |
+| Ctrl+1 … Ctrl+9 | Apply tag 1 to 9 |
+| Ctrl+Alt+Plus / Ctrl+Alt+Minus / Ctrl+Alt+0 | Zoom in / out / actual size |
+| Ctrl+Shift+E | Export |
+| Ctrl+Shift+B | Show or hide the side menu |
+| F11 | Focus mode |
+| 1 to 7 | Pen, highlighter, eraser, lasso, text, shapes, fill bucket |
+| Esc | Close search or the floating side menu, or leave focus mode |
+| Ctrl+Alt+Shift+F12 | Debug overlay (frame time, ink latency, UI stalls) |
+
+## Command-line options
+
+| Option | Effect |
+|---|---|
+| `--data <folder>` | Use another data folder (for testing on a copy of your notebooks). |
+| `--overlay` | Start with the debug overlay shown. |
+| `--perf --perf-out <folder> --perf-scenario <name>` | Run the performance harness used by `perf\run-perf.ps1`. |
+| `--wait-for <ms>` | Wait before starting (used by the harness). |
+| `--ui-check <folder>` | Development check, always with `--data` on a scratch copy. It renders the window in every theme, material, visual style and side-menu mode to PNGs and contact sheets, probes hit-testing across the side menu, checks the title box, runs a short navigation script, writes `report.txt` and exits. |
+
+## Where your data lives
+
+`%LOCALAPPDATA%\Nib\` holds:
+
+- `notebooks.db`: all notebooks, sections, pages and ink (SQLite)
+- `settings.json`: your settings
+- `crash.log`: written only if something goes wrong
+
+The installed app is in `%LOCALAPPDATA%\Programs\Nib`. Uninstalling or upgrading never touches your data.
 
 ## Repository layout
 
 ```
-src/Nib.Core          platform-independent engine: ink, geometry, model, editing, layout, codec, PDF, perf
-src/Nib.Storage       SQLite (winsqlite3), schema, background reader/writer, autosave
-src/Nib.App           WinUI 3 app: ink engine, Win2D rendering, shell, windowing, diagnostics
-tests/Nib.Core.Tests  xUnit tests incl. CPU budgets
-tests/Nib.PerfRunner  launches the AOT build, injects pen/touch/keys, enforces perf targets
+src/Nib.Core          platform-independent engine: ink, geometry, model, editing, layout, codec, PDF/SVG export, perf
+src/Nib.Storage       SQLite (the OS's winsqlite3), schema, background reader/writer, autosave
+src/Nib.App           WinUI 3 app: ink engine, Win2D rendering, shell (toolbar, side menu, palette, menus), windowing
+tests/Nib.Core.Tests  xUnit tests, including CPU budgets and WCAG contrast checks
+tests/Nib.PerfRunner  launches the AOT build, injects pen/touch/keys, enforces the perf targets
 perf/                 perf-targets.json, run-perf.ps1, Nib.wprp (ETW profile for WPA)
-docs/                 architecture, roadmap, parity table, test checklist
+installer/            WiX MSI definition, build-installer.ps1, build-and-install.cmd
+docs/                 architecture, roadmap, OneNote parity, test checklist, Yoga 7 tuning
 ```
 
-## Verification status
+## How it works
 
-What was checked before handing this over:
+- **Threads.** The UI thread runs XAML and never touches ink or pixels. A dedicated **ink thread** takes pen,
+  touch and mouse input from the swap chain panel, builds the wet stroke and renders. A **pacer** thread asks
+  for one frame per display refresh, and a **touchpad** thread reads the Precision Touchpad directly for 1:1
+  gestures.
+- **Rendering.** Pages are drawn in 512 × 512 tiles that are cached on the GPU; only new ink and the wet stroke
+  are drawn each frame. Predicted points are drawn as a tail that's replaced every frame, never stored.
+- **Pen models.** One geometry builder turns points into filled outlines for every nib, shared by the screen
+  renderer and the PDF/SVG exporters, so exports match what you see.
+- **Storage.** The custom **NIB1** stroke format takes about 6 bytes per point (8 with tilt) and keeps pressure,
+  tilt, twist, timing and the pen's dynamics with every stroke. SQLite saves run on their own writer thread.
+- **Shell styling.** `Shell\DesignTokens.cs` holds every surface, border and accent brush and restyles them in
+  place when the theme, accent or style changes. `Shell\UiAnimator.cs` runs all UI motion on the compositor,
+  interruptibly and with no layout passes. `Shell\GlassEffects.cs` adds Aurora's light, edges and depth.
 
-* **Core, storage and export** compile and pass all **127 unit tests** on .NET 10. This includes the
-  CPU budget tests (stroke geometry for every pen model stays under 1 ms on realistic handwriting).
-* **PDF export:** sample exports were rendered and inspected at 400 dpi (pressure variation, fountain
-  thick/thin, pencil tilt shading, highlighter behind ink, no seams), and pass `qpdf --check`.
-* **The WinUI app builds on Windows** (x64, Debug and Release) and launches: window opens, starter
-  notebook is created, no crash log. Fixes needed on first build: `InputPointerSource.Cursor`, the
-  predicted-points array, and no public `NotebookInfo` collection on `Sidebar` (XAML metadata).
-* **Native AOT builds with no warnings and runs** (first writable frame about 410 ms cold on the dev machine).
-  Under AOT, every class that implements a WinRT interface (or derives from a WinRT type) must be
-  `partial`, and styles/brushes can't be read from `Application.Resources` (the cast fails), so the
-  toolbar sets them in code. Publishing needs `vswhere` on PATH: add
-  `C:\Program Files (x86)\Microsoft Visual Studio\Installer`.
-* **Automated perf run (240 Hz Yoga 7, AOT build):** input to present p95 1.2 ms (target 8.2), effective
-  pen-to-pixel p95 5.5 ms (target 20, estimate; confirm with the camera procedure), cold start 330-490 ms
-  (1500), warm start 300 ms (500), page switch p95 19-36 ms (100) all PASS. UI thread longest stall passed
-  at 7.5 ms in the latest run; an earlier run saw one 1 s stall that did not recur. **Two targets still
-  fail:** pan/zoom dropped frames 2% (target 1%) and resize reflow 2 frames (target 1). The pan numbers
-  need a second look because the recorded frame intervals have a median of 0.15 ms on a 240 Hz panel,
-  which suggests the render loop is not paced by vsync during gestures; the 2% is also quantized to
-  whole percentiles. Run it from a normal desktop terminal: the runner needs real input injection.
-* **No perf target has been measured on real hardware yet.** Run `perf\run-perf.ps1` and the camera
-  procedure in `docs/TEST-CHECKLIST.md` §2. The 20 ms pen-to-pixel target at **60 Hz** depends on
-  pointer prediction (the math is in the checklist). At 120 Hz the model meets it without prediction.
+See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 
-## Known limitations of the MVP
+## Testing
 
-* Text is exported to PDF as glyph outlines: it looks exact but can't be selected or searched until v1.
-* Deferred to v1 (see the roadmap): search, thumbnails, section-group UI, custom tags, text format bar,
-  tables, images and printouts, Ink to Text/Shape/Math, ruler, curve editor and calibration, links,
-  Quick Note, recycle bin UI, PNG/SVG/Markdown export, print, import.
-* Page content isn't exposed to Narrator yet (the toolbar, sidebar and dialogs are).
+```powershell
+# Unit tests: core, storage and export, including CPU budgets and contrast checks
+dotnet test tests\Nib.Core.Tests -c Release
+
+# Full performance gate: unit tests, AOT publish and an automated perf run; exit code 0 means every target was met
+.\perf\run-perf.ps1 -Label "my device"
+
+# Visual check without touching your real notebooks
+Copy-Item "$env:LOCALAPPDATA\Nib\notebooks.db*" C:\Temp\nib-data\
+.\src\Nib.App\bin\x64\Release\net10.0-windows10.0.22621.0\win-x64\Nib.exe --data C:\Temp\nib-data --ui-check C:\Temp\nib-ui
+```
+
+The Release build is expected to compile with **0 warnings**. Pen-to-pixel latency should also be confirmed with
+the camera procedure in [docs/TEST-CHECKLIST.md](docs/TEST-CHECKLIST.md), since software timers can't see the
+display pipeline.
+
+## Known limitations
+
+- Text is exported to PDF as glyph outlines: it looks exact, but it can't be selected or searched in the PDF.
+- Image and PDF backgrounds (printouts), Ink to Text/Shape/Math, print and import are on the roadmap.
+- Page content isn't exposed to Narrator yet; the toolbar, side menu and dialogs are.
+- The installer is unsigned.
+
+## Further documents
+
+| Document | What it covers |
+|---|---|
+| [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) | Stack choices, projects, threading, rendering pipeline, data model, file format |
+| [docs/ROADMAP.md](docs/ROADMAP.md) | What's built, and what comes next |
+| [docs/ONENOTE-PARITY.md](docs/ONENOTE-PARITY.md) | Each OneNote feature: done, planned or excluded, with reasons |
+| [docs/TEST-CHECKLIST.md](docs/TEST-CHECKLIST.md) | Perf targets, camera latency procedure, pen, palm, taskbar, DPI, monitor and export tests |
+| [docs/DEVICE-YOGA7.md](docs/DEVICE-YOGA7.md) | Tuning for the Lenovo Yoga 7 2-in-1 14ILL10 (Core Ultra 7 256V, OLED, Yoga Pen) |

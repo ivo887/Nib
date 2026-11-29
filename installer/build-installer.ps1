@@ -4,12 +4,14 @@
 
 .EXAMPLE
   .\installer\build-installer.ps1                    # generic x64 build, runs on any x64 PC
-  .\installer\build-installer.ps1 -Cpu lunarlake     # tuned for Core Ultra 200V only
+  .\installer\build-installer.ps1 -Cpu avx2          # AVX2+FMA+BMI2+AES build for Core Ultra 7 256V and i5-8250U
+  .\installer\build-installer.ps1 -Cpu lunarlake     # tuned for Core Ultra 200V
+  .\installer\build-installer.ps1 -Cpu kabylake      # tuned for 8th-Gen Kaby Lake-R (i5-8250U)
   .\installer\build-installer.ps1 -Platform ARM64
 #>
 param(
     [ValidateSet("x64", "ARM64")] [string] $Platform = "x64",
-    [ValidateSet("", "lunarlake", "native")] [string] $Cpu = ""
+    [ValidateSet("", "avx2", "lunarlake", "kabylake", "native")] [string] $Cpu = ""
 )
 $ErrorActionPreference = "Stop"
 $root = Split-Path -Parent $PSScriptRoot

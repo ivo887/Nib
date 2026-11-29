@@ -210,7 +210,7 @@ public class PageAndUndoTests
     }
 
     [Fact]
-    public void Undo_is_unlimited_and_groups_collapse()
+    public void Undo_keeps_a_deep_history_and_groups_collapse()
     {
         var page = NewPage();
         for (int i = 0; i < 5000; i++) page.Execute(StrokesCommand.Add(TestStrokes.Make(TestStrokes.Line(i, 0, i, 10, 3), z: page.NextZ())));
@@ -218,12 +218,13 @@ public class PageAndUndoTests
         foreach (var s in page.Strokes.Take(10).ToList()) page.Execute(new StrokesCommand("Erase", new[] { s }, null));
         page.Undo.EndGroup();
         Assert.Equal(4990, page.Strokes.Count);
-        page.UndoLast();
+        page.UndoLast(); // the whole erase drag is one step
         Assert.Equal(5000, page.Strokes.Count);
         int undos = 0;
         while (page.UndoLast()) undos++;
-        Assert.Equal(5000, undos);
-        Assert.Empty(page.Strokes);
+        // The newest DefaultLimit steps are kept (the erase drag was one of them); older ones are dropped to bound memory.
+        Assert.Equal(UndoStack.DefaultLimit - 1, undos);
+        Assert.Equal(5000 - (UndoStack.DefaultLimit - 1), page.Strokes.Count);
     }
 
     [Fact]

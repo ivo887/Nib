@@ -46,8 +46,12 @@ internal sealed partial class TextVisual : IDisposable
     public float Height { get; private set; }
     public RichText Source { get; }
 
+    /// <summary>The device the layouts belong to; after a device loss the renderer rebuilds visuals made on the old one.</summary>
+    public CanvasDevice Device { get; }
+
     public TextVisual(ICanvasResourceCreator creator, TextContainer c, RichText? draft = null)
     {
+        Device = creator.Device;
         Source = draft ?? c.Text;
         float y = c.Y;
         int number = 0;
@@ -132,7 +136,7 @@ internal sealed partial class TextVisual : IDisposable
             if (s.Underline) layout.SetUnderline(pos, n, true);
             if (s.Strikethrough) layout.SetStrikethrough(pos, n, true);
             if (s.SizePt != baseStyle.SizePt) layout.SetFontSize(pos, n, s.SizeUnits);
-            if (s.Font is not null && s.Font != baseStyle.Font) layout.SetFontFamily(pos, n, s.Font);
+            if (s.Font != baseStyle.Font) layout.SetFontFamily(pos, n, s.Font ?? DefaultFont);
             layout.SetColor(pos, n, Colors2D.From(s.Color));
             pos += n;
         }
@@ -153,11 +157,12 @@ internal sealed partial class TextVisual : IDisposable
     {
         if (drawText)
         {
+            uint mappedBlack = map(0xFF000000);
+            if (mappedBlack != _appliedBlackMap) RecolorForDisplay(map, mappedBlack);
             foreach (var line in Lines)
             {
                 foreach (var (rect, color) in line.Highlights)
                     ds.FillRectangle(rect.Left, rect.Top, rect.Width, rect.Height, Colors2D.From(map(color)));
-                if (map(0xFF000000) != 0xFF000000) RecolorForDisplay(line, map);
                 ds.DrawTextLayout(line.Layout, line.X, line.Y, Colors2D.From(map(TextStyle.Default.Color)));
                 if (line.Prefix is not null)
                     ds.DrawText(line.Prefix, line.PrefixX, line.Y, Colors2D.From(map(line.PrefixColor)), line.PrefixFormat!);
@@ -175,13 +180,12 @@ internal sealed partial class TextVisual : IDisposable
     private static void TagGlyphs_Draw(TagDefinition def, bool isChecked, RectF rect, IShapeCanvas c) =>
         Nib.Core.Rendering.TagGlyphs.Draw(def, isChecked, rect.Left, rect.Top, rect.Width, c);
 
-    private bool _displayRecolored;
+    private uint _appliedBlackMap = 0xFF000000;
 
-    private void RecolorForDisplay(Line line, Func<uint, uint> map)
+    private void RecolorForDisplay(Func<uint, uint> map, uint mappedBlack)
     {
-        // Dark mode: rewrite run colors on the layout once (layouts are display-only objects).
-        if (_displayRecolored) return;
-        _displayRecolored = true;
+        // Rewrite run colors on the layout whenever the active display theme changes (light ↔ dark ↔ true-black).
+        _appliedBlackMap = mappedBlack;
         foreach (var l in Lines)
         {
             int pos = 0;
@@ -193,8 +197,16 @@ internal sealed partial class TextVisual : IDisposable
         }
     }
 
+    /// <summary>
+    /// A visual can be shared by two containers of the same text box (<c>Page.UpdateMeasuredHeight</c> carries it over), and the
+    /// older one may live on in undo history after the visual was released; the renderer rebuilds instead of drawing a disposed one.
+    /// </summary>
+    public bool IsDisposed { get; private set; }
+
     public void Dispose()
     {
+        if (IsDisposed) return;
+        IsDisposed = true;
         foreach (var l in Lines)
         {
             l.Layout.Dispose();

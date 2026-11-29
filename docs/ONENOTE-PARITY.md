@@ -24,7 +24,7 @@ planned (reason given). "Partial" notes explain what part of a feature is done a
 | Ruler | v1 | |
 | Protractor | excluded | Excluded by the brief. |
 | Insert Space | done | Both directions: push down/right, pull up/left. |
-| Undo/redo | done | Unlimited per page. Two-finger tap undoes, three-finger tap redoes. |
+| Undo/redo | done | 1,000 steps per page. Two-finger tap undoes, three-finger tap redoes. |
 | Draw with touch toggle | done | "Draw with finger" in Settings. |
 | Palm rejection | done | Touch is ignored while the pen hovers, for 450 ms after it leaves, and for palm-sized contacts. |
 | Galaxy/rainbow/glitter pens | excluded | Excluded by the brief (novelty pen effects). |

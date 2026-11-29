@@ -17,6 +17,7 @@ public static class TagGlyphs
 {
     public static void Draw(TagDefinition tag, bool isChecked, float x, float y, float size, IShapeCanvas c)
     {
+        if (!(size > 0f) || !float.IsFinite(size) || !float.IsFinite(x) || !float.IsFinite(y)) return;
         float s = size;
         Span<Vector2> buf = stackalloc Vector2[12];
         switch (tag.Symbol)

@@ -34,6 +34,16 @@ internal sealed unsafe class WindowManager : IDisposable
     public event Action? DisplayModeChanged;
     /// <summary>A convertible was folded into or out of tablet posture ("ConvertibleSlateMode"), on the UI thread.</summary>
     public event Action? PostureChanged;
+    /// <summary>Desktop wallpaper or immersive color set changed, on the UI thread.</summary>
+    public event Action? WallpaperChanged;
+    /// <summary>Battery / AC or Windows Energy Saver state changed, on the UI thread.</summary>
+    public event Action? PowerStateChanged;
+    /// <summary>
+    /// Windows is ending the session (shutdown, restart, sign-out) or Restart Manager is closing Nib (an installer). Raised
+    /// synchronously on the UI thread from WM_ENDSESSION: the process may be terminated as soon as the handler returns.
+    /// </summary>
+    public event Action? SessionEnding;
+    private const uint WM_ENDSESSION = 0x0016;
 
     public Insets SafeArea { get; private set; } = Insets.Zero;
     public AppWindow AppWindow => _appWindow;
@@ -92,10 +102,10 @@ internal sealed unsafe class WindowManager : IDisposable
         var pos = _appWindow.Position;
         var size = _appWindow.Size;
         var work = ToRect(da.WorkArea);
-        // For a maximized window, keep its previous restored rectangle if we had one.
+        // For a maximized or full-screen window, keep its previous restored rectangle if we had one.
         string key = MonitorKey(da);
-        if (max && _store.ByMonitor.TryGetValue(key, out var prev))
-            _store.Remember(key, prev with { Maximized = true, FullScreen = false });
+        if ((max || IsFullScreen) && _store.ByMonitor.TryGetValue(key, out var prev))
+            _store.Remember(key, prev with { Maximized = max, FullScreen = false });
         else
             _store.Remember(key, PlacementCalculator.ToSaved(new RectI(pos.X, pos.Y, size.Width, size.Height), work, max, IsFullScreen));
     }
@@ -110,8 +120,8 @@ internal sealed unsafe class WindowManager : IDisposable
         try
         {
             _inputPane = InputPaneInterop.GetForWindow(_hwnd);
-            _inputPane.Showing += (_, e) => { _occluded = ToPhysical(e.OccludedRect); Recompute(); };
-            _inputPane.Hiding += (_, _) => { _occluded = default; Recompute(); };
+            _inputPane.Showing += OnInputPaneShowing;
+            _inputPane.Hiding += OnInputPaneHiding;
         }
         catch (Exception)
         {
@@ -119,6 +129,9 @@ internal sealed unsafe class WindowManager : IDisposable
         }
         Recompute();
     }
+
+    private void OnInputPaneShowing(InputPane sender, InputPaneVisibilityEventArgs args) { _occluded = ToPhysical(args.OccludedRect); Recompute(); }
+    private void OnInputPaneHiding(InputPane sender, InputPaneVisibilityEventArgs args) { _occluded = default; Recompute(); }
 
     private void OnAppWindowChanged(AppWindow sender, AppWindowChangedEventArgs args)
     {
@@ -150,15 +163,32 @@ internal sealed unsafe class WindowManager : IDisposable
             {
                 // Below this the shell cannot lay itself out; scale with the monitor the window is on.
                 var info = (Win32.MINMAXINFO*)lParam;
-                double scale = Math.Max(1, Win32.GetDpiForWindow(hwnd)) / 96.0;
+                uint dpi = Win32.GetDpiForWindow(hwnd);
+                double scale = (dpi > 0 ? dpi : 96u) / 96.0;
                 info->ptMinTrackSize.X = (int)Math.Ceiling(MinWidthDips * scale);
                 info->ptMinTrackSize.Y = (int)Math.Ceiling(MinHeightDips * scale);
             }
+            if (msg == WM_ENDSESSION && wParam != IntPtr.Zero)
+                self?.SessionEnding?.Invoke(); // synchronously: there is no later
             if (msg == Win32.WM_DISPLAYCHANGE)
                 self?._window.DispatcherQueue.TryEnqueue(() => self.DisplayModeChanged?.Invoke());
-            else if (msg == Win32.WM_SETTINGCHANGE && lParam != IntPtr.Zero
-                     && Marshal.PtrToStringUni(lParam) == "ConvertibleSlateMode")
-                self?._window.DispatcherQueue.TryEnqueue(() => self.PostureChanged?.Invoke());
+            else if (msg == Win32.WM_POWERBROADCAST && (int)wParam == Win32.PBT_APMPOWERSTATUSCHANGE)
+                self?._window.DispatcherQueue.TryEnqueue(() => self.PowerStateChanged?.Invoke());
+            else if (msg == Win32.WM_SETTINGCHANGE)
+            {
+                if ((int)wParam == Win32.SPI_SETDESKWALLPAPER)
+                {
+                    self?._window.DispatcherQueue.TryEnqueue(() => self.WallpaperChanged?.Invoke());
+                }
+                else if (lParam != IntPtr.Zero)
+                {
+                    string? area = Marshal.PtrToStringUni(lParam);
+                    if (area == "ConvertibleSlateMode")
+                        self?._window.DispatcherQueue.TryEnqueue(() => self.PostureChanged?.Invoke());
+                    else if (area is "ImmersiveColorSet" or @"Control Panel\Desktop")
+                        self?._window.DispatcherQueue.TryEnqueue(() => self.WallpaperChanged?.Invoke());
+                }
+            }
         }
         catch { /* never throw across the native boundary */ }
         return Win32.DefSubclassProc(hwnd, msg, wParam, lParam);
@@ -172,11 +202,14 @@ internal sealed unsafe class WindowManager : IDisposable
         if (_appWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Restored })
         {
             var da = DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Nearest);
-            var work = ToRect(da.WorkArea);
-            var r = new RectI(_appWindow.Position.X, _appWindow.Position.Y, _appWindow.Size.Width, _appWindow.Size.Height);
-            var target = PlacementCalculator.FollowWorkArea(r, _lastWork, work);
-            if (target != r) _appWindow.MoveAndResize(new RectInt32(target.X, target.Y, target.Width, target.Height));
-            _lastWork = work;
+            if (da is not null)
+            {
+                var work = ToRect(da.WorkArea);
+                var r = new RectI(_appWindow.Position.X, _appWindow.Position.Y, _appWindow.Size.Width, _appWindow.Size.Height);
+                var target = PlacementCalculator.FollowWorkArea(r, _lastWork, work);
+                if (target != r) _appWindow.MoveAndResize(new RectInt32(target.X, target.Y, target.Width, target.Height));
+                _lastWork = work;
+            }
         }
         else if (DisplayArea.GetFromWindowId(_appWindow.Id, DisplayAreaFallback.Nearest) is { } display) _lastWork = ToRect(display.WorkArea);
         Recompute();
@@ -255,11 +288,6 @@ internal sealed unsafe class WindowManager : IDisposable
         Recompute();
     }
 
-    public void ExitFullScreen()
-    {
-        if (IsFullScreen) _appWindow.SetPresenter(AppWindowPresenterKind.Default);
-    }
-
     // ------------------------------------------------------------------ helpers
 
     private static RectI ToRect(RectInt32 r) => new(r.X, r.Y, r.Width, r.Height);
@@ -281,6 +309,12 @@ internal sealed unsafe class WindowManager : IDisposable
     public void Dispose()
     {
         _appWindow.Changed -= OnAppWindowChanged;
+        if (_inputPane is not null)
+        {
+            _inputPane.Showing -= OnInputPaneShowing;
+            _inputPane.Hiding -= OnInputPaneHiding;
+            _inputPane = null;
+        }
         if (_subclassed) Win32.RemoveWindowSubclass(_hwnd, &SubclassProc, 1);
         if (ReferenceEquals(s_instance, this)) s_instance = null;
     }

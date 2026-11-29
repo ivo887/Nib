@@ -29,7 +29,7 @@
                 <Setter Property="Background" Value="Transparent" />
             </Style>
             <x:Double x:Key="ToolGlyphSize">18</x:Double>
-            <SolidColorBrush x:Key="DeskBrush" Color="#FFE9E9EC" />
+            <SolidColorBrush x:Key="DeskBrush" Color="#FFF1F2F5" />
         </ResourceDictionary>
     </Application.Resources>
 </Application>

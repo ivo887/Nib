@@ -20,7 +20,7 @@ public static class ColorUtil
     /// <summary>The color an ink of the given strength leaves on white paper: c' = 1 − s·(1 − c).</summary>
     public static uint OverWhite(uint color, float strength)
     {
-        float s = Math.Clamp(strength, 0f, 1f);
+        float s = float.IsNaN(strength) ? 0f : Math.Clamp(strength, 0f, 1f);
         return Argb(255,
             (byte)MathF.Round(255f - s * (255 - R(color))),
             (byte)MathF.Round(255f - s * (255 - G(color))),
@@ -54,8 +54,10 @@ public static class ColorUtil
             h /= 6f;
         }
         // Map lightness 1 → 0.12 (paper; 0 for true black) and 0 → 0.9 (ink); keep mid tones readable.
+        // Desaturate pale ruling/grid colors (l > 0.72) in dark mode so baby-blue paper lines become calm neutral rules
+        // that harmonize with any user theme instead of clashing over dark/OLED pages.
         float nl = trueBlack ? 0.9f - l * 0.9f : 0.9f - l * 0.78f;
-        float ns = s * 0.85f;
+        float ns = l > 0.72f ? s * 0.20f : s * 0.85f;
         HslToRgb(h, ns, nl, out r, out g, out b);
         return Argb(A(color), (byte)MathF.Round(r * 255), (byte)MathF.Round(g * 255), (byte)MathF.Round(b * 255));
     }

@@ -41,7 +41,7 @@ Nib.sln
 | Geometry | `StrokeGeometryBuilder`, `NibModel` | Points → filled outline per pen model (see §5). Output goes through `IStrokeRunSink`, so screen (Win2D) and PDF share one implementation. |
 | Rendering | `PageRenderer`, `TileCache`, `Win2DRunSink`, `TextVisual` | Tiles, wet layer, overlays, text layout. |
 | Model | `Page`, `Stroke`, `TextContainer`, `RichText`, `PageLayout`, `BackgroundSpec`, `TagDefinition` | Strokes, text and layouts are immutable, so an edit creates a new instance with the same id, and autosave and export threads can hold them without copying. `Page` is the mutable container, and only the ink thread changes it. |
-| Editing | `UndoStack`, `StrokeEraser`, `SelectionOps`, `TagOps` | Unlimited per-page undo; stroke and pixel erase; lasso transform/recolor/copy; tags. |
+| Editing | `UndoStack`, `StrokeEraser`, `SelectionOps`, `TagOps` | Per-page undo (1,000 steps per page; kept for the 32 most recently left pages); stroke and pixel erase; lasso transform/recolor/copy; tags. |
 | Spatial | `SpatialGrid` | Uniform grid over page units. Eraser, lasso, hit tests and tile queries are O(nearby strokes). |
 | Storage | `NoteStore`, `StorageService`, `AutosaveTracker` | Schema, incremental saves, background reads. |
 | Shell | `MainWindow` (+ `.Notebooks`, `.Dialogs`), `Toolbar`, `ToolFlyouts`, `Sidebar`, `TextEditorOverlay` | XAML UI. |
@@ -64,6 +64,7 @@ Nib.sln
  Storage writer thread  ◄──────────── debounced autosave; SQLite WAL writes
  Storage reader thread  ────────────► page loads and neighbour preloads (prev/next page)
  Thread pool                          PDF export
+ Frame pacer thread                   while a fling animates: one ink-thread frame per compositor tick
  Watchdog thread                      UiStallWatchdog: pings the UI thread and records stalls > 8 ms
 ```
 
@@ -73,7 +74,13 @@ Nib.sln
   The GC runs in `SustainedLowLatency` mode.
 * **Rendering is coalesced.** Pointer events only update state. One render is queued at low dispatcher
   priority, so it runs after every pending input event has been processed: one frame per batch of
-  input, never one frame per point.
+  input, never one frame per point. Hover reports that would not visibly move the pointer (less than
+  half a pixel, or a pointer style of None) draw no frame at all.
+* **Animation is paced to the display.** Present does not block on the composition swap chain, so a
+  fling that re-queued itself drew hundreds of frames a second that were never shown. `FramePacer`
+  waits on its own thread for the compositor clock (`DCompositionWaitForCompositorClock`; on Windows 10
+  a high-resolution timer at the refresh period) and asks for one frame per tick. Input-driven frames
+  (ink, erasing, gestures) are never paced.
 * **Tool changes apply on the next stroke.** The UI replaces an immutable `ToolState` reference. The
   ink thread reads it at pointer-down. Nothing waits on a dispatcher.
 * **The UI thread only does UI work.** Disk I/O, page loading, export and settings writes run
@@ -83,7 +90,11 @@ Nib.sln
 
 Device: a D3D11 device whose DXGI maximum frame latency is set to **1** (the default is 3, which adds up
 to two refresh periods of ink latency), wrapped with `CanvasDevice.CreateFromDirect3D11Device`. If that
-fails, Nib falls back to a default Win2D device.
+fails, Nib falls back to a default Win2D device. With a plain swap chain Win2D leaves noticing a lost device
+(driver update or reset, GPU removed) to the app: drawing and input handlers catch the device-lost error, and
+`RecreateDevice` rebuilds the device, swap chain, tiles, wet layer and every page's cached geometry and text
+layouts. Stroke and text visuals remember their device, so ones held outside a page (undo history, clipboard)
+are rebuilt instead of drawn with the old device.
 
 Each frame, in order:
 
@@ -99,7 +110,9 @@ Each frame, in order:
    tile rectangles. Only visible tiles are drawn, so a page with 10,000+ strokes costs no more per frame
    than a page with ten.
 3. **Wet layer.** The active stroke is drawn incrementally from its last stable point, plus the
-   predicted tail from `PointerPredictor` (15 ms by default, adjustable from 0 to 30 ms).
+   predicted tail from `PointerPredictor` (15 ms by default, adjustable from 0 to 30 ms). Only the
+   pixel-snapped bounds of what the stroke has drawn are composited onto the frame (the rest of the
+   layer is clear), instead of a full-screen copy every frame.
 4. **Overlays.** Lasso path, selection handles, eraser circle, hover cursor (sized and shaped like the
    current nib), and the insert-space guide.
 5. **Present.** When a zoom gesture ends, the view settles to the nearest tile zoom level, so tiles are
@@ -166,9 +179,19 @@ TagDefinition (id, name, symbol, color, checkbox?, shortcut 1–9)
 * Strokes and text containers are one row each (`WITHOUT ROWID`, key `(page_id, id)`), so autosave writes
   only what changed. Changes are debounced (300 ms after the last edit), collected on the ink thread
   as an immutable `PageChangeSet` and written by the storage writer thread. Writes are last-write-wins per id, so
-  undo/redo storms stay correct. On close, the app flushes and waits.
-* Crash safety: WAL plus small per-change transactions means a crash loses at most the debounce window.
+  undo/redo storms stay correct. While edits keep coming, a save still happens at least every 3 s. On close, and
+  when Windows ends the session (`WM_ENDSESSION`: shutdown, restart, sign-out, an installer closing Nib), the app
+  commits the open text box, flushes and waits.
+* Failed saves are never dropped. `SaveQueue` keeps a change set that failed for a reason that can clear up (disk
+  full, file locked or read-only, I/O error) together with everything after it, writes them strictly oldest first
+  once saving works again (retried every 5 s), and tells the user. A change set that can never be written (it breaks
+  a constraint) is logged and skipped so it cannot block later saves.
+* Typed text is saved while typing: the editor sends its draft at least every 2 s and the engine keeps it on the page
+  without an undo step (the edit is one step when it is committed).
+* Crash safety: WAL plus small per-change transactions means a crash loses at most the debounce window (≤ 3 s).
+  Damaged rows (stroke or text blobs, layout JSON) are skipped instead of failing the page or list they belong to.
   Unhandled exceptions are written to `crash.log`.
+* One Nib per set of notebooks (`AppInstance` keyed by the data folder): a second launch brings the open window forward.
 
 **NIB1 stroke blob** (all integers are LEB128 varints, signed values zig-zag encoded, per-point values
 delta-encoded):
@@ -200,10 +223,10 @@ defaults are JSON from a source-generated serializer, so they are AOT-safe.
   never comes back under a taskbar that moved.
 * The toolbar docks top, bottom, left or right, and the sidebar can sit on either side. Left/right
   docking keeps tools away from the writing hand. When docked at the top, the toolbar sits inside the
-  title bar, so it costs no page height. `ResponsiveLayout` makes the layout decisions: on narrow or
-  portrait windows the sidebar overlays the page instead of pushing it, and a top toolbar that no
-  longer fits moves to the bottom edge. It is a set of pure functions, unit-tested for 3:2, 16:10,
-  16:9, 4:3 and ultrawide, in portrait and landscape.
+  title bar, so it costs no page height. `NavigatorLayoutRules` and `TopBarLayoutRules` make the
+  layout decisions: the navigator overlays the page by default, so opening it never reflows the
+  canvas, and it can be pinned inline on windows at least 900 DIPs wide; the top bar steps down to a
+  compact search box and zoom control as the window narrows. They are pure, unit-tested functions.
 * On a resize, the ink thread resizes the swap chain and redraws from cached tiles in the same frame,
   so no blank areas appear. Zoom presets are page width, 100% and fit page. Focus mode uses the
   full-screen presenter.
@@ -242,9 +265,11 @@ defaults are JSON from a source-generated serializer, so they are AOT-safe.
 * `PerformanceMode` runs on the ink thread and is driven by pen hover. When the pen comes near, it calls
   `DCompositionBoostCompositorClock(TRUE)` and `SetThreadSelectedCpuSets` with the performance cores.
   On pen-down it re-asserts the boost at most once a second. 1.5 s after the pen leaves, it releases
-  both.
+  both. While Windows Energy Saver is on (`GetSystemPowerStatus`, read at most every 5 s) it requests
+  neither.
 * At pen-down the engine re-reads the compositor refresh rate (`DwmGetCompositionTimingInfo`), so the
-  prediction horizon and dropped-frame accounting follow refresh-rate changes.
+  prediction horizon and dropped-frame accounting follow refresh-rate changes. This and the boost are
+  calls into DWM, so they run right after the stroke's first frame is presented, not before it.
 * `WindowFeedback` turns off Windows' pen tap, press-and-hold, right-tap and barrel visuals
   (`SetWindowFeedbackSetting`) for the window and its child windows.
 * `WindowManager` raises `PostureChanged` on `WM_SETTINGCHANGE("ConvertibleSlateMode")` and

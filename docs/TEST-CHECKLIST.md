@@ -53,6 +53,34 @@ Manual checks for the automated targets:
 - [ ] A section with 1,000 pages: the sidebar scrolls smoothly, and switching pages stays ≤ 100 ms.
 - [ ] Change pen, color and width rapidly between strokes. The very next stroke always uses the new tool.
 
+Power (these frames are skipped or paced, so check that nothing visible changed):
+- [ ] Fling the page with two fingers. The overlay's frame time sits at one refresh period (16.7 ms at
+  60 Hz, 8.3 ms at 120 Hz) during the fling, not near 0, and the fling decays as smoothly as before.
+- [ ] Hold the pen still in hover range for 10 s with the overlay open: the frame time stops updating
+  (no frames are drawn while the pointer doesn't visibly move). Moving the pen redraws the pointer at once.
+- [ ] Write with every nib, including the highlighter, pencil and watercolor, near all four edges of the
+  page and with wide widths. The wet stroke is never clipped or cut off before the pen lifts.
+- [ ] Type in a text box, close it, then leave the window idle: Task Manager shows Nib at 0% CPU.
+- [ ] With Windows Energy Saver on, hovering shows *performance mode paused (energy saver)* in the
+  overlay, ink still keeps up, and the overlay's prediction follows the refresh rate Windows chose.
+
+Reliability (these paths cannot be exercised by the automated suite):
+- [ ] Type steadily into a text box for 10 s, then end Nib in Task Manager without leaving the box. Reopen:
+  the text is there except, at most, the last 2-3 seconds.
+- [ ] Write a few strokes, switch pages with Ctrl+PgDn while the pen is still down or while erasing. Come back:
+  the stroke and the erase are there after a restart too.
+- [ ] Make the data folder read-only (or fill the drive) and write: a message says Nib can't save and keeps
+  trying. Make it writable again: "All changes saved" appears and the strokes are there after a restart.
+- [ ] Start Nib a second time: no second window opens; the open one comes to the front (also when minimized).
+- [ ] Settings → Saving → Change folder: a network share or mapped network drive is refused with a message;
+  a OneDrive folder is accepted, with the warning about opening it on two PCs.
+- [ ] GPU reset: with the Graphics Tools optional feature installed, run `dxcap -forcetdr` (or update the
+  graphics driver) while Nib is open and while writing. Nib keeps running; the page, text boxes and the
+  stroke being written come back within a second; undo of an earlier erase still draws correctly.
+- [ ] Pointer style Nib or Hidden: the Windows cursor is hidden over the page only. Moving to the toolbar
+  shows the arrow at once, and other apps' cursors (including crosshairs) are never affected.
+- [ ] Restart Windows with Nib open and a text box being edited: the text and the last strokes are there afterwards.
+
 ## 2. Pen-to-pixel latency (camera)
 
 You need a phone camera at **240 fps** or faster (960 fps is better), a ruler with mm marks taped to the
@@ -121,7 +149,7 @@ touchdown detection, which is often slower than in-stroke reporting, so record i
 - [ ] Lasso: move, scale (corner handles), rotate, recolor, copy/cut/paste and delete each undo and redo
   correctly.
 - [ ] Insert space pushes down and right, and pulls up and left. Text containers move with the ink.
-- [ ] Undo/redo is unlimited per page and kept separately for each page. Visit more than 6 other pages
+- [ ] Undo/redo keeps 1,000 steps per page, separately for each page. Visit more than 6 other pages
   (so the page is evicted from memory and reloaded), come back, and undo all the way to empty.
 - [ ] The highlighter over ink: ink stays black, and overlapping passes of one highlighter stroke don't
   darken.
@@ -136,6 +164,10 @@ touchdown detection, which is often slower than in-stroke reporting, so record i
 - [ ] Two-finger pan and pinch stay locked to the refresh rate, inertia decays smoothly, and the view
   settles crisp.
 - [ ] Two-finger tap undoes and three-finger tap redoes, with no accidental triggers while pinching.
+- [ ] Pinch, then lift the fingers one after the other: the page stays where it is (no fling). A quick
+  two-finger flick still flings, straight, even when the fingers don't lift together.
+- [ ] Start a two-finger pan and let Windows take a finger (swipe in from a screen edge, or open a flyout or
+  Alt+Tab mid-gesture). Afterwards one finger only pans; nothing zooms or jumps by itself.
 - [ ] Mouse wheel scrolls, Shift+wheel scrolls horizontally, Ctrl+wheel zooms around the cursor.
 
 ## 7. Taskbar, work area and on-screen panels

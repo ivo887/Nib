@@ -43,8 +43,10 @@ public static class BackgroundPattern
             return;
         }
         float sh = layout.SheetHeight;
-        int first = Math.Max(0, (int)MathF.Floor(visible.Top / sh));
-        int last = Math.Min(layout.SheetCount - 1, (int)MathF.Floor(visible.Bottom / sh));
+        if (!(sh > 0f) || !float.IsFinite(sh)) return;
+        int sheetCount = Math.Max(1, layout.SheetCount);
+        int first = (int)Math.Clamp(Math.Floor((double)visible.Top / sh), 0, sheetCount);
+        int last = (int)Math.Clamp(Math.Floor((double)visible.Bottom / sh), -1, sheetCount - 1);
         for (int i = first; i <= last; i++)
         {
             var sheet = layout.SheetRect(i);
@@ -57,15 +59,16 @@ public static class BackgroundPattern
 
     private static void EmitPattern(BackgroundSpec bg, RectF sheet, RectF clip, float zoom, IBackgroundSink sink, bool infinite)
     {
-        float spacing = MathF.Max(bg.Spacing, 2f);
-        bool minorVisible = spacing * zoom >= 3.5f;
+        float spacing = float.IsFinite(bg.Spacing) ? MathF.Max(bg.Spacing, 2f) : 2f;
+        float z = float.IsFinite(zoom) && zoom > 0f ? zoom : 0f;
+        bool minorVisible = spacing * z >= 3.5f;
         switch (bg.Kind)
         {
             case BackgroundKind.Lined:
             {
                 float top = infinite ? float.NegativeInfinity : sheet.Top + HeaderHeight;
                 if (minorVisible) HorizontalRules(sheet, clip, top, sheet.Bottom, spacing, sheet.Left, sheet.Right, bg.LineColor, LineWidth, sink, infinite);
-                if (bg.MarginLine) VerticalLine(sheet.Left + MarginX, clip, sheet, bg.MarginColor, MarginWidth, sink, infinite);
+                if (bg.MarginLine) VerticalLine((infinite ? 0f : sheet.Left) + MarginX, clip, sheet, bg.MarginColor, MarginWidth, sink, infinite);
                 break;
             }
             case BackgroundKind.Grid:
@@ -75,7 +78,7 @@ public static class BackgroundPattern
             {
                 int major = Math.Max(2, bg.MajorEvery);
                 if (minorVisible) Grid(sheet, clip, spacing, bg.LineColor, LineWidth * 0.8f, sink, infinite, major, bg.MajorLineColor);
-                else if (spacing * major * zoom >= 3.5f) Grid(sheet, clip, spacing * major, bg.MajorLineColor, MajorLineWidth, sink, infinite, 0, 0);
+                else if (spacing * major * z >= 3.5f) Grid(sheet, clip, spacing * major, bg.MajorLineColor, MajorLineWidth, sink, infinite, 0, 0);
                 break;
             }
             case BackgroundKind.Dots:
@@ -86,6 +89,9 @@ public static class BackgroundPattern
                 if (infinite)
                 {
                     if (minorVisible) HorizontalRules(sheet, clip, float.NegativeInfinity, float.PositiveInfinity, spacing, clip.Left, clip.Right, bg.LineColor, LineWidth, sink, true);
+                    // An endless canvas has no title band or summary box, but the cue column is what makes it Cornell:
+                    // without it, picking "Cornell notes" on an infinite page looked identical to plain ruled lines.
+                    VerticalLine(CornellCueWidth, clip, sheet, bg.MajorLineColor, MajorLineWidth, sink, infinite: true);
                     break;
                 }
                 float summaryTop = sheet.Bottom - CornellSummaryHeight;
@@ -110,11 +116,18 @@ public static class BackgroundPattern
     {
         float x0 = MathF.Max(left, clip.Left), x1 = MathF.Min(right, clip.Right);
         if (x1 <= x0) return;
-        float origin = infinite ? 0f : top;
-        float start = MathF.Max(clip.Top, infinite ? clip.Top : top);
-        int k = (int)MathF.Ceiling((start - origin) / spacing);
-        for (float y = origin + k * spacing; y <= clip.Bottom && y <= bottom; y += spacing)
+        double origin = infinite ? 0.0 : top;
+        double start = Math.Max((double)clip.Top, infinite ? (double)clip.Top : (double)top);
+        double end = Math.Min((double)clip.Bottom, (double)bottom);
+        if (!infinite) end = Math.Min(end, (double)bottom - 0.5);
+        if (end < start || !double.IsFinite(start) || !double.IsFinite(end)) return;
+        double dk0 = Math.Ceiling((start - origin) / spacing);
+        double dk1 = Math.Floor((end - origin) / spacing);
+        if (dk1 < dk0 || dk1 - dk0 > 100_000) return;
+        long k0 = (long)dk0, k1 = (long)dk1;
+        for (long k = k0; k <= k1; k++)
         {
+            float y = (float)(origin + k * (double)spacing);
             if (!infinite && y >= bottom - 0.5f) break;
             sink.Line(x0, y, x1, y, width, color);
         }
@@ -137,25 +150,48 @@ public static class BackgroundPattern
 
     private static void Grid(RectF sheet, RectF clip, float spacing, uint color, float width, IBackgroundSink sink, bool infinite, int majorEvery, uint majorColor)
     {
-        float ox = infinite ? 0 : sheet.Left, oy = infinite ? 0 : sheet.Top;
-        int kx0 = (int)MathF.Ceiling((clip.Left - ox) / spacing), kx1 = (int)MathF.Floor((clip.Right - ox) / spacing);
-        int ky0 = (int)MathF.Ceiling((clip.Top - oy) / spacing), ky1 = (int)MathF.Floor((clip.Bottom - oy) / spacing);
+        double ox = infinite ? 0.0 : sheet.Left, oy = infinite ? 0.0 : sheet.Top;
+        double invSpacing = 1.0 / spacing;
+        double dx0 = Math.Ceiling((clip.Left - ox) * invSpacing), dx1 = Math.Floor((clip.Right - ox) * invSpacing);
+        double dy0 = Math.Ceiling((clip.Top - oy) * invSpacing), dy1 = Math.Floor((clip.Bottom - oy) * invSpacing);
+        if (!double.IsFinite(dx0) || !double.IsFinite(dx1) || !double.IsFinite(dy0) || !double.IsFinite(dy1)) return;
+        if (dx1 - dx0 > 100_000 || dy1 - dy0 > 100_000) return;
+        long kx0 = (long)dx0, kx1 = (long)dx1, ky0 = (long)dy0, ky1 = (long)dy1;
+        if (majorEvery <= 0)
+        {
+            for (long k = kx0; k <= kx1; k++)
+            {
+                float x = (float)(ox + k * (double)spacing);
+                sink.Line(x, clip.Top, x, clip.Bottom, width, color);
+            }
+            for (long k = ky0; k <= ky1; k++)
+            {
+                float y = (float)(oy + k * (double)spacing);
+                sink.Line(clip.Left, y, clip.Right, y, width, color);
+            }
+            return;
+        }
         // Minor lines first, majors on top.
-        for (int pass = 0; pass < (majorEvery > 0 ? 2 : 1); pass++)
+        int rx0 = (int)Mod(kx0, majorEvery), ry0 = (int)Mod(ky0, majorEvery);
+        for (int pass = 0; pass < 2; pass++)
         {
             bool majorPass = pass == 1;
-            for (int k = kx0; k <= kx1; k++)
+            int remX = rx0;
+            for (long k = kx0; k <= kx1; k++)
             {
-                bool isMajor = majorEvery > 0 && Mod(k, majorEvery) == 0;
-                if (majorEvery > 0 && isMajor != majorPass) continue;
-                float x = ox + k * spacing;
+                bool isMajor = remX == 0;
+                if (++remX == majorEvery) remX = 0;
+                if (isMajor != majorPass) continue;
+                float x = (float)(ox + k * (double)spacing);
                 sink.Line(x, clip.Top, x, clip.Bottom, isMajor ? MajorLineWidth : width, isMajor ? majorColor : color);
             }
-            for (int k = ky0; k <= ky1; k++)
+            int remY = ry0;
+            for (long k = ky0; k <= ky1; k++)
             {
-                bool isMajor = majorEvery > 0 && Mod(k, majorEvery) == 0;
-                if (majorEvery > 0 && isMajor != majorPass) continue;
-                float y = oy + k * spacing;
+                bool isMajor = remY == 0;
+                if (++remY == majorEvery) remY = 0;
+                if (isMajor != majorPass) continue;
+                float y = (float)(oy + k * (double)spacing);
                 sink.Line(clip.Left, y, clip.Right, y, isMajor ? MajorLineWidth : width, isMajor ? majorColor : color);
             }
         }
@@ -163,14 +199,21 @@ public static class BackgroundPattern
 
     private static void Dots(RectF sheet, RectF clip, float spacing, uint color, IBackgroundSink sink, bool infinite)
     {
-        float ox = infinite ? 0 : sheet.Left, oy = infinite ? 0 : sheet.Top;
-        int kx0 = (int)MathF.Ceiling((clip.Left - ox) / spacing), kx1 = (int)MathF.Floor((clip.Right - ox) / spacing);
-        int ky0 = (int)MathF.Ceiling((clip.Top - oy) / spacing), ky1 = (int)MathF.Floor((clip.Bottom - oy) / spacing);
+        double ox = infinite ? 0.0 : sheet.Left, oy = infinite ? 0.0 : sheet.Top;
+        double invSpacing = 1.0 / spacing;
+        double dx0 = Math.Ceiling((clip.Left - ox) * invSpacing), dx1 = Math.Floor((clip.Right - ox) * invSpacing);
+        double dy0 = Math.Ceiling((clip.Top - oy) * invSpacing), dy1 = Math.Floor((clip.Bottom - oy) * invSpacing);
+        if (!double.IsFinite(dx0) || !double.IsFinite(dx1) || !double.IsFinite(dy0) || !double.IsFinite(dy1)) return;
+        if (dx1 < dx0 || dy1 < dy0 || (dx1 - dx0 + 1) * (dy1 - dy0 + 1) > 1_000_000) return;
+        long kx0 = (long)dx0, kx1 = (long)dx1, ky0 = (long)dy0, ky1 = (long)dy1;
         float r = MathF.Max(0.6f, spacing * 0.045f);
-        for (int ky = ky0; ky <= ky1; ky++)
-        for (int kx = kx0; kx <= kx1; kx++)
-            sink.Dot(ox + kx * spacing, oy + ky * spacing, r, color);
+        for (long ky = ky0; ky <= ky1; ky++)
+        {
+            float y = (float)(oy + ky * (double)spacing);
+            for (long kx = kx0; kx <= kx1; kx++)
+                sink.Dot((float)(ox + kx * (double)spacing), y, r, color);
+        }
     }
 
-    private static int Mod(int a, int m) => ((a % m) + m) % m;
+    private static long Mod(long a, int m) => ((a % m) + m) % m;
 }

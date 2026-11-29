@@ -1,49 +1,142 @@
 using System;
 using System.Collections.Generic;
+using System.Diagnostics;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
-using Nib.App.Ink;
+using Microsoft.UI.Xaml.Input;
 using Nib.App.Shell;
 using Nib.Core.Model;
 
 namespace Nib.App;
 
-/// <summary>Notebook, section and page navigation and structure edits. Storage work never runs on the UI thread.</summary>
+/// <summary>Unified notebook, section and page navigation, tree management, and structure edits.</summary>
 public sealed partial class MainWindow
 {
+    private readonly List<NotebookInfo> _notebooks = new();
+    private readonly List<SectionInfo> _sections = new();
+    private readonly List<PageInfo> _pages = new();
+
     private NotebookInfo? _notebook;
     private SectionInfo? _section;
     private long _pageId;
 
-    private void WireSidebar()
+    private void WireNavigator()
     {
-        var sb = SidebarControl;
-        sb.NotebookSelected += nb => _ = SelectNotebookAsync(nb, null);
-        sb.SectionSelected += s => _ = SelectSectionAsync(s.Info, null);
-        sb.PageSelected += p => { OpenPage(p.Id); CloseDrawers(); };
-        sb.PagesToggleRequested += TogglePages;
-        RailSplit.PaneOpening += (_, _) => { RailControl.Expanded = true; if (RailSplit.DisplayMode != SplitViewDisplayMode.Inline) RailSplit.PaneBackground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Colors2D.From(Root.ActualTheme == ElementTheme.Dark ? 0xFF2B2B2B : 0xFFFAFAFA)); };
-        RailSplit.PaneClosed += (_, _) => { _railDrawerOpen = false; if (RailSplit.DisplayMode == SplitViewDisplayMode.CompactOverlay) { RailControl.Expanded = false; RailSplit.PaneBackground = new Microsoft.UI.Xaml.Media.SolidColorBrush(Microsoft.UI.Colors.Transparent); } };
-        PageSplit.PaneClosed += (_, _) => { _pagesDrawerOpen = false; TabsControl.PagesShown = PageSplit.IsPaneOpen; };
-        sb.AddNotebookRequested += () => _ = NewNotebookAsync();
-        sb.AddSectionRequested += () => _ = NewSectionAsync();
-        sb.AddPageRequested += () => _ = NewPageAsync(0);
-        sb.TagsRequested += () => _ = ShowTagSummaryAsync();
-        sb.RecentRequested += () => _ = ShowPageListAsync(recent: true);
-        sb.FavoritesRequested += () => _ = ShowPageListAsync(recent: false);
-        sb.SectionCommand += (item, cmd) => _ = SectionCommandAsync(item, cmd);
-        sb.NotebookCommand += (id, cmd) => _ = NotebookCommandAsync(id, cmd);
-        sb.NotebooksReordered += ids => _ = ReorderNotebooksAsync(ids);
-        sb.PageCommand += (item, cmd) => _ = PageCommandAsync(item, cmd);
-        sb.SectionsReordered += items => _storage?.Write(s => s.ReorderSections(items.Select(i => i.Id).ToList()));
-        sb.PagesReordered += items => _storage?.Write(s => s.ReorderPages(items.Select(i => i.Id).ToList()));
+        NavigatorControl.PageSelected += pageId =>
+        {
+            Run(NavigateToPageAsync(pageId));
+            CloseOverlayNavigator(saveState: false);
+        };
+        NavigatorControl.QuickListsRequested += () => Run(RefreshQuickListsAsync());
+        NavigatorControl.NotebooksReordered += ids => Run(ReorderNotebooksAsync(ids));
+        NavigatorControl.SectionMovedOrReordered += (secId, targetNbId, orderedSecIds) => Run(MoveOrReorderSectionAsync(secId, targetNbId, orderedSecIds));
+        NavigatorControl.PageMovedOrReordered += (pageId, targetSecId, orderedPageIds) => Run(MoveOrReorderPageAsync(pageId, targetSecId, orderedPageIds));
+        NavigatorControl.CreatePageRequested += (secId, level) => Run(NewPageAsync(level, secId));
+        NavigatorControl.CreateSectionRequested += nbId => Run(NewSectionAsync(nbId));
+        NavigatorControl.CreateNotebookRequested += () => Run(NewNotebookAsync());
+        NavigatorControl.NotebookCommand += (id, cmd) => Run(NotebookCommandAsync(id, cmd));
+        NavigatorControl.SectionCommand += (sec, cmd) => Run(SectionCommandAsync(sec, cmd));
+        NavigatorControl.PageCommand += (page, cmd) => Run(PageCommandAsync(page, cmd));
+        NavigatorControl.PinToggled += pinned =>
+        {
+            Settings.NavigatorPinned = pinned;
+            _navWantOpen = true;
+            Settings.NavigatorOpen = true;
+            _settings.SaveSoon();
+            ApplyResponsiveLayout();
+        };
+        NavigatorControl.CloseRequested += () => CloseOverlayNavigator(saveState: true);
+        NavigatorControl.CollapseStateChanged += (nbs, secs) =>
+        {
+            Settings.CollapsedNotebooks = nbs;
+            Settings.CollapsedSections = secs;
+            _settings.SaveSoon();
+        };
+
+        TabsControl.SectionSelected += s => Run(SelectSectionAsync(s.Info, null));
+        TabsControl.AddSectionRequested += () => Run(NewSectionAsync());
+        TabsControl.SectionCommand += (item, cmd) => Run(SectionCommandAsync(item.Info, cmd));
+        TabsControl.SectionsReordered += items => Run(ReorderSectionsAsync(items.Select(i => i.Id).ToList()));
     }
 
-    private PageItem? CurrentPageItem() => SidebarControl.Pages.FirstOrDefault(p => p.Id == _pageId);
+    private async Task RefreshQuickListsAsync()
+    {
+        if (_storage is null) return;
+        var (pages, tags) = await _storage.Read(s => (s.ListAllPagesWithContext(), s.TagSummary()));
+        NavigatorControl.SetQuickLists(pages, tags, _tags);
+    }
 
-    // ---------------------------------------------------------------- startup
+    private async Task ReorderNotebooksAsync(IReadOnlyList<long> orderedNotebookIds)
+    {
+        if (_storage is null) return;
+        await _storage.Write(s => s.ReorderNotebooks(orderedNotebookIds));
+        await ReloadTreeAsync();
+    }
+
+    private async Task MoveOrReorderSectionAsync(long sectionId, long targetNotebookId, IReadOnlyList<long> orderedSectionIds)
+    {
+        if (_storage is null) return;
+        var sec = _sections.FirstOrDefault(s => s.Id == sectionId);
+        await _storage.Write(s =>
+        {
+            if (sec is not null && sec.NotebookId != targetNotebookId)
+                s.MoveSection(sectionId, targetNotebookId, null, orderedSectionIds.Count + 1);
+            s.ReorderSections(orderedSectionIds);
+        });
+        await ReloadTreeAsync(focusNotebookId: _section?.Id == sectionId ? targetNotebookId : _notebook?.Id);
+    }
+
+    private async Task MoveOrReorderPageAsync(long pageId, long targetSectionId, IReadOnlyList<long> orderedPageIds)
+    {
+        if (_storage is null) return;
+        var page = _pages.FirstOrDefault(p => p.Id == pageId);
+        bool movingSection = page is not null && page.SectionId != targetSectionId;
+        var movedSubIds = page is null
+            ? new List<long>()
+            : _pages.Where(p => p.SectionId == page.SectionId)
+                .SkipWhile(p => p.Id != pageId)
+                .Skip(1)
+                .TakeWhile(p => p.Level > page.Level)
+                .Select(p => p.Id)
+                .ToList();
+        if (movingSection && movedSubIds.Count > 0)
+        {
+            var missingSubIds = movedSubIds.Where(id => !orderedPageIds.Contains(id)).ToList();
+            if (missingSubIds.Count > 0)
+            {
+                var full = new List<long>(orderedPageIds);
+                int ins = full.IndexOf(pageId);
+                if (ins >= 0) full.InsertRange(ins + 1, missingSubIds);
+                else full.AddRange(missingSubIds);
+                orderedPageIds = full;
+            }
+        }
+        await _storage.Write(s =>
+        {
+            if (movingSection) s.MovePageToSection(pageId, targetSectionId);
+            s.ReorderPages(orderedPageIds);
+        });
+        if (movingSection)
+        {
+            _engine?.ForgetPage(pageId);
+            foreach (long subId in movedSubIds) _engine?.ForgetPage(subId);
+        }
+        long? targetNbId = _sections.FirstOrDefault(s => s.Id == targetSectionId)?.NotebookId;
+        bool activeMoved = pageId == _pageId || movedSubIds.Contains(_pageId);
+        await ReloadTreeAsync(
+            focusNotebookId: activeMoved ? targetNbId : _notebook?.Id,
+            focusSectionId: activeMoved ? targetSectionId : _section?.Id,
+            focusPageId: _pageId);
+    }
+
+    private PageInfo? CurrentPageInfo() => _pages.FirstOrDefault(p => p.Id == _pageId);
+
+    private List<PageInfo> CurrentSectionPages() =>
+        _section is null ? new List<PageInfo>() : _pages.Where(p => p.SectionId == _section.Id).ToList();
+
+    // ---------------------------------------------------------------- startup & tree sync
 
     private async Task LoadInitialPageAsync()
     {
@@ -51,119 +144,188 @@ public sealed partial class MainWindow
         long? last = Settings.LastPageId;
         var start = await storage.Write(s =>
         {
-            long pageId = last is { } id && s.GetPageInfo(id) is not null ? id : s.EnsureStarterContent();
+            long pageId = last is { } id && s.GetPageInfo(id) is { } lastInfo && s.GetSection(lastInfo.SectionId) is not null
+                ? id
+                : s.EnsureStarterContent();
             var info = s.GetPageInfo(pageId)!;
             var section = s.GetSection(info.SectionId)!;
-            return (pageId, section, notebooks: s.ListNotebooks());
+            var tree = s.ListAllTreeData();
+            return (pageId, section, tree);
         });
-        // Open the page first (fastest path to a writable page), fill the sidebar afterwards.
-        _pageId = start.pageId;
-        _engine?.ShowPage(start.pageId);
-        SidebarControl.Notebooks.Clear();
-        foreach (var nb in start.notebooks) SidebarControl.Notebooks.Add(nb);
-        var notebook = start.notebooks.First(n => n.Id == start.section.NotebookId);
-        await SelectNotebookAsync(notebook, start.section.Id, start.pageId);
+
+        ApplyTreeData(start.tree.Notebooks, start.tree.Sections, start.tree.Pages, start.section.NotebookId, start.section.Id, start.pageId);
+        OpenPage(start.pageId);
+    }
+
+    private async Task ReloadTreeAsync(long? focusNotebookId = null, long? focusSectionId = null, long? focusPageId = null)
+    {
+        if (_storage is null) return;
+        var tree = await _storage.Read(s => s.ListAllTreeData());
+        long nbId = focusNotebookId ?? _notebook?.Id ?? tree.Notebooks.FirstOrDefault()?.Id ?? 0;
+        long secId = focusSectionId ?? _section?.Id ?? tree.Sections.FirstOrDefault(s => s.NotebookId == nbId)?.Id ?? 0;
+        long pId = focusPageId ?? _pageId;
+        ApplyTreeData(tree.Notebooks, tree.Sections, tree.Pages, nbId, secId, pId);
+    }
+
+    private void ApplyTreeData(
+        IReadOnlyList<NotebookInfo> notebooks,
+        IReadOnlyList<SectionInfo> sections,
+        IReadOnlyList<PageInfo> pages,
+        long activeNotebookId,
+        long activeSectionId,
+        long activePageId)
+    {
+        _notebooks.Clear(); _notebooks.AddRange(notebooks);
+        _sections.Clear(); _sections.AddRange(sections);
+        _pages.Clear(); _pages.AddRange(pages);
+
+        _notebook = _notebooks.FirstOrDefault(n => n.Id == activeNotebookId) ?? _notebooks.FirstOrDefault();
+        _section = _sections.FirstOrDefault(s => s.Id == activeSectionId) ?? _sections.FirstOrDefault(s => s.NotebookId == (_notebook?.Id ?? 0));
+        _pageId = activePageId;
+
+        SyncOptionalTabs();
+        UpdateNavText();
+        NavigatorControl.SetTreeData(_notebooks, _sections, _pages, _notebook?.Id ?? 0, _section?.Id ?? 0, _pageId);
+        if (NavigatorControl.ActiveView != NavigatorView.Notebooks) Run(RefreshQuickListsAsync());
+    }
+
+    private void SyncOptionalTabs()
+    {
+        TabsControl.Sections.Clear();
+        if (_notebook is { } nb)
+        {
+            foreach (var sec in _sections)
+                if (sec.NotebookId == nb.Id) TabsControl.Sections.Add(new SectionItem(sec));
+            if (_section is { } s) TabsControl.Select(s.Id);
+        }
     }
 
     // ---------------------------------------------------------------- navigation
 
-    private async Task SelectNotebookAsync(NotebookInfo nb, long? sectionId, long? pageId = null)
+    private Task SelectSectionAsync(SectionInfo section, long? pageId)
     {
-        _notebook = nb;
+        _notebook = _notebooks.FirstOrDefault(n => n.Id == section.NotebookId) ?? _notebook;
+        _section = section;
+        SyncOptionalTabs();
         UpdateNavText();
-        SidebarControl.SelectNotebook(nb.Id);
-        var sections = await _storage!.Read(s => s.ListSections(nb.Id));
-        SidebarControl.Sections.Clear();
-        foreach (var s in sections) SidebarControl.Sections.Add(new SectionItem(s));
-        var target = sections.FirstOrDefault(s => s.Id == sectionId) ?? sections.FirstOrDefault();
-        if (target is null)
+
+        var secPages = _pages.Where(p => p.SectionId == section.Id).ToList();
+        long? open = pageId ?? (secPages.Any(p => p.Id == _pageId) ? _pageId : secPages.FirstOrDefault()?.Id);
+        if (open is { } id)
         {
-            SidebarControl.Pages.Clear();
-            return;
+            OpenPage(id);
+            return Task.CompletedTask;
         }
-        await SelectSectionAsync(target, pageId);
+        return NewPageAsync(0, section.Id);
     }
 
-    private async Task SelectSectionAsync(SectionInfo section, long? pageId)
+    private static readonly int[] NeighborOffsets = { 1, -1, 2, -2 };
+
+    private static int FindPageIndex(List<PageInfo> pages, long pageId)
     {
-        _section = section;
-        UpdateNavText();
-        SidebarControl.SelectSection(section.Id);
-        var pages = await _storage!.Read(s => s.ListPages(section.Id));
-        SidebarControl.Pages.Clear();
-        foreach (var p in pages) SidebarControl.Pages.Add(new PageItem(p));
-        long? open = pageId ?? (pages.Any(p => p.Id == _pageId) ? _pageId : pages.FirstOrDefault()?.Id);
-        if (open is { } id) OpenPage(id);
-        else await NewPageAsync(0);
+        for (int i = 0; i < pages.Count; i++)
+            if (pages[i].Id == pageId) return i;
+        return -1;
     }
 
     private void OpenPage(long pageId)
     {
+        if ((_titleFocused || (_titleTimer?.IsRunning ?? false)) && _pageId != 0 && _pageId != pageId)
+            CommitTitle();
         _editor?.Commit();
         _pageId = pageId;
+        var pageInfo = _pages.FirstOrDefault(p => p.Id == pageId);
+        if (pageInfo is not null)
+        {
+            var sec = _sections.FirstOrDefault(s => s.Id == pageInfo.SectionId);
+            if (sec is not null && sec.Id != _section?.Id)
+            {
+                _section = sec;
+                _notebook = _notebooks.FirstOrDefault(n => n.Id == sec.NotebookId) ?? _notebook;
+                SyncOptionalTabs();
+                UpdateNavText();
+            }
+        }
         _engine?.ShowPage(pageId);
-        SidebarControl.SelectPage(pageId);
+        NavigatorControl.SetActive(_notebook?.Id ?? 0, _section?.Id ?? 0, pageId);
         Settings.LastPageId = pageId;
         _settings.SaveSoon();
         _storage?.Write(s => s.MarkOpened(pageId));
-        // Preload neighbours so the next page switch is instant.
-        var pages = SidebarControl.Pages;
-        int idx = pages.ToList().FindIndex(p => p.Id == pageId);
-        if (idx >= 0)
+
+        int radius = Math.Clamp(_tuning.PreloadRadius, 0, 2);
+        var secPages = CurrentSectionPages();
+        int idx = FindPageIndex(secPages, pageId);
+        if (idx >= 0 && radius > 0)
         {
-            var near = new List<long>();
-            foreach (int d in new[] { 1, -1, 2, -2 })
-                if (idx + d >= 0 && idx + d < pages.Count) near.Add(pages[idx + d].Id);
-            _engine?.Preload(near);
+            var near = new List<long>(radius * 2);
+            for (int i = 0; i < NeighborOffsets.Length; i++)
+            {
+                int off = NeighborOffsets[i];
+                if (Math.Abs(off) > radius) continue;
+                int k = idx + off;
+                if (k >= 0 && k < secPages.Count) near.Add(secPages[k].Id);
+            }
+            if (near.Count > 0) _engine?.Preload(near);
         }
     }
 
     private void OpenAdjacentPage(int delta)
     {
-        var pages = SidebarControl.Pages;
-        int idx = pages.ToList().FindIndex(p => p.Id == _pageId);
+        var pages = CurrentSectionPages();
+        int idx = FindPageIndex(pages, _pageId);
         int next = idx + delta;
         if (next >= 0 && next < pages.Count) OpenPage(pages[next].Id);
     }
 
-    /// <summary>Opens a page anywhere (tag summary, recent, favorites).</summary>
     private async Task NavigateToPageAsync(long pageId)
     {
-        var where = await _storage!.Read(s =>
+        var targetPage = _pages.FirstOrDefault(p => p.Id == pageId);
+        if (targetPage is null && _storage is not null)
         {
-            var info = s.GetPageInfo(pageId);
-            return info is null ? null : s.GetSection(info.SectionId);
-        });
-        if (where is null) return;
-        var nb = SidebarControl.Notebooks.FirstOrDefault(n => n.Id == where.NotebookId);
-        if (nb is null) return;
-        await SelectNotebookAsync(nb, where.Id, pageId);
+            await ReloadTreeAsync(focusPageId: pageId);
+            targetPage = _pages.FirstOrDefault(p => p.Id == pageId);
+        }
+        if (targetPage is null) return;
+        var sec = _sections.FirstOrDefault(s => s.Id == targetPage.SectionId);
+        if (sec is not null)
+        {
+            _section = sec;
+            _notebook = _notebooks.FirstOrDefault(n => n.Id == sec.NotebookId) ?? _notebook;
+            SyncOptionalTabs();
+            UpdateNavText();
+        }
+        OpenPage(pageId);
     }
 
     // ---------------------------------------------------------------- creation
 
-    private async Task NewPageAsync(int level)
+    private async Task NewPageAsync(int level, long? targetSectionId = null)
     {
-        if (_section is null || _storage is null) return;
-        var nb = _notebook;
-        var sec = _section;
-        long? after = _pageId == 0 ? null : _pageId;
-        int baseLevel = CurrentPageItem()?.Info.Level ?? 0;
+        if (_storage is null) return;
+        var sec = targetSectionId is { } sid ? _sections.FirstOrDefault(s => s.Id == sid) : _section;
+        if (sec is null) return;
+        var nb = _notebooks.FirstOrDefault(n => n.Id == sec.NotebookId) ?? _notebook;
+        long? after = sec.Id == _section?.Id && _pageId != 0 ? _pageId : null;
+        int baseLevel = sec.Id == _section?.Id ? (CurrentPageInfo()?.Level ?? 0) : 0;
         var page = await _storage.Write(s =>
             s.CreatePage(sec.Id, "", PageDefaults.ResolveNewPage(nb?.Defaults, sec.Defaults), Math.Clamp(baseLevel + level, 0, PageInfo.MaxLevel), after));
-        await SelectSectionAsync(sec, page.Id);
+        await ReloadTreeAsync(sec.NotebookId, sec.Id, page.Id);
+        OpenPage(page.Id);
         TitleBox.Focus(FocusState.Programmatic);
     }
 
-    private async Task NewSectionAsync()
+    private async Task NewSectionAsync(long? targetNotebookId = null)
     {
-        if (_notebook is null || _storage is null) return;
+        if (_storage is null) return;
+        var nb = targetNotebookId is { } nid ? _notebooks.FirstOrDefault(n => n.Id == nid) : _notebook;
+        if (nb is null) return;
         var name = await PromptAsync("New section", "Section name", "New Section");
         if (name is null) return;
-        var nb = _notebook;
-        int count = SidebarControl.Sections.Count;
+        int count = _sections.Count(s => s.NotebookId == nb.Id);
         var sec = await _storage.Write(s => s.CreateSection(nb.Id, null, name, SectionColors.ForIndex(count)));
-        await SelectNotebookAsync(nb, sec.Id);
+        var firstPage = await _storage.Write(s => s.CreatePage(sec.Id, "", PageDefaults.ResolveNewPage(nb.Defaults, sec.Defaults)));
+        await ReloadTreeAsync(nb.Id, sec.Id, firstPage.Id);
+        OpenPage(firstPage.Id);
     }
 
     private async Task NewNotebookAsync()
@@ -171,19 +333,21 @@ public sealed partial class MainWindow
         if (_storage is null) return;
         var name = await PromptAsync("New notebook", "Notebook name", "New Notebook");
         if (name is null) return;
-        var nb = await _storage.Write(s =>
+        int colorIdx = _notebooks.Count;
+        var (nb, sec, page) = await _storage.Write(s =>
         {
-            var created = s.CreateNotebook(name, SectionColors.ForIndex(SidebarControl.Notebooks.Count));
-            s.CreateSection(created.Id, null, "New Section", SectionColors.ForIndex(0));
-            return created;
+            var created = s.CreateNotebook(name, SectionColors.ForIndex(colorIdx));
+            var s0 = s.CreateSection(created.Id, null, "New Section", SectionColors.ForIndex(0));
+            var p0 = s.CreatePage(s0.Id, "", PageDefaults.ResolveNewPage(created.Defaults, s0.Defaults));
+            return (created, s0, p0);
         });
-        SidebarControl.Notebooks.Add(nb);
-        await SelectNotebookAsync(nb, null);
+        await ReloadTreeAsync(nb.Id, sec.Id, page.Id);
+        OpenPage(page.Id);
     }
 
     // ---------------------------------------------------------------- commands
 
-    private async Task PageCommandAsync(PageItem item, string cmd)
+    private async Task PageCommandAsync(PageInfo item, string cmd)
     {
         var storage = _storage!;
         long id = item.Id;
@@ -191,47 +355,89 @@ public sealed partial class MainWindow
         {
             case "rename":
             {
-                var name = await PromptAsync("Rename page", "Title", item.Info.Title);
+                var name = await PromptAsync("Rename page", "Title", item.Title);
                 if (name is null) return;
-                if (id == _pageId) { _suppressTitle = true; TitleBox.Text = name; _suppressTitle = false; _engine?.SetTitle(name); }
-                else await storage.Write(s => s.RenamePage(id, name));
-                item.Info = item.Info with { Title = name };
+                await storage.Write(s => s.RenamePage(id, name));
+                if (id == _pageId)
+                {
+                    _suppressTitle = true; TitleBox.Text = name; _suppressTitle = false;
+                    _engine?.SetTitle(name);
+                    _pageTitle = name;
+                    _toolbar.NavLabel = string.IsNullOrWhiteSpace(name) ? "Untitled page" : name;
+                    Title = string.IsNullOrWhiteSpace(name) ? "Nib" : $"{name} – Nib";
+                }
+                await ReloadTreeAsync(focusPageId: _pageId);
                 return;
             }
             case "subpage":
-                _pageId = id;
-                await NewPageAsync(1);
+            {
+                var sec = _sections.FirstOrDefault(s => s.Id == item.SectionId) ?? _section;
+                if (sec is null) return;
+                var nb = _notebooks.FirstOrDefault(n => n.Id == sec.NotebookId) ?? _notebook;
+                var sub = await storage.Write(s => s.CreatePage(sec.Id, "", PageDefaults.ResolveNewPage(nb?.Defaults, sec.Defaults), Math.Clamp(item.Level + 1, 0, PageInfo.MaxLevel), item.Id));
+                await ReloadTreeAsync(sec.NotebookId, sec.Id, sub.Id);
+                OpenPage(sub.Id);
+                TitleBox.Focus(FocusState.Programmatic);
                 return;
+            }
             case "demote":
-                await storage.Write(s => s.SetPageLevel(id, item.Info.Level + 1));
+                await storage.Write(s => s.SetPageLevel(id, item.Level + 1));
                 break;
             case "promote":
-                await storage.Write(s => s.SetPageLevel(id, item.Info.Level - 1));
+                await storage.Write(s => s.SetPageLevel(id, item.Level - 1));
                 break;
             case "favorite":
-                await storage.Write(s => s.SetFavorite(id, !item.Info.Favorite));
+                await storage.Write(s => s.SetFavorite(id, !item.Favorite));
                 break;
             case "move":
             {
                 var target = await PickSectionAsync("Move page to…");
                 if (target is null) return;
+                var movedSubIds = _pages.Where(p => p.SectionId == item.SectionId)
+                    .SkipWhile(p => p.Id != id)
+                    .Skip(1)
+                    .TakeWhile(p => p.Level > item.Level)
+                    .Select(p => p.Id)
+                    .ToList();
                 await storage.Write(s => s.MovePageToSection(id, target.Id));
                 _engine?.ForgetPage(id);
+                foreach (long subId in movedSubIds) _engine?.ForgetPage(subId);
+                bool activeMoved = id == _pageId || movedSubIds.Contains(_pageId);
+                await ReloadTreeAsync(
+                    focusNotebookId: activeMoved ? target.NotebookId : _notebook?.Id,
+                    focusSectionId: activeMoved ? target.Id : _section?.Id,
+                    focusPageId: _pageId);
+                return;
+            }
+            case "move-up":
+            case "move-down":
+            {
+                var siblings = _pages.Where(p => p.SectionId == item.SectionId).Select(p => (p.Id, p.Level)).ToList();
+                var reordered = TreeReorderMath.MovePageBlock(siblings, id, cmd == "move-up" ? -1 : +1);
+                if (reordered is not null)
+                    await storage.Write(s => s.ReorderPages(reordered));
                 break;
             }
             case "delete":
             {
-                if (!await ConfirmAsync("Delete page?", $"\"{item.Title}\" moves to the recycle bin (restorable for 60 days in v2).")) return;
+                if (!await ConfirmAsync("Delete page?", $"\"{item.DisplayTitle}\" moves to the recycle bin.")) return;
                 await storage.Write(s => s.DeletePage(id));
-                _engine?.ForgetPage(id);
+                _engine?.ForgetPage(id, deleted: true);
                 if (id == _pageId) _pageId = 0;
-                break;
+                await ReloadTreeAsync();
+                if (_pageId == 0)
+                {
+                    var fallback = CurrentSectionPages().FirstOrDefault() ?? _pages.FirstOrDefault();
+                    if (fallback is not null) OpenPage(fallback.Id);
+                    else await NewPageAsync(0);
+                }
+                return;
             }
         }
-        if (_section is not null) await SelectSectionAsync(_section, _pageId == 0 ? null : _pageId);
+        await ReloadTreeAsync();
     }
 
-    private async Task SectionCommandAsync(SectionItem item, string cmd)
+    private async Task SectionCommandAsync(SectionInfo item, string cmd)
     {
         var storage = _storage!;
         long id = item.Id;
@@ -239,7 +445,7 @@ public sealed partial class MainWindow
         {
             uint color = SectionColors.ForIndex(int.Parse(cmd.AsSpan(6)));
             await storage.Write(s => s.SetSectionColor(id, color));
-            item.Info = item.Info with { Color = color };
+            await ReloadTreeAsync();
             return;
         }
         switch (cmd)
@@ -249,7 +455,7 @@ public sealed partial class MainWindow
                 var name = await PromptAsync("Rename section", "Name", item.Name);
                 if (name is null) return;
                 await storage.Write(s => s.RenameSection(id, name));
-                item.Info = item.Info with { Name = name };
+                await ReloadTreeAsync();
                 return;
             }
             case "move":
@@ -257,54 +463,91 @@ public sealed partial class MainWindow
                 var nb = await PickNotebookAsync("Move section to…");
                 if (nb is null) return;
                 await storage.Write(s => s.MoveSection(id, nb.Id, null, s.ListSections(nb.Id).Count + 1));
+                bool activeMoved = _section?.Id == id;
+                await ReloadTreeAsync(
+                    focusNotebookId: activeMoved ? nb.Id : _notebook?.Id,
+                    focusSectionId: _section?.Id,
+                    focusPageId: _pageId);
+                return;
+            }
+            case "move-up":
+            case "move-down":
+            {
+                var siblings = _sections.Where(s => s.NotebookId == item.NotebookId).ToList();
+                int idx = siblings.FindIndex(s => s.Id == id);
+                int swapIdx = cmd == "move-up" ? idx - 1 : idx + 1;
+                if (idx >= 0 && swapIdx >= 0 && swapIdx < siblings.Count)
+                {
+                    (siblings[idx], siblings[swapIdx]) = (siblings[swapIdx], siblings[idx]);
+                    await storage.Write(s => s.ReorderSections(siblings.Select(s => s.Id).ToList()));
+                }
                 break;
             }
             case "defaults":
             {
-                var result = await PageSetupDialogAsync(PageDefaults.ResolveNewPage(_notebook?.Defaults, item.Info.Defaults), forDefaults: true);
+                var nb = _notebooks.FirstOrDefault(n => n.Id == item.NotebookId);
+                var result = await PageSetupDialogAsync(PageDefaults.ResolveNewPage(nb?.Defaults, item.Defaults), forDefaults: true);
                 if (result is null) return;
                 var d = ToDefaults(result.Value.Layout);
                 await storage.Write(s => s.SetSectionDefaults(id, d));
-                item.Info = item.Info with { Defaults = d };
-                if (_section?.Id == id) _section = item.Info;
+                await ReloadTreeAsync();
                 ShowToast("New pages in this section will use these settings");
                 return;
             }
             case "export":
             {
                 if (_export is null || _engine is null) return;
-                await RunExportAsync(() => _export.ExportSection(_engine, item.Info));
+                await RunExportAsync(() => _export.ExportSection(_engine, item));
                 return;
             }
             case "delete":
             {
                 if (!await ConfirmAsync("Delete section?", $"\"{item.Name}\" and its pages move to the recycle bin.")) return;
+                bool deletingCurrent = _section?.Id == id;
+                var sectionPageIds = _pages.Where(p => p.SectionId == id).Select(p => p.Id).ToList();
                 await storage.Write(s => s.DeleteSection(id));
-                break;
+                foreach (long pid in sectionPageIds) _engine?.ForgetPage(pid, deleted: true);
+                await ReloadTreeAsync(focusNotebookId: item.NotebookId, focusSectionId: deletingCurrent ? 0 : _section?.Id, focusPageId: deletingCurrent ? 0 : _pageId);
+                if (deletingCurrent)
+                {
+                    var nextSec = _sections.FirstOrDefault(s => s.NotebookId == item.NotebookId) ?? _sections.FirstOrDefault();
+                    if (nextSec is not null) await SelectSectionAsync(nextSec, null);
+                    else if (_notebook is { } nb)
+                    {
+                        var (createdSec, firstPage) = await storage.Write(s =>
+                        {
+                            var sec = s.CreateSection(nb.Id, null, "New Section", SectionColors.ForIndex(0));
+                            var page = s.CreatePage(sec.Id, "", PageDefaults.ResolveNewPage(nb.Defaults, sec.Defaults));
+                            return (sec, page);
+                        });
+                        await ReloadTreeAsync(nb.Id, createdSec.Id, firstPage.Id);
+                        OpenPage(firstPage.Id);
+                    }
+                }
+                return;
             }
         }
-        if (_notebook is not null) await SelectNotebookAsync(_notebook, cmd == "delete" ? null : _section?.Id);
+        await ReloadTreeAsync();
     }
 
-    /// <summary>The notebook right-click menu (rename, color, page defaults, export, delete), the same set the sections have.</summary>
+    private async Task ReorderSectionsAsync(IReadOnlyList<long> idsInOrder)
+    {
+        if (_storage is null) return;
+        await _storage.Write(s => s.ReorderSections(idsInOrder));
+        await ReloadTreeAsync();
+    }
+
     private async Task NotebookCommandAsync(long id, string cmd)
     {
         var storage = _storage!;
-        var nb = SidebarControl.Notebooks.FirstOrDefault(n => n.Id == id);
+        var nb = _notebooks.FirstOrDefault(n => n.Id == id);
         if (nb is null) return;
-
-        void Replace(NotebookInfo updated)
-        {
-            int i = SidebarControl.Notebooks.IndexOf(nb);
-            if (i >= 0) SidebarControl.Notebooks[i] = updated;
-            if (_notebook?.Id == id) { _notebook = updated; UpdateNavText(); }
-        }
 
         if (cmd.StartsWith("color:", StringComparison.Ordinal))
         {
             uint color = SectionColors.ForIndex(int.Parse(cmd.AsSpan(6)));
             await storage.Write(s => s.SetNotebookColor(id, color));
-            Replace(nb with { Color = color });
+            await ReloadTreeAsync();
             return;
         }
         switch (cmd)
@@ -314,7 +557,21 @@ public sealed partial class MainWindow
                 var name = await PromptAsync("Rename notebook", "Name", nb.Name);
                 if (name is null) return;
                 await storage.Write(s => s.RenameNotebook(id, name));
-                Replace(nb with { Name = name });
+                await ReloadTreeAsync();
+                return;
+            }
+            case "move-up":
+            case "move-down":
+            {
+                int idx = _notebooks.FindIndex(n => n.Id == id);
+                int swapIdx = cmd == "move-up" ? idx - 1 : idx + 1;
+                if (idx >= 0 && swapIdx >= 0 && swapIdx < _notebooks.Count)
+                {
+                    var reordered = new List<NotebookInfo>(_notebooks);
+                    (reordered[idx], reordered[swapIdx]) = (reordered[swapIdx], reordered[idx]);
+                    await storage.Write(s => s.ReorderNotebooks(reordered.Select(n => n.Id).ToList()));
+                }
+                await ReloadTreeAsync();
                 return;
             }
             case "defaults":
@@ -323,7 +580,7 @@ public sealed partial class MainWindow
                 if (result is null) return;
                 var d = ToDefaults(result.Value.Layout);
                 await storage.Write(s => s.SetNotebookDefaults(id, d));
-                Replace(nb with { Defaults = d });
+                await ReloadTreeAsync();
                 ShowToast("New pages in this notebook will use these settings");
                 return;
             }
@@ -335,25 +592,32 @@ public sealed partial class MainWindow
             }
             case "delete":
             {
-                if (SidebarControl.Notebooks.Count <= 1) { ShowToast("Keep at least one notebook"); return; }
+                if (_notebooks.Count <= 1) { ShowToast("Keep at least one notebook"); return; }
                 if (!await ConfirmAsync("Delete notebook?", $"\"{nb.Name}\" and everything in it moves to the recycle bin.")) return;
-                await storage.Write(s => s.DeleteNotebook(id));
                 bool wasOpen = _notebook?.Id == id;
-                SidebarControl.Notebooks.Remove(nb);
-                if (wasOpen) await SelectNotebookAsync(SidebarControl.Notebooks.First(), null);
+                var nbSecIds = _sections.Where(s => s.NotebookId == id).Select(s => s.Id).ToHashSet();
+                var nbPageIds = _pages.Where(p => nbSecIds.Contains(p.SectionId)).Select(p => p.Id).ToList();
+                await storage.Write(s => s.DeleteNotebook(id));
+                foreach (long pid in nbPageIds) _engine?.ForgetPage(pid, deleted: true);
+                await ReloadTreeAsync(focusNotebookId: wasOpen ? 0 : _notebook?.Id, focusSectionId: wasOpen ? 0 : _section?.Id, focusPageId: wasOpen ? 0 : _pageId);
+                if (wasOpen)
+                {
+                    if (_section is { } s0) await SelectSectionAsync(s0, null);
+                    else if (_notebook is { } nb0)
+                    {
+                        var (createdSec, firstPage) = await storage.Write(s =>
+                        {
+                            var sec = s.CreateSection(nb0.Id, null, "New Section", SectionColors.ForIndex(0));
+                            var page = s.CreatePage(sec.Id, "", PageDefaults.ResolveNewPage(nb0.Defaults, sec.Defaults));
+                            return (sec, page);
+                        });
+                        await ReloadTreeAsync(nb0.Id, createdSec.Id, firstPage.Id);
+                        OpenPage(firstPage.Id);
+                    }
+                }
                 return;
             }
         }
-    }
-
-    /// <summary>Saves the order after a drag in the rail and reloads the list so every view agrees with it.</summary>
-    private async Task ReorderNotebooksAsync(IReadOnlyList<long> idsInOrder)
-    {
-        if (_storage is null) return;
-        var list = await _storage.Write(s => { s.ReorderNotebooks(idsInOrder); return s.ListNotebooks(); });
-        SidebarControl.Notebooks.Clear();
-        foreach (var n in list) SidebarControl.Notebooks.Add(n);
-        SidebarControl.SelectNotebook(_notebook?.Id ?? 0);
     }
 
     internal static PageDefaults ToDefaults(PageLayout l) => new()
@@ -366,80 +630,36 @@ public sealed partial class MainWindow
         Background = l.Background,
     };
 
-    // ---------------------------------------------------------------- lists
-
-    private async Task ShowTagSummaryAsync()
-    {
-        var items = await _storage!.Read(s => s.TagSummary());
-        var list = new ListView { SelectionMode = ListViewSelectionMode.None, IsItemClickEnabled = true, MaxHeight = 520, Width = 420 };
-        foreach (var group in items.GroupBy(i => i.TagId))
-        {
-            string tagName = _tags.TryGetValue(group.Key, out var def) ? def.Name : "Tag";
-            list.Items.Add(new TextBlock { Text = tagName, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold, Margin = new Thickness(0, 10, 0, 2) });
-            foreach (var item in group)
-            {
-                var row = new StackPanel { Tag = item.PageId, Padding = new Thickness(4) };
-                var line = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-                if (def?.IsCheckbox == true) line.Children.Add(new FontIcon { Glyph = item.Checked ? "\uE73A" : "\uE739", FontSize = 14 });
-                line.Children.Add(new TextBlock { Text = string.IsNullOrWhiteSpace(item.Snippet) ? "(empty)" : item.Snippet, TextTrimming = TextTrimming.CharacterEllipsis, MaxWidth = 360 });
-                row.Children.Add(line);
-                row.Children.Add(new TextBlock { Text = $"{item.NotebookName} › {item.SectionName} › {(string.IsNullOrWhiteSpace(item.PageTitle) ? "Untitled page" : item.PageTitle)}", Opacity = 0.6, FontSize = 12 });
-                list.Items.Add(row);
-            }
-        }
-        if (items.Count == 0) list.Items.Add(new TextBlock { Text = "No tags yet. Press Ctrl+1 for a To-Do, Ctrl+2 Important, Ctrl+3 Question.", TextWrapping = TextWrapping.Wrap });
-        var flyout = new Flyout { Content = list };
-        list.ItemClick += (_, e) =>
-        {
-            if (e.ClickedItem is StackPanel { Tag: long pageId })
-            {
-                flyout.Hide();
-                _ = NavigateToPageAsync(pageId);
-            }
-        };
-        flyout.ShowAt(RailControl);
-    }
-
-    private async Task ShowPageListAsync(bool recent)
-    {
-        var pages = await _storage!.Read(s => recent ? s.RecentPages(15) : s.FavoritePages());
-        var menu = new MenuFlyout();
-        foreach (var p in pages)
-        {
-            var mi = new MenuFlyoutItem { Text = p.DisplayTitle };
-            long id = p.Id;
-            mi.Click += (_, _) => _ = NavigateToPageAsync(id);
-            menu.Items.Add(mi);
-        }
-        if (pages.Count == 0) menu.Items.Add(new MenuFlyoutItem { Text = recent ? "No recent pages" : "No favorites yet", IsEnabled = false });
-        menu.ShowAt(RailControl);
-    }
+    // ---------------------------------------------------------------- lists & pickers
 
     private async Task<SectionInfo?> PickSectionAsync(string title)
     {
         var all = await _storage!.Read(s => s.ListNotebooks().SelectMany(nb => s.ListSections(nb.Id).Select(sec => (nb, sec))).ToList());
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
         foreach (var (nb, sec) in all) combo.Items.Add($"{nb.Name} › {sec.Name}");
-        combo.SelectedIndex = 0;
+        if (all.Count > 0) combo.SelectedIndex = 0;
         var dialog = new ContentDialog { Title = title, Content = combo, PrimaryButtonText = "Move", CloseButtonText = "Cancel", XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, DefaultButton = ContentDialogButton.Primary };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0 ? all[combo.SelectedIndex].sec : null;
+        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
+        return await ShowDialogAsync(dialog) == ContentDialogResult.Primary && combo.SelectedIndex >= 0 ? all[combo.SelectedIndex].sec : null;
     }
 
     private async Task<NotebookInfo?> PickNotebookAsync(string title)
     {
         var combo = new ComboBox { HorizontalAlignment = HorizontalAlignment.Stretch };
-        foreach (var nb in SidebarControl.Notebooks) combo.Items.Add(nb.Name);
-        combo.SelectedIndex = 0;
+        foreach (var nb in _notebooks) combo.Items.Add(nb.Name);
+        if (_notebooks.Count > 0) combo.SelectedIndex = 0;
         var dialog = new ContentDialog { Title = title, Content = combo, PrimaryButtonText = "Move", CloseButtonText = "Cancel", XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, DefaultButton = ContentDialogButton.Primary };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary && combo.SelectedIndex >= 0 ? SidebarControl.Notebooks[combo.SelectedIndex] : null;
+        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
+        return await ShowDialogAsync(dialog) == ContentDialogResult.Primary && combo.SelectedIndex >= 0 ? _notebooks[combo.SelectedIndex] : null;
     }
 
     private async Task<string?> PromptAsync(string title, string label, string initial)
     {
         var box = new TextBox { Header = label, Text = initial, SelectionStart = 0, SelectionLength = initial.Length };
         var dialog = new ContentDialog { Title = title, Content = box, PrimaryButtonText = "OK", CloseButtonText = "Cancel", XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, DefaultButton = ContentDialogButton.Primary };
+        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
         dialog.Opened += (_, _) => box.Focus(FocusState.Programmatic);
-        var r = await dialog.ShowAsync();
+        var r = await ShowDialogAsync(dialog);
         string text = box.Text.Trim();
         return r == ContentDialogResult.Primary && text.Length > 0 ? text : null;
     }
@@ -447,6 +667,7 @@ public sealed partial class MainWindow
     private async Task<bool> ConfirmAsync(string title, string message)
     {
         var dialog = new ContentDialog { Title = title, Content = message, PrimaryButtonText = "Delete", CloseButtonText = "Cancel", XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, DefaultButton = ContentDialogButton.Close };
-        return await dialog.ShowAsync() == ContentDialogResult.Primary;
+        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
+        return await ShowDialogAsync(dialog) == ContentDialogResult.Primary;
     }
 }

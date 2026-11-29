@@ -59,6 +59,11 @@ public enum StrokeFlags : byte
     HasTwist = 4,
     /// <summary>Device had no pressure (touch, mouse, basic pen): width follows speed instead.</summary>
     SpeedWidth = 8,
+    /// <summary>
+    /// A filled area (bucket fill or filled shape), not a pen line. Its points are closed contours: <see cref="InkPoint.TimeMs"/>
+    /// holds the contour index (0 is the outline, higher ones are holes). See <see cref="FillShape"/>.
+    /// </summary>
+    Fill = 16,
 }
 
 public static class PenKindExtensions

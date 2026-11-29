@@ -22,6 +22,11 @@ internal sealed class StrokeVisual : IDisposable
 {
     public readonly CanvasGeometry[] Geometries;
     public readonly StrokeRun[] Runs;
+    /// <summary>
+    /// The device the geometry belongs to. Strokes outside any page (undo history, the clipboard) keep their visual through a
+    /// device loss, so the renderer compares this before drawing and rebuilds visuals made on an old device.
+    /// </summary>
+    public CanvasDevice? Device { get; init; }
 
     public StrokeVisual(CanvasGeometry[] geometries, StrokeRun[] runs)
     {
@@ -29,10 +34,26 @@ internal sealed class StrokeVisual : IDisposable
         Runs = runs;
     }
 
-    private CanvasCachedGeometry?[]? _cached;
+    private readonly object _gate = new();
+    private volatile CanvasCachedGeometry?[]? _cached;
+    private int _disposed;
     private static int s_cachedRuns;
-    /// <summary>Tessellations kept at once across all pages: bounds GPU memory on very large pages (beyond it, fills draw uncached).</summary>
-    private const int MaxCachedRuns = 6000;
+    /// <summary>Tessellations kept at once across all pages: scaled by hardware tier and performance mode.</summary>
+    public static int MaxCachedRuns { get; set; } = 6000;
+
+    /// <summary>Returns an already-tessellated fill without creating one (used while erasing so ephemeral pieces never stall the ink thread).</summary>
+    public CanvasCachedGeometry? PeekFill(int i) => System.Threading.Volatile.Read(ref _disposed) == 0 && _cached is { } cache ? System.Threading.Volatile.Read(ref cache[i]) : null;
+
+    /// <summary>True when every run already has a pre-tessellated fill ready.</summary>
+    public bool IsWarmed
+    {
+        get
+        {
+            if (System.Threading.Volatile.Read(ref _disposed) != 0 || _cached is not { } cache || cache.Length != Geometries.Length || cache.Length == 0) return false;
+            for (int i = 0; i < cache.Length; i++) if (System.Threading.Volatile.Read(ref cache[i]) is null) return false;
+            return true;
+        }
+    }
 
     /// <summary>
     /// The tessellated fill of run <paramref name="i"/>, or null when the global cap is reached. A stroke is a union of many
@@ -41,28 +62,57 @@ internal sealed class StrokeVisual : IDisposable
     /// </summary>
     public CanvasCachedGeometry? TryFill(int i)
     {
-        var cache = _cached ??= new CanvasCachedGeometry?[Geometries.Length];
-        if (cache[i] is { } c) return c;
-        if (System.Threading.Interlocked.Increment(ref s_cachedRuns) > MaxCachedRuns)
+        if (System.Threading.Volatile.Read(ref _disposed) != 0) return null;
+        if (_cached is { } fast && System.Threading.Volatile.Read(ref fast[i]) is { } hit) return hit;
+        lock (_gate)
         {
-            System.Threading.Interlocked.Decrement(ref s_cachedRuns);
-            return null;
+            if (_disposed != 0) return null;
+            var cache = _cached ?? (_cached = new CanvasCachedGeometry?[Geometries.Length]);
+            if (cache[i] is { } c) return c;
+            if (System.Threading.Interlocked.Increment(ref s_cachedRuns) > MaxCachedRuns)
+            {
+                System.Threading.Interlocked.Decrement(ref s_cachedRuns);
+                return null;
+            }
+            try
+            {
+                var created = CanvasCachedGeometry.CreateFill(Geometries[i], FlatteningTolerance);
+                System.Threading.Volatile.Write(ref cache[i], created);
+                return created;
+            }
+            catch
+            {
+                System.Threading.Interlocked.Decrement(ref s_cachedRuns);
+                throw;
+            }
         }
-        return cache[i] = CanvasCachedGeometry.CreateFill(Geometries[i], FlatteningTolerance);
     }
 
     /// <summary>Builds every cached fill now (called off the UI/ink thread when a page is preloaded).</summary>
     public void Warm() { for (int i = 0; i < Geometries.Length; i++) TryFill(i); }
 
-    /// <summary>Fine enough to stay smooth up to about 5x zoom (page units).</summary>
-    private const float FlatteningTolerance = 0.05f;
+    /// <summary>Tessellation flatness in page units (0.05 = ultra crisp, 0.08 = UHD 620 tuned, 0.14 = Ultra Fast).</summary>
+    public static float FlatteningTolerance { get; set; } = 0.05f;
 
     public void Dispose()
     {
-        if (_cached is not null)
-            foreach (var c in _cached)
-                if (c is not null) { c.Dispose(); System.Threading.Interlocked.Decrement(ref s_cachedRuns); }
-        foreach (var g in Geometries) g.Dispose();
+        if (System.Threading.Interlocked.Exchange(ref _disposed, 1) != 0) return;
+        lock (_gate)
+        {
+            if (_cached is { } cache)
+            {
+                for (int i = 0; i < cache.Length; i++)
+                {
+                    if (cache[i] is { } c)
+                    {
+                        cache[i] = null;
+                        c.Dispose();
+                        System.Threading.Interlocked.Decrement(ref s_cachedRuns);
+                    }
+                }
+            }
+            foreach (var g in Geometries) g.Dispose();
+        }
     }
 }
 
@@ -83,6 +133,28 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
 
     /// <summary>When set, each finished run is drawn immediately instead of collected (active stroke).</summary>
     public Action<CanvasGeometry, StrokeRun>? Immediate { get; set; }
+
+    /// <summary>When set, the sink records the bounds of every figure it emits (see <see cref="TakeBounds"/>).</summary>
+    public bool TrackBounds { get; init; }
+    private float _minX = float.PositiveInfinity, _minY = float.PositiveInfinity, _maxX = float.NegativeInfinity, _maxY = float.NegativeInfinity;
+
+    /// <summary>Bounds (page units) of everything emitted since the last call, before antialiasing; empty when nothing was.</summary>
+    public RectF TakeBounds()
+    {
+        var r = new RectF(_minX, _minY, _maxX, _maxY);
+        _minX = _minY = float.PositiveInfinity;
+        _maxX = _maxY = float.NegativeInfinity;
+        return r;
+    }
+
+    private void Extend(float x, float y, float r)
+    {
+        // Comparisons rather than Min/Max: a NaN coordinate is skipped instead of poisoning the bounds.
+        if (x - r < _minX) _minX = x - r;
+        if (y - r < _minY) _minY = y - r;
+        if (x + r > _maxX) _maxX = x + r;
+        if (y + r > _maxY) _maxY = y + r;
+    }
 
     public IPathSink BeginRun(in StrokeRun run)
     {
@@ -110,12 +182,23 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
         }
     }
 
-    public void BeginFigure(float x, float y) => _builder!.BeginFigure(new Vector2(x, y), CanvasFigureFill.Default);
-    public void LineTo(float x, float y) => _builder!.AddLine(new Vector2(x, y));
+    public void BeginFigure(float x, float y)
+    {
+        if (TrackBounds) Extend(x, y, 0);
+        _builder!.BeginFigure(new Vector2(x, y), CanvasFigureFill.Default);
+    }
+
+    public void LineTo(float x, float y)
+    {
+        if (TrackBounds) Extend(x, y, 0);
+        _builder!.AddLine(new Vector2(x, y));
+    }
+
     public void EndFigure() => _builder!.EndFigure(CanvasFigureLoop.Closed);
 
     public void AddCircle(float cx, float cy, float r)
     {
+        if (TrackBounds) Extend(cx, cy, MathF.Abs(r));
         // Increasing angle in y-down coordinates is clockwise on screen: same orientation as the polygons.
         var b = _builder!;
         b.BeginFigure(new Vector2(cx + r, cy), CanvasFigureFill.Default);
@@ -126,10 +209,21 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
 
     public StrokeVisual TakeVisual()
     {
-        var v = new StrokeVisual(_geometries.ToArray(), _runs.ToArray());
+        var v = new StrokeVisual(_geometries.ToArray(), _runs.ToArray()) { Device = _creator.Device };
         _geometries.Clear();
         _runs.Clear();
         return v;
+    }
+
+    public void Reset()
+    {
+        if (_builder is not null)
+        {
+            _builder.Dispose();
+            _builder = null;
+        }
+        _geometries.Clear();
+        _runs.Clear();
     }
 }
 
@@ -140,21 +234,36 @@ internal sealed class Win2DBackgroundSink : IBackgroundSink
     /// <summary>Minimum line width in page units so rules stay visible when zoomed out (≈ 0.7 px).</summary>
     public float MinLineWidth = 0.75f;
     public Func<uint, uint> MapColor = static c => c;
+    private bool _hasCachedColor;
+    private uint _cachedRaw;
+    private Color _cachedMapped;
+
+    public void ResetColorCache() => _hasCachedColor = false;
+
+    private Color Resolve(uint color)
+    {
+        if (_hasCachedColor && _cachedRaw == color) return _cachedMapped;
+        _cachedRaw = color;
+        _cachedMapped = Colors2D.From(MapColor(color));
+        _hasCachedColor = true;
+        return _cachedMapped;
+    }
 
     public void FillRect(RectF r, uint color) =>
-        Session!.FillRectangle(new Rect(r.Left, r.Top, r.Width, r.Height), Colors2D.From(MapColor(color)));
+        Session!.FillRectangle(new Rect(r.Left, r.Top, r.Width, r.Height), Resolve(color));
 
     public void Line(float x0, float y0, float x1, float y1, float width, uint color) =>
-        Session!.DrawLine(x0, y0, x1, y1, Colors2D.From(MapColor(color)), MathF.Max(width, MinLineWidth));
+        Session!.DrawLine(x0, y0, x1, y1, Resolve(color), MathF.Max(width, MinLineWidth));
 
     public void Dot(float cx, float cy, float radius, uint color) =>
-        Session!.FillCircle(cx, cy, MathF.Max(radius, MinLineWidth * 0.6f), Colors2D.From(MapColor(color)));
+        Session!.FillCircle(cx, cy, MathF.Max(radius, MinLineWidth * 0.6f), Resolve(color));
 }
 
 /// <summary>Tag glyphs and other small vector shapes for Win2D.</summary>
 internal sealed class Win2DShapeCanvas : IShapeCanvas
 {
     private static CanvasStrokeStyle? s_round;
+    private readonly Vector2[]?[] _polyBufs = new Vector2[17][];
     public CanvasDrawingSession? Session;
     public Func<uint, uint> MapColor = static c => c;
 
@@ -167,7 +276,18 @@ internal sealed class Win2DShapeCanvas : IShapeCanvas
 
     public void FillPolygon(ReadOnlySpan<Vector2> points, uint color)
     {
-        using var g = CanvasGeometry.CreatePolygon(Session!, points.ToArray());
+        if (points.Length == 0) return;
+        Vector2[] buf;
+        if (points.Length < _polyBufs.Length)
+        {
+            buf = _polyBufs[points.Length] ??= new Vector2[points.Length];
+            points.CopyTo(buf);
+        }
+        else
+        {
+            buf = points.ToArray();
+        }
+        using var g = CanvasGeometry.CreatePolygon(Session!, buf);
         Session!.FillGeometry(g, Colors2D.From(MapColor(color)));
     }
 

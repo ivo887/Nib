@@ -32,6 +32,7 @@ internal static class KeyMap
         ("Tag1", "Ctrl+1"), ("Tag2", "Ctrl+2"), ("Tag3", "Ctrl+3"), ("Tag4", "Ctrl+4"), ("Tag5", "Ctrl+5"),
         ("Tag6", "Ctrl+6"), ("Tag7", "Ctrl+7"), ("Tag8", "Ctrl+8"), ("Tag9", "Ctrl+9"),
         ("ExportPdf", "Ctrl+Shift+E"),
+        ("QuickSwitch", "Ctrl+K"),
         ("ToggleSidebar", "Ctrl+Shift+B"),
         ("DebugOverlay", "Ctrl+Alt+Shift+F12"),
     };
@@ -48,13 +49,28 @@ internal static class KeyMap
         }
     }
 
+    /// <summary>The gesture currently bound to <paramref name="action"/> (the user's override, else the default), for menu hints.</summary>
+    public static string? GestureFor(string action, IReadOnlyDictionary<string, string> overrides)
+    {
+        if (overrides.TryGetValue(action, out var o) && !string.IsNullOrWhiteSpace(o)) return o;
+        foreach (var (a, gesture) in Defaults)
+            if (a == action) return gesture;
+        return null;
+    }
+
     public static bool TryParse(string gesture, out VirtualKeyModifiers modifiers, out VirtualKey key)
     {
         modifiers = VirtualKeyModifiers.None;
         key = VirtualKey.None;
-        var parts = gesture.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
-        if (parts.Length == 0) return false;
-        for (int i = 0; i < parts.Length - 1; i++)
+        if (string.IsNullOrWhiteSpace(gesture)) return false;
+        string trimmed = gesture.Trim();
+        // Handle literal "+" key (e.g. "+" or "Ctrl++" or "Ctrl+Alt++") before splitting on '+'.
+        bool literalPlus = trimmed == "+" || trimmed.EndsWith("++", StringComparison.Ordinal);
+        string toSplit = literalPlus ? trimmed[..^1] : trimmed;
+        var parts = toSplit.Split('+', StringSplitOptions.TrimEntries | StringSplitOptions.RemoveEmptyEntries);
+        int modCount = literalPlus ? parts.Length : parts.Length - 1;
+        if (!literalPlus && parts.Length == 0) return false;
+        for (int i = 0; i < modCount; i++)
         {
             switch (parts[i].ToLowerInvariant())
             {
@@ -65,6 +81,7 @@ internal static class KeyMap
                 default: return false;
             }
         }
+        if (literalPlus) { key = (VirtualKey)187; return true; }
         string k = parts[^1];
         switch (k.ToLowerInvariant())
         {
@@ -75,6 +92,7 @@ internal static class KeyMap
         }
         if (k.Length == 1 && char.IsDigit(k[0])) { key = VirtualKey.Number0 + (k[0] - '0'); return true; }
         if (k.Length == 1 && char.IsLetter(k[0])) { key = VirtualKey.A + (char.ToUpperInvariant(k[0]) - 'A'); return true; }
-        return Enum.TryParse(k, ignoreCase: true, out key);
+        if (int.TryParse(k, out _)) return false;
+        return Enum.TryParse(k, ignoreCase: true, out key) && key != VirtualKey.None;
     }
 }

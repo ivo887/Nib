@@ -20,9 +20,9 @@ public readonly struct RectF : IEquatable<RectF>
     /// <summary>An empty rectangle that is the identity for <see cref="Union(RectF)"/>.</summary>
     public static readonly RectF Empty = new(float.PositiveInfinity, float.PositiveInfinity, float.NegativeInfinity, float.NegativeInfinity);
 
-    public static RectF FromXYWH(float x, float y, float w, float h) => new(x, y, x + w, y + h);
+    public static RectF FromXYWH(float x, float y, float w, float h) => w >= 0f && h >= 0f ? new(x, y, x + w, y + h) : Empty;
 
-    public static RectF FromCenter(float cx, float cy, float halfW, float halfH) => new(cx - halfW, cy - halfH, cx + halfW, cy + halfH);
+    public static RectF FromCenter(float cx, float cy, float halfW, float halfH) => halfW >= 0f && halfH >= 0f ? new(cx - halfW, cy - halfH, cx + halfW, cy + halfH) : Empty;
 
     public bool IsEmpty
     {
@@ -32,28 +32,44 @@ public readonly struct RectF : IEquatable<RectF>
 
     public float Width => IsEmpty ? 0 : Right - Left;
     public float Height => IsEmpty ? 0 : Bottom - Top;
-    public float CenterX => (Left + Right) * 0.5f;
-    public float CenterY => (Top + Bottom) * 0.5f;
+    public float CenterX => IsEmpty ? 0 : (Left + Right) * 0.5f;
+    public float CenterY => IsEmpty ? 0 : (Top + Bottom) * 0.5f;
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public RectF Union(RectF o) => new(MathF.Min(Left, o.Left), MathF.Min(Top, o.Top), MathF.Max(Right, o.Right), MathF.Max(Bottom, o.Bottom));
+    public RectF Union(RectF o)
+    {
+        if (IsEmpty) return o.IsEmpty ? Empty : o;
+        if (o.IsEmpty) return this;
+        return new(MathF.Min(Left, o.Left), MathF.Min(Top, o.Top), MathF.Max(Right, o.Right), MathF.Max(Bottom, o.Bottom));
+    }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public RectF Union(float x, float y) => new(MathF.Min(Left, x), MathF.Min(Top, y), MathF.Max(Right, x), MathF.Max(Bottom, y));
-
-    public RectF Inflate(float d) => IsEmpty ? this : new(Left - d, Top - d, Right + d, Bottom + d);
-
-    public RectF Offset(float dx, float dy) => IsEmpty ? this : new(Left + dx, Top + dy, Right + dx, Bottom + dy);
+    public RectF Union(float x, float y) => IsEmpty ? new(x, y, x, y) : new(MathF.Min(Left, x), MathF.Min(Top, y), MathF.Max(Right, x), MathF.Max(Bottom, y));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
-    public bool Intersects(RectF o) => Left <= o.Right && o.Left <= Right && Top <= o.Bottom && o.Top <= Bottom;
+    public RectF Inflate(float d)
+    {
+        if (IsEmpty) return Empty;
+        var r = new RectF(Left - d, Top - d, Right + d, Bottom + d);
+        return r.IsEmpty ? Empty : r;
+    }
 
-    public bool Contains(float x, float y) => x >= Left && x <= Right && y >= Top && y <= Bottom;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public RectF Offset(float dx, float dy) => IsEmpty ? Empty : new(Left + dx, Top + dy, Right + dx, Bottom + dy);
 
-    public bool Contains(RectF o) => !o.IsEmpty && o.Left >= Left && o.Right <= Right && o.Top >= Top && o.Bottom <= Bottom;
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Intersects(RectF o) => !IsEmpty && !o.IsEmpty && Left <= o.Right && o.Left <= Right && Top <= o.Bottom && o.Top <= Bottom;
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Contains(float x, float y) => !IsEmpty && x >= Left && x <= Right && y >= Top && y <= Bottom;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public bool Contains(RectF o) => !IsEmpty && !o.IsEmpty && o.Left >= Left && o.Right <= Right && o.Top >= Top && o.Bottom <= Bottom;
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public RectF Intersect(RectF o)
     {
+        if (IsEmpty || o.IsEmpty) return Empty;
         var r = new RectF(MathF.Max(Left, o.Left), MathF.Max(Top, o.Top), MathF.Min(Right, o.Right), MathF.Min(Bottom, o.Bottom));
         return r.IsEmpty ? Empty : r;
     }
@@ -61,7 +77,7 @@ public readonly struct RectF : IEquatable<RectF>
     /// <summary>Bounding box of this rectangle after an affine transform.</summary>
     public RectF Transform(Matrix3x2 m)
     {
-        if (IsEmpty) return this;
+        if (IsEmpty) return Empty;
         var a = Vector2.Transform(new Vector2(Left, Top), m);
         var b = Vector2.Transform(new Vector2(Right, Top), m);
         var c = Vector2.Transform(new Vector2(Left, Bottom), m);

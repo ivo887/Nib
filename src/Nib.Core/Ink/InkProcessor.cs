@@ -1,5 +1,6 @@
 using System;
 using System.Collections.Generic;
+using System.Runtime.CompilerServices;
 using System.Runtime.InteropServices;
 
 namespace Nib.Core.Ink;
@@ -26,20 +27,26 @@ public struct RawSample
 /// </summary>
 public struct OneEuroFilter
 {
+    private const float TwoPi = 2f * MathF.PI;
     private float _minCutoff, _beta, _dCutoff;
     private float _x, _dx;
     private bool _init;
 
     public OneEuroFilter(float minCutoff, float beta, float dCutoff = 1f)
     {
-        _minCutoff = minCutoff; _beta = beta; _dCutoff = dCutoff;
+        _minCutoff = float.IsFinite(minCutoff) && minCutoff > 0f ? minCutoff : 1f;
+        _beta = float.IsFinite(beta) && beta >= 0f ? beta : 0f;
+        _dCutoff = float.IsFinite(dCutoff) && dCutoff > 0f ? dCutoff : 1f;
         _x = _dx = 0; _init = false;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     public float Filter(float value, float dtSeconds)
     {
+        if (!float.IsFinite(value)) return _init ? _x : 0f;
+        if (_minCutoff <= 0f) return value;
         if (!_init) { _init = true; _x = value; _dx = 0; return value; }
-        dtSeconds = MathF.Max(dtSeconds, 1e-4f);
+        dtSeconds = float.IsFinite(dtSeconds) ? MathF.Max(dtSeconds, 1e-4f) : 1e-4f;
         float dx = (value - _x) / dtSeconds;
         _dx += Alpha(_dCutoff, dtSeconds) * (dx - _dx);
         float cutoff = _minCutoff + _beta * MathF.Abs(_dx);
@@ -47,10 +54,11 @@ public struct OneEuroFilter
         return _x;
     }
 
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private static float Alpha(float cutoff, float dt)
     {
-        float tau = 1f / (2f * MathF.PI * cutoff);
-        return 1f / (1f + tau / dt);
+        float r = TwoPi * cutoff * dt;
+        return r / (1f + r);
     }
 }
 
@@ -62,8 +70,10 @@ public struct OneEuroFilter
 public sealed class InkProcessor
 {
     private OneEuroFilter _fx, _fy;
-    private float _pressure, _tiltX, _tiltY;
+    private float _pressure, _tiltX, _tiltY, _twist;
     private ulong _t0, _lastT;
+    private ulong _cachedDtUs = ulong.MaxValue;
+    private float _cachedPressureAlpha = 0.65f, _cachedTiltAlpha = 0.35f, _cachedTwistAlpha = 0.35f;
     private bool _active;
     private InkPoint _last;
     private RawSample _lastRaw;
@@ -115,7 +125,7 @@ public sealed class InkProcessor
     /// <summary>Starts a stroke. <paramref name="stabilizer"/> 0 = raw, 1 = strongest smoothing.</summary>
     public void Begin(in RawSample s, float stabilizer, StrokeFlags baseFlags)
     {
-        stabilizer = Math.Clamp(stabilizer, 0f, 1f);
+        stabilizer = float.IsFinite(stabilizer) ? Math.Clamp(stabilizer, 0f, 1f) : 0f;
         // Position is in page units: min cutoff in Hz, beta in 1/(units/s).
         float minCutoff = Lerp(25f, 1.2f, stabilizer);
         float beta = Lerp(0.05f, 0.006f, stabilizer);
@@ -124,17 +134,19 @@ public sealed class InkProcessor
         _points.Clear();
         Frozen = false;
         _t0 = _lastT = s.TimestampUs;
-        _pressure = s.Pressure;
-        _tiltX = s.TiltX;
-        _tiltY = s.TiltY;
-        _firstPressure = s.Pressure;
+        _pressure = float.IsFinite(s.Pressure) ? Math.Clamp(s.Pressure, 0f, 1f) : 0.5f;
+        _tiltX = float.IsFinite(s.TiltX) ? s.TiltX : 0f;
+        _tiltY = float.IsFinite(s.TiltY) ? s.TiltY : 0f;
+        _twist = float.IsFinite(s.Twist) && s.Twist >= 0f ? ((s.Twist % 360f) + 360f) % 360f : -1f;
+        _firstPressure = _pressure;
         _sawPressureVariation = false;
-        _sawTilt = s.TiltX != 0 || s.TiltY != 0;
-        _sawTwist = s.Twist > 0;
+        _sawTilt = _tiltX != 0 || _tiltY != 0;
+        _sawTwist = _twist > 0f;
         _active = true;
         _lastRaw = s;
         _baseFlags = baseFlags & (StrokeFlags.HasPressure | StrokeFlags.SpeedWidth);
-        var p = new InkPoint(_fx.Filter(s.X, 0), _fy.Filter(s.Y, 0), s.Pressure, s.TiltX, s.TiltY, s.Twist, 0);
+        float sx = float.IsFinite(s.X) ? s.X : 0f, sy = float.IsFinite(s.Y) ? s.Y : 0f;
+        var p = new InkPoint(_fx.Filter(sx, 0), _fy.Filter(sy, 0), _pressure, _tiltX, _tiltY, _twist, 0);
         _points.Add(p);
         _last = p;
     }
@@ -143,25 +155,80 @@ public sealed class InkProcessor
     public bool Add(in RawSample s)
     {
         if (!_active || Frozen) return false;
+        if (!float.IsFinite(s.X) || !float.IsFinite(s.Y)) return false;
         if (s.TimestampUs < _lastT) return false; // out-of-order duplicate
-        float dt = (s.TimestampUs - _lastT) / 1_000_000f;
+        ulong dtUs = s.TimestampUs - _lastT;
+        float dt = dtUs * 1e-6f;
         _lastT = s.TimestampUs;
         _lastRaw = s;
 
-        if (!_sawPressureVariation && MathF.Abs(s.Pressure - _firstPressure) > 0.002f) _sawPressureVariation = true;
-        if (!_sawTilt && (s.TiltX != 0 || s.TiltY != 0)) _sawTilt = true;
-        if (!_sawTwist && s.Twist > 0) _sawTwist = true;
+        float rawPressure = float.IsFinite(s.Pressure) ? Math.Clamp(s.Pressure, 0f, 1f) : _pressure;
+        float rawTiltX = float.IsFinite(s.TiltX) ? s.TiltX : _tiltX;
+        float rawTiltY = float.IsFinite(s.TiltY) ? s.TiltY : _tiltY;
+
+        if (!_sawPressureVariation && MathF.Abs(rawPressure - _firstPressure) > 0.002f) _sawPressureVariation = true;
+        if (!_sawTilt && (rawTiltX != 0 || rawTiltY != 0)) _sawTilt = true;
+        if (!_sawTwist && float.IsFinite(s.Twist) && s.Twist > 0f) _sawTwist = true;
 
         float x = _fx.Filter(s.X, dt);
         float y = _fy.Filter(s.Y, dt);
-        _pressure += (s.Pressure - _pressure) * 0.65f;
-        _tiltX += (s.TiltX - _tiltX) * 0.35f;
-        _tiltY += (s.TiltY - _tiltY) * 0.35f;
+        // Time-based exponential smoothing on pressure (5 ms time constant), tilt (18 ms), and barrel twist (14 ms)
+        // so 60 Hz, 120 Hz, and 240 Hz digitizers share identical physical response without quantization stair-steps.
+        float pressureAlpha, tiltAlpha, twistAlpha;
+        if (dtUs == _cachedDtUs)
+        {
+            pressureAlpha = _cachedPressureAlpha;
+            tiltAlpha = _cachedTiltAlpha;
+            twistAlpha = _cachedTwistAlpha;
+        }
+        else if (dtUs == 0)
+        {
+            pressureAlpha = 0.65f;
+            tiltAlpha = 0.35f;
+            twistAlpha = 0.35f;
+        }
+        else
+        {
+            pressureAlpha = 1f - MathF.Exp(dt * -200f);
+            tiltAlpha = 1f - MathF.Exp(dt * (-1f / 0.018f));
+            twistAlpha = 1f - MathF.Exp(dt * (-1f / 0.014f));
+            _cachedDtUs = dtUs;
+            _cachedPressureAlpha = pressureAlpha;
+            _cachedTiltAlpha = tiltAlpha;
+            _cachedTwistAlpha = twistAlpha;
+        }
+        _pressure += (rawPressure - _pressure) * pressureAlpha;
+        _tiltX += (rawTiltX - _tiltX) * tiltAlpha;
+        _tiltY += (rawTiltY - _tiltY) * tiltAlpha;
+
+        float outTwist = -1f;
+        if (float.IsFinite(s.Twist) && s.Twist >= 0f)
+        {
+            float rawTwist = s.Twist < 360f ? s.Twist : (s.Twist % 360f);
+            if (_twist < 0f) _twist = rawTwist;
+            else
+            {
+                float delta = rawTwist - _twist;
+                if (delta > 180f) delta -= 360f;
+                else if (delta < -180f) delta += 360f;
+                float nt = _twist + delta * twistAlpha;
+                if (nt < 0f) nt += 360f;
+                else if (nt >= 360f) nt -= 360f;
+                _twist = nt;
+            }
+            outTwist = _twist;
+        }
 
         float dx = x - _last.X, dy = y - _last.Y;
-        if (dx * dx + dy * dy < 0.0004f && MathF.Abs(_pressure - _last.Pressure) < 0.004f) return false;
+        float absTw = MathF.Abs(outTwist - _last.Twist);
+        float twistDiff = outTwist >= 0f && _last.Twist >= 0f ? MathF.Min(absTw, 360f - absTw) : absTw;
+        if (dx * dx + dy * dy < 0.0004f
+            && MathF.Abs(_pressure - _last.Pressure) < 0.004f
+            && MathF.Abs(_tiltX - _last.TiltX) < 0.25f
+            && MathF.Abs(_tiltY - _last.TiltY) < 0.25f
+            && twistDiff < 0.25f) return false;
 
-        var p = new InkPoint(x, y, Math.Clamp(_pressure, 0f, 1f), _tiltX, _tiltY, s.Twist, (int)((s.TimestampUs - _t0) / 1000));
+        var p = new InkPoint(x, y, Math.Clamp(_pressure, 0f, 1f), _tiltX, _tiltY, outTwist, (int)((s.TimestampUs - _t0) / 1000));
         _points.Add(p);
         _last = p;
         return true;
@@ -170,14 +237,16 @@ public sealed class InkProcessor
     /// <summary>Ends the stroke, adding the raw pen-up position if the filter lagged behind it.</summary>
     public InkPoint[] End()
     {
+        if (!_active) return _points.ToArray();
         _active = false;
         float dx = _lastRaw.X - _last.X, dy = _lastRaw.Y - _last.Y;
-        if (!Frozen && _points.Count > 1 && dx * dx + dy * dy > 0.01f)
+        if (!Frozen && _points.Count > 1 && float.IsFinite(_lastRaw.X) && float.IsFinite(_lastRaw.Y) && dx * dx + dy * dy > 0.01f)
         {
             var p = _last;
             p.X = _lastRaw.X; p.Y = _lastRaw.Y;
             p.TimeMs = (int)((_lastRaw.TimestampUs - _t0) / 1000) + 1;
             _points.Add(p);
+            _last = p;
         }
         return _points.ToArray();
     }
@@ -199,6 +268,11 @@ public sealed class InkProcessor
     {
         _active = false;
         Frozen = false;
+        _sawPressureVariation = false;
+        _sawTilt = false;
+        _sawTwist = false;
+        _baseFlags = 0;
+        _last = default;
         _points.Clear();
     }
 

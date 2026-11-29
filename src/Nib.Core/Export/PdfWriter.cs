@@ -1,9 +1,11 @@
 using System;
+using System.Buffers;
 using System.Collections.Generic;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Numerics;
+using System.Runtime.CompilerServices;
 using System.Text;
 using Nib.Core.Geometry;
 using Nib.Core.Ink;
@@ -26,6 +28,19 @@ public sealed class PdfDocumentBuilder : IDisposable
     private readonly List<int> _pageIds = new();
     private readonly List<(string Title, int PageIndex)> _outlines = new();
     private readonly string _title;
+    private readonly MemoryStream _compressBuf = new(16384);
+    private readonly PdfContent _xobjNames = new(4096, pooled: true);
+    private readonly PdfContent _gsBuf = new(2048, pooled: true);
+    private readonly PdfContent _hdrBuf = new(4096, pooled: true);
+    /// <summary>
+    /// Form XObject dictionary entries. Must NOT be <see cref="_hdrBuf"/>: WriteStream resets _hdrBuf and writes "&lt;&lt; "
+    /// into it before copying the entries, so passing a span of _hdrBuf overwrote the entries' first bytes and every
+    /// knockout group (highlighter / translucent multi-run strokes) came out as "&lt;&lt; &lt;&lt; pe /XObject …".
+    /// </summary>
+    private readonly PdfContent _formDictBuf = new(512, pooled: true);
+    internal readonly PdfContent SharedPageContent = new(65536, pooled: true);
+    internal readonly PdfContent SharedStrokeContent = new(16384, pooled: true);
+    internal readonly PdfContent SharedFormsSlab = new(65536, pooled: true);
     private bool _finished;
 
     public int PageCount => _pageIds.Count;
@@ -53,34 +68,43 @@ public sealed class PdfDocumentBuilder : IDisposable
     internal void EndPage(PdfPageCanvas page)
     {
         // Form XObjects (knockout groups) first.
-        var xobjectNames = new StringBuilder();
-        foreach (var form in page.Forms)
+        _xobjNames.Reset();
+        var slab = page.FormsSlab;
+        var forms = page.Forms;
+        for (int i = 0; i < forms.Count; i++)
         {
+            var form = forms[i];
             int id = Reserve();
-            var dict = $"/Type /XObject /Subtype /Form /BBox [{F(form.BBox.Left)} {F(form.BBox.Top)} {F(form.BBox.Right)} {F(form.BBox.Bottom)}] " +
-                       "/Group << /S /Transparency /K true /I true >> /Resources << >>";
-            WriteStream(id, dict, form.Content.WrittenSpan);
-            xobjectNames.Append('/').Append(form.Name).Append(' ').Append(id).Append(" 0 R ");
+            _formDictBuf.Reset();
+            _formDictBuf.Raw("/Type /XObject /Subtype /Form /BBox ["u8)
+                .Num(form.BBox.Left).Num(form.BBox.Top).Num(form.BBox.Right).NumNoSpace(form.BBox.Bottom)
+                .Raw("] /Group << /S /Transparency /K true /I true >> /Resources << >>"u8);
+            WriteStream(id, _formDictBuf.WrittenSpan, slab.Slice(form.Offset, form.Length));
+            _xobjNames.Raw("/Fm"u8).Int(form.Index).Raw(" "u8).Int(id).Raw(" 0 R "u8);
         }
-        var gs = new StringBuilder();
-        foreach (var (name, alpha, multiply) in page.GStates)
+        _gsBuf.Reset();
+        var gstates = page.GStates;
+        for (int i = 0; i < gstates.Count; i++)
         {
-            gs.Append('/').Append(name).Append(" << /Type /ExtGState /ca ").Append(F(alpha)).Append(" /CA ").Append(F(alpha));
-            if (multiply) gs.Append(" /BM /Multiply");
-            gs.Append(" >> ");
+            var (idx, alpha, multiply) = gstates[i];
+            _gsBuf.Raw("/GS"u8).Int(idx).Raw(" << /Type /ExtGState /ca "u8).Num(alpha).Raw("/CA "u8).NumNoSpace(alpha);
+            if (multiply) _gsBuf.Raw(" /BM /Multiply"u8);
+            _gsBuf.Raw(" >> "u8);
         }
         int contentId = Reserve();
-        WriteStream(contentId, "", page.Content.WrittenSpan);
+        WriteStream(contentId, ReadOnlySpan<byte>.Empty, page.Content.WrittenSpan);
 
         int pageId = Reserve();
-        var res = new StringBuilder("<< ");
-        if (gs.Length > 0) res.Append("/ExtGState << ").Append(gs).Append(">> ");
-        if (xobjectNames.Length > 0) res.Append("/XObject << ").Append(xobjectNames).Append(">> ");
-        res.Append(">>");
         BeginObject(pageId);
-        WriteAscii($"<< /Type /Page /Parent {_pagesId} 0 R /MediaBox [0 0 {F(page.WidthPt)} {F(page.HeightPt)}] " +
-                   $"/Resources {res} /Contents {contentId} 0 R " +
-                   "/Group << /S /Transparency /CS /DeviceRGB >> >>\n");
+        _hdrBuf.Reset();
+        _hdrBuf.Raw("<< /Type /Page /Parent "u8).Int(_pagesId).Raw(" 0 R /MediaBox [0 0 "u8)
+            .Num(page.WidthPt).NumNoSpace(page.HeightPt)
+            .Raw("] /Resources << "u8);
+        if (_gsBuf.Length > 0) _hdrBuf.Raw("/ExtGState << "u8).Raw(_gsBuf.WrittenSpan).Raw(">> "u8);
+        if (_xobjNames.Length > 0) _hdrBuf.Raw("/XObject << "u8).Raw(_xobjNames.WrittenSpan).Raw(">> "u8);
+        _hdrBuf.Raw(">> /Contents "u8).Int(contentId)
+            .Raw(" 0 R /Group << /S /Transparency /CS /DeviceRGB >> >>\n"u8);
+        WriteAscii(_hdrBuf.WrittenSpan);
         EndObject();
         _pageIds.Add(pageId);
     }
@@ -93,7 +117,7 @@ public sealed class PdfDocumentBuilder : IDisposable
         _finished = true;
 
         int outlinesId = 0;
-        if (_outlines.Count > 0)
+        if (_outlines.Count > 0 && _pageIds.Count > 0)
         {
             outlinesId = Reserve();
             var itemIds = new int[_outlines.Count];
@@ -151,37 +175,75 @@ public sealed class PdfDocumentBuilder : IDisposable
     private void BeginObject(int id)
     {
         _offsets[id] = _pos;
-        WriteAscii($"{id} 0 obj\n");
+        Span<byte> buf = stackalloc byte[24];
+        int p = WriteInt(buf, id);
+        " 0 obj\n"u8.CopyTo(buf[p..]);
+        WriteAscii(buf[..(p + 7)]);
     }
 
-    private void EndObject() => WriteAscii("endobj\n");
-
-    private void WriteStream(int id, string dictEntries, ReadOnlySpan<byte> data)
+    private static int WriteInt(Span<byte> dst, long v)
     {
-        byte[] compressed;
-        using (var ms = new MemoryStream(Math.Max(64, data.Length / 3)))
-        {
-            using (var z = new ZLibStream(ms, CompressionLevel.Fastest, leaveOpen: true)) z.Write(data);
-            compressed = ms.ToArray();
-        }
+        v.TryFormat(dst, out int n, default, CultureInfo.InvariantCulture);
+        return n;
+    }
+
+    private void EndObject() => WriteAscii("endobj\n"u8);
+
+    private void WriteStream(int id, ReadOnlySpan<byte> dictEntries, ReadOnlySpan<byte> data)
+    {
         BeginObject(id);
-        WriteAscii($"<< {dictEntries} /Length {compressed.Length} /Filter /FlateDecode >>\nstream\n");
-        _out.Write(compressed);
-        _pos += compressed.Length;
-        WriteAscii("\nendstream\n");
+        _hdrBuf.Reset();
+        if (data.Length < 512)
+        {
+            _hdrBuf.Raw("<< "u8);
+            if (dictEntries.Length > 0) _hdrBuf.Raw(dictEntries).Raw(" "u8);
+            _hdrBuf.Raw("/Length "u8).Int(data.Length).Raw(" >>\nstream\n"u8);
+            WriteAscii(_hdrBuf.WrittenSpan);
+            _out.Write(data);
+            _pos += data.Length;
+            WriteAscii("\nendstream\n"u8);
+            EndObject();
+            return;
+        }
+        _compressBuf.SetLength(0);
+        using (var z = new ZLibStream(_compressBuf, CompressionLevel.Fastest, leaveOpen: true)) z.Write(data);
+        int compLen = (int)_compressBuf.Length;
+        _hdrBuf.Raw("<< "u8);
+        if (dictEntries.Length > 0) _hdrBuf.Raw(dictEntries).Raw(" "u8);
+        _hdrBuf.Raw("/Length "u8).Int(compLen).Raw(" /Filter /FlateDecode >>\nstream\n"u8);
+        WriteAscii(_hdrBuf.WrittenSpan);
+        _out.Write(_compressBuf.GetBuffer().AsSpan(0, compLen));
+        _pos += compLen;
+        WriteAscii("\nendstream\n"u8);
         EndObject();
     }
 
     private void WriteAscii(string s)
     {
+        int n = s.Length;
+        if (n <= 256)
+        {
+            Span<byte> buf = stackalloc byte[n];
+            Encoding.Latin1.GetBytes(s, buf);
+            _out.Write(buf);
+            _pos += n;
+            return;
+        }
         var bytes = Encoding.Latin1.GetBytes(s);
         _out.Write(bytes);
         _pos += bytes.Length;
     }
 
-    /// <summary>PDF text string: ASCII literal when possible, else UTF-16BE hex with BOM.</summary>
-    internal static string TextString(string s)
+    private void WriteAscii(ReadOnlySpan<byte> bytes)
     {
+        _out.Write(bytes);
+        _pos += bytes.Length;
+    }
+
+    /// <summary>PDF text string: ASCII literal when possible, else UTF-16BE hex with BOM.</summary>
+    internal static string TextString(string? s)
+    {
+        s ??= string.Empty;
         bool ascii = true;
         foreach (char c in s) if (c < 32 || c > 126) { ascii = false; break; }
         if (ascii) return "(" + s.Replace("\\", "\\\\").Replace("(", "\\(").Replace(")", "\\)") + ")";
@@ -190,35 +252,176 @@ public sealed class PdfDocumentBuilder : IDisposable
         return sb.Append('>').ToString();
     }
 
-    internal static string F(double v) => v.ToString("0.###", CultureInfo.InvariantCulture);
-
     public void Dispose()
     {
+        _xobjNames.Dispose();
+        _gsBuf.Dispose();
+        _hdrBuf.Dispose();
+        _formDictBuf.Dispose();
+        SharedPageContent.Dispose();
+        SharedStrokeContent.Dispose();
+        SharedFormsSlab.Dispose();
+        _compressBuf.Dispose();
         if (_ownsStream) _out.Dispose();
     }
 }
 
 /// <summary>Byte buffer for content streams with compact invariant number formatting.</summary>
-public sealed class PdfContent
+public sealed class PdfContent : IDisposable
 {
-    private byte[] _buf = new byte[8192];
+    private byte[] _buf;
     private int _len;
+    private readonly bool _pooled;
+
+    public PdfContent(int capacity = 8192) => _buf = new byte[capacity];
+
+    internal PdfContent(int capacity, bool pooled)
+    {
+        _pooled = pooled;
+        _buf = pooled ? ArrayPool<byte>.Shared.Rent(capacity) : new byte[capacity];
+    }
+
+    public PdfContent(ReadOnlySpan<byte> initial)
+    {
+        _buf = initial.ToArray();
+        _len = _buf.Length;
+    }
 
     public ReadOnlySpan<byte> WrittenSpan => _buf.AsSpan(0, _len);
+    public ReadOnlySpan<byte> Slice(int offset, int length) => _buf.AsSpan(offset, length);
     public int Length => _len;
+    public void Reset() => _len = 0;
 
+    public void Dispose()
+    {
+        if (_pooled && _buf.Length > 0)
+        {
+            var b = _buf;
+            _buf = Array.Empty<byte>();
+            _len = 0;
+            ArrayPool<byte>.Shared.Return(b);
+        }
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
     private void Ensure(int n)
     {
-        if (_len + n > _buf.Length) Array.Resize(ref _buf, Math.Max(_buf.Length * 2, _len + n));
+        if (_len + n > _buf.Length) Grow(n);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private void Grow(int n)
+    {
+        int newSize = Math.Max(_buf.Length * 2, _len + n);
+        if (!_pooled)
+        {
+            Array.Resize(ref _buf, newSize);
+            return;
+        }
+        var next = ArrayPool<byte>.Shared.Rent(newSize);
+        Buffer.BlockCopy(_buf, 0, next, 0, _len);
+        ArrayPool<byte>.Shared.Return(_buf);
+        _buf = next;
+    }
+
+    public PdfContent Int(int v)
+    {
+        Ensure(16);
+        v.TryFormat(_buf.AsSpan(_len), out int n, default, CultureInfo.InvariantCulture);
+        _len += n;
+        return this;
+    }
+
+    public PdfContent NumNoSpace(float v)
+    {
+        Num(v);
+        if (_len > 0 && _buf[_len - 1] == (byte)' ') _len--;
+        return this;
     }
 
     public PdfContent Num(float v)
     {
-        Ensure(24);
-        if (MathF.Abs(v) < 0.0005f) v = 0;
-        v.TryFormat(_buf.AsSpan(_len), out int n, "0.###", CultureInfo.InvariantCulture);
-        _len += n;
+        Ensure(32);
+        if (!float.IsFinite(v))
+        {
+            _buf[_len++] = (byte)'0';
+            _buf[_len++] = (byte)' ';
+            return this;
+        }
+        float abs = MathF.Abs(v);
+        if (abs < 0.0005f)
+        {
+            _buf[_len++] = (byte)'0';
+            _buf[_len++] = (byte)' ';
+            return this;
+        }
+        if (abs < 1_000_000f)
+        {
+            uint scaled = (uint)(abs * 1000.0 + 0.5);
+            if (scaled == 0)
+            {
+                _buf[_len++] = (byte)'0';
+                _buf[_len++] = (byte)' ';
+                return this;
+            }
+            int pos = _len;
+            byte[] b = _buf;
+            if (v < 0f) b[pos++] = (byte)'-';
+            uint intPart = scaled / 1000u;
+            uint frac = scaled - intPart * 1000u;
+            if (intPart == 0)
+            {
+                b[pos++] = (byte)'0';
+            }
+            else
+            {
+                int start = pos;
+                while (intPart > 0)
+                {
+                    uint q = intPart / 10u;
+                    b[pos++] = (byte)('0' + (int)(intPart - q * 10u));
+                    intPart = q;
+                }
+                int lo = start, hi = pos - 1;
+                while (lo < hi) { (b[lo], b[hi]) = (b[hi], b[lo]); lo++; hi--; }
+            }
+            if (frac != 0)
+            {
+                b[pos++] = (byte)'.';
+                uint d1 = frac / 100u;
+                uint rem = frac - d1 * 100u;
+                uint d2 = rem / 10u;
+                uint d3 = rem - d2 * 10u;
+                b[pos++] = (byte)('0' + (int)d1);
+                if (d2 != 0 || d3 != 0)
+                {
+                    b[pos++] = (byte)('0' + (int)d2);
+                    if (d3 != 0) b[pos++] = (byte)('0' + (int)d3);
+                }
+            }
+            b[pos++] = (byte)' ';
+            _len = pos;
+            return this;
+        }
+        if (!v.TryFormat(_buf.AsSpan(_len), out int n, "0.###", CultureInfo.InvariantCulture))
+        {
+            _buf[_len++] = (byte)'0';
+        }
+        else
+        {
+            _len += n;
+        }
         _buf[_len++] = (byte)' ';
+        return this;
+    }
+
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
+    public PdfContent Op(byte op)
+    {
+        Ensure(2);
+        _buf[_len] = op;
+        _buf[_len + 1] = (byte)'\n';
+        _len += 2;
         return this;
     }
 
@@ -236,6 +439,14 @@ public sealed class PdfContent
         for (int i = 0; i < s.Length; i++) _buf[_len++] = (byte)s[i];
         return this;
     }
+
+    public PdfContent Raw(ReadOnlySpan<byte> bytes)
+    {
+        Ensure(bytes.Length);
+        bytes.CopyTo(_buf.AsSpan(_len));
+        _len += bytes.Length;
+        return this;
+    }
 }
 
 /// <summary>
@@ -246,17 +457,31 @@ public sealed class PdfContent
 public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, IShapeCanvas
 {
     private const float Kappa = 0.5522847498f;
+    private static readonly byte[][] s_normBytes = BuildNormBytes();
+
+    private static byte[][] BuildNormBytes()
+    {
+        var t = new byte[256][];
+        for (int i = 0; i < 256; i++)
+            t[i] = Encoding.ASCII.GetBytes((i / 255f).ToString("0.###", CultureInfo.InvariantCulture) + " ");
+        return t;
+    }
+
     private readonly PdfDocumentBuilder _doc;
     private PdfContent _target;
-    private readonly PdfContent _page = new();
-    private readonly Dictionary<(float, bool), string> _gstateNames = new();
-    private PdfContent? _group;
+    private readonly PdfContent _page;
+    private readonly PdfContent _strokeBuf;
+    internal readonly PdfContent FormsSlab;
+    private readonly Dictionary<(float, bool), byte[]> _gstateTokens = new();
     private RectF _groupBounds;
     private float _curX, _curY, _startX, _startY;
     private bool _inMultiplyRun;
+    private bool _inTranslucent;
+    private int _strokeRuns;
+    private bool _inAlphaFill;
 
-    internal readonly List<(string Name, float Alpha, bool Multiply)> GStates = new();
-    internal readonly List<(string Name, RectF BBox, PdfContent Content)> Forms = new();
+    internal readonly List<(int Index, float Alpha, bool Multiply)> GStates = new();
+    internal readonly List<(int Index, RectF BBox, int Offset, int Length)> Forms = new();
 
     public float WidthPt { get; }
     public float HeightPt { get; }
@@ -267,6 +492,12 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
         _doc = doc;
         WidthPt = widthPt;
         HeightPt = heightPt;
+        _page = doc.SharedPageContent;
+        _page.Reset();
+        _strokeBuf = doc.SharedStrokeContent;
+        _strokeBuf.Reset();
+        FormsSlab = doc.SharedFormsSlab;
+        FormsSlab.Reset();
         _target = _page;
     }
 
@@ -280,8 +511,8 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
         _page.Num(k).Num(0).Num(0).Num(-k).Num(offsetPtX - originX * k).Num(HeightPt - offsetPtY + originY * k).Op("cm");
     }
 
-    public void Save() => _target.Op("q");
-    public void Restore() => _target.Op("Q");
+    public void Save() => _target.Op((byte)'q');
+    public void Restore() => _target.Op((byte)'Q');
 
     public void ClipRect(RectF r) => _target.Num(r.Left).Num(r.Top).Num(r.Width).Num(r.Height).Op("re W n");
 
@@ -290,39 +521,40 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
     // ---- colors and graphics states ----
 
     private void SetFill(uint c) =>
-        _target.Num(ColorUtil.R(c) / 255f).Num(ColorUtil.G(c) / 255f).Num(ColorUtil.B(c) / 255f).Op("rg");
+        _target.Raw(s_normBytes[ColorUtil.R(c)]).Raw(s_normBytes[ColorUtil.G(c)]).Raw(s_normBytes[ColorUtil.B(c)]).Op("rg");
 
     private void SetStroke(uint c) =>
-        _target.Num(ColorUtil.R(c) / 255f).Num(ColorUtil.G(c) / 255f).Num(ColorUtil.B(c) / 255f).Op("RG");
+        _target.Raw(s_normBytes[ColorUtil.R(c)]).Raw(s_normBytes[ColorUtil.G(c)]).Raw(s_normBytes[ColorUtil.B(c)]).Op("RG");
 
-    private string GState(float alpha, bool multiply)
+    private byte[] GStateToken(float alpha, bool multiply)
     {
         alpha = MathF.Round(alpha * 100) / 100f;
-        if (!_gstateNames.TryGetValue((alpha, multiply), out var name))
+        if (!_gstateTokens.TryGetValue((alpha, multiply), out var token))
         {
-            name = "GS" + _gstateNames.Count;
-            _gstateNames[(alpha, multiply)] = name;
-            GStates.Add((name, alpha, multiply));
+            int idx = _gstateTokens.Count;
+            token = Encoding.ASCII.GetBytes("/GS" + idx + " ");
+            _gstateTokens[(alpha, multiply)] = token;
+            GStates.Add((idx, alpha, multiply));
         }
-        return name;
+        return token;
     }
 
     // ---- IPathSink (stroke geometry: all figures same orientation, filled non-zero) ----
 
-    public void BeginFigure(float x, float y) { _target.Num(x).Num(y).Op("m"); _startX = _curX = x; _startY = _curY = y; }
-    public void LineTo(float x, float y) { _target.Num(x).Num(y).Op("l"); _curX = x; _curY = y; }
-    public void EndFigure() { _target.Op("h"); _curX = _startX; _curY = _startY; }
+    public void BeginFigure(float x, float y) { _target.Num(x).Num(y).Op((byte)'m'); _startX = _curX = x; _startY = _curY = y; }
+    public void LineTo(float x, float y) { _target.Num(x).Num(y).Op((byte)'l'); _curX = x; _curY = y; }
+    public void EndFigure() { _target.Op((byte)'h'); _curX = _startX; _curY = _startY; }
 
     public void AddCircle(float cx, float cy, float r)
     {
         // Four cubic arcs with increasing angle (matches the polygon orientation).
         float k = r * Kappa;
-        _target.Num(cx + r).Num(cy).Op("m");
-        _target.Num(cx + r).Num(cy + k).Num(cx + k).Num(cy + r).Num(cx).Num(cy + r).Op("c");
-        _target.Num(cx - k).Num(cy + r).Num(cx - r).Num(cy + k).Num(cx - r).Num(cy).Op("c");
-        _target.Num(cx - r).Num(cy - k).Num(cx - k).Num(cy - r).Num(cx).Num(cy - r).Op("c");
-        _target.Num(cx + k).Num(cy - r).Num(cx + r).Num(cy - k).Num(cx + r).Num(cy).Op("c");
-        _target.Op("h");
+        _target.Num(cx + r).Num(cy).Op((byte)'m');
+        _target.Num(cx + r).Num(cy + k).Num(cx + k).Num(cy + r).Num(cx).Num(cy + r).Op((byte)'c');
+        _target.Num(cx - k).Num(cy + r).Num(cx - r).Num(cy + k).Num(cx - r).Num(cy).Op((byte)'c');
+        _target.Num(cx - r).Num(cy - k).Num(cx - k).Num(cy - r).Num(cx).Num(cy - r).Op((byte)'c');
+        _target.Num(cx + k).Num(cy - r).Num(cx + r).Num(cy - k).Num(cx + r).Num(cy).Op((byte)'c');
+        _target.Op((byte)'h');
     }
 
     // ---- general paths (glyph outlines) ----
@@ -331,7 +563,7 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
 
     public void CubicTo(float x1, float y1, float x2, float y2, float x3, float y3)
     {
-        _target.Num(x1).Num(y1).Num(x2).Num(y2).Num(x3).Num(y3).Op("c");
+        _target.Num(x1).Num(y1).Num(x2).Num(y2).Num(x3).Num(y3).Op((byte)'c');
         _curX = x3; _curY = y3;
     }
 
@@ -346,66 +578,110 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
     public void ClosePath() => EndFigure();
 
     /// <summary>Starts a filled path: call path methods, then <see cref="EndFill"/>.</summary>
-    public void BeginFill(uint color) => SetFill(color);
-    public void EndFill(bool evenOdd = false) => _target.Op(evenOdd ? "f*" : "f");
+    public void BeginFill(uint color)
+    {
+        byte a = ColorUtil.A(color);
+        _inAlphaFill = a < 255;
+        if (_inAlphaFill) _target.Op((byte)'q').Raw(GStateToken(a / 255f, false)).Op("gs");
+        SetFill(color);
+    }
+
+    public void EndFill(bool evenOdd = false)
+    {
+        if (evenOdd) _target.Op("f*"); else _target.Op((byte)'f');
+        if (_inAlphaFill) { _target.Op((byte)'Q'); _inAlphaFill = false; }
+    }
 
     // ---- IStrokeRunSink ----
 
     /// <summary>
-    /// Wraps a multi-run translucent stroke in a knockout transparency group composited with Multiply,
-    /// so the runs never darken each other where they overlap (same result as the screen's darken blend).
+    /// Collects a translucent stroke in a single geometry pass: a 1-run stroke writes inline with Multiply,
+    /// while multi-run strokes wrap into a knockout transparency group XObject so overlapping runs never darken each other.
     /// </summary>
     public void BeginTranslucentStroke(RectF bounds)
     {
-        _group = new PdfContent();
+        _strokeBuf.Reset();
+        _strokeRuns = 0;
         _groupBounds = bounds;
-        _target = _group;
+        _inTranslucent = true;
+        _target = _strokeBuf;
     }
 
     public void EndTranslucentStroke()
     {
-        if (_group is null) return;
-        string name = "Fm" + Forms.Count;
-        Forms.Add((name, _groupBounds, _group));
-        _group = null;
+        if (!_inTranslucent) return;
+        _inTranslucent = false;
         _target = _page;
-        _page.Op("q").Raw("/" + GState(1f, true) + " ").Op("gs").Raw("/" + name + " ").Op("Do").Op("Q");
+        if (_strokeRuns == 0 || _strokeBuf.Length == 0) return;
+        if (_strokeRuns == 1)
+        {
+            _page.Op((byte)'q').Raw(GStateToken(1f, true)).Op("gs").Raw(_strokeBuf.WrittenSpan).Op((byte)'Q');
+            return;
+        }
+        int formIdx = Forms.Count;
+        int offset = FormsSlab.Length;
+        int length = _strokeBuf.Length;
+        FormsSlab.Raw(_strokeBuf.WrittenSpan);
+        Forms.Add((formIdx, _groupBounds, offset, length));
+        _page.Op((byte)'q').Raw(GStateToken(1f, true)).Op("gs").Raw("/Fm"u8).Int(formIdx).Raw(" Do\n"u8).Op((byte)'Q');
     }
 
     public IPathSink BeginRun(in StrokeRun run)
     {
-        _inMultiplyRun = run.Multiply && _group is null;
-        if (_inMultiplyRun) _target.Op("q").Raw("/" + GState(1f, true) + " ").Op("gs");
+        if (_inTranslucent)
+        {
+            _strokeRuns++;
+            _inMultiplyRun = false;
+        }
+        else
+        {
+            _inMultiplyRun = run.Multiply;
+            if (_inMultiplyRun) _target.Op((byte)'q').Raw(GStateToken(1f, true)).Op("gs");
+        }
         SetFill(run.FillColor);
         return this;
     }
 
     public void EndRun()
     {
-        _target.Op("f");
-        if (_inMultiplyRun) _target.Op("Q");
+        _target.Op((byte)'f');
+        if (_inMultiplyRun) _target.Op((byte)'Q');
         _inMultiplyRun = false;
     }
 
     // ---- IBackgroundSink ----
 
+    private bool BeginAlpha(uint color)
+    {
+        byte a = ColorUtil.A(color);
+        if (a >= 255) return false;
+        _target.Op("q").Raw(GStateToken(a / 255f, false)).Op("gs");
+        return true;
+    }
+
     public void FillRect(RectF r, uint color)
     {
+        bool alpha = BeginAlpha(color);
         SetFill(color);
         _target.Num(r.Left).Num(r.Top).Num(r.Width).Num(r.Height).Op("re f");
+        if (alpha) _target.Op("Q");
     }
 
     public void Line(float x0, float y0, float x1, float y1, float width, uint color)
     {
+        bool alpha = BeginAlpha(color);
         SetStroke(color);
         _target.Num(width).Op("w").Op("0 J").Num(x0).Num(y0).Op("m").Num(x1).Num(y1).Op("l S");
+        if (alpha) _target.Op("Q");
     }
 
     public void Dot(float cx, float cy, float radius, uint color)
     {
+        bool alpha = BeginAlpha(color);
         SetFill(color);
         AddCircle(cx, cy, radius);
         _target.Op("f");
+        if (alpha) _target.Op("Q");
     }
 
     // ---- IShapeCanvas (tag glyphs) ----
@@ -413,10 +689,12 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
     public void FillPolygon(ReadOnlySpan<Vector2> pts, uint color)
     {
         if (pts.Length < 3) return;
+        bool alpha = BeginAlpha(color);
         SetFill(color);
         _target.Num(pts[0].X).Num(pts[0].Y).Op("m");
         for (int i = 1; i < pts.Length; i++) _target.Num(pts[i].X).Num(pts[i].Y).Op("l");
         _target.Op("h f");
+        if (alpha) _target.Op("Q");
     }
 
     public void FillCircle(float cx, float cy, float r, uint color) => Dot(cx, cy, r, color);
@@ -424,10 +702,12 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
     public void StrokePolyline(ReadOnlySpan<Vector2> pts, bool closed, float width, uint color)
     {
         if (pts.Length < 2) return;
+        bool alpha = BeginAlpha(color);
         SetStroke(color);
         _target.Num(width).Op("w").Op("1 J 1 j");
         _target.Num(pts[0].X).Num(pts[0].Y).Op("m");
         for (int i = 1; i < pts.Length; i++) _target.Num(pts[i].X).Num(pts[i].Y).Op("l");
         _target.Op(closed ? "h S" : "S");
+        if (alpha) _target.Op("Q");
     }
 }

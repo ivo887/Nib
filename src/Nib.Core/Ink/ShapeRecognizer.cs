@@ -24,7 +24,16 @@ public static class ShapeRecognizer
     public const float MinSize = 14f;
     /// <summary>Lines and rectangles within this many degrees of horizontal, vertical (or 45) snap exactly.</summary>
     public const float AngleSnapDegrees = 8f;
+    /// <summary>
+    /// Loops at least this round (minor/major axis ratio, see <see cref="Roundness"/>) become circles. Hand-drawn circles
+    /// typically come out 0.80-0.95 round; ellipses drawn on purpose are 0.75 or flatter.
+    /// </summary>
+    public const float CircleRoundness = 0.82f;
     private const float Deg2Rad = MathF.PI / 180f;
+
+    [ThreadStatic] private static List<Vector2>? t_dedupe;
+    [ThreadStatic] private static List<Vector2>? t_ring;
+    [ThreadStatic] private static bool[]? t_keep;
 
     public static ShapeResult Recognize(ReadOnlySpan<InkPoint> points, bool snapAngles = true)
     {
@@ -55,19 +64,19 @@ public static class ShapeRecognizer
     /// <summary>Snaps the direction from <paramref name="a"/> to <paramref name="b"/> to the nearest multiple of 45 degrees when close.</summary>
     public static Vector2 SnapEndpoint(Vector2 a, Vector2 b, bool enabled)
     {
-        if (!enabled) return b;
-        var d = b - a;
-        float len = d.Length();
-        if (len < 1e-3f) return b;
-        float angle = MathF.Atan2(d.Y, d.X) / Deg2Rad;
-        float snapped = MathF.Round(angle / 45f) * 45f;
-        if (MathF.Abs(angle - snapped) > AngleSnapDegrees) return b;
-        float r = snapped * Deg2Rad;
+        if (!enabled || !float.IsFinite(a.X) || !float.IsFinite(a.Y) || !float.IsFinite(b.X) || !float.IsFinite(b.Y)) return b;
+        double dx = (double)b.X - a.X, dy = (double)b.Y - a.Y;
+        double len = Math.Sqrt(dx * dx + dy * dy);
+        if (len < 1e-3) return b;
+        double angle = Math.Atan2(dy, dx) / Deg2Rad;
+        double snapped = Math.Round(angle / 45.0) * 45.0;
+        if (Math.Abs(angle - snapped) > AngleSnapDegrees) return b;
+        double r = snapped * Deg2Rad;
         // Exact zeros for horizontal and vertical (no float noise leaving a 1e-6 slope).
-        return new Vector2(a.X + SnapZero(MathF.Cos(r)) * len, a.Y + SnapZero(MathF.Sin(r)) * len);
+        double cos = Math.Abs(Math.Cos(r)) < 1e-6 ? 0.0 : Math.Cos(r);
+        double sin = Math.Abs(Math.Sin(r)) < 1e-6 ? 0.0 : Math.Sin(r);
+        return new Vector2((float)(a.X + cos * len), (float)(a.Y + sin * len));
     }
-
-    private static float SnapZero(float v) => MathF.Abs(v) < 1e-6f ? 0f : v;
 
     // ---- closed strokes: ellipse, triangle, rectangle ------------------------------------------
 
@@ -85,7 +94,7 @@ public static class ShapeRecognizer
         if (ring.Count is 3 or 4 && errPoly < 0.022f && errPoly <= errEllipse * 1.1f)
             return ring.Count == 3 ? new ShapeResult(ShapeKind.Triangle, ring.ToArray(), true) : MakeQuad(ring, snapAngles);
 
-        if (haveEllipse && errEllipse < 0.03f) return MakeEllipse(center, a, b, theta, snapAngles);
+        if (haveEllipse && errEllipse < 0.03f) return MakeEllipse(center, a, b, theta, snapAngles, Roundness(p, center) >= CircleRoundness);
         return ShapeResult.None;
     }
 
@@ -103,12 +112,13 @@ public static class ShapeRecognizer
         {
             var e = q[(i + 1) % 4] - q[i];
             float t = MathF.Atan2(e.Y, e.X) * 4f;
-            sx += MathF.Cos(t); sy += MathF.Sin(t);
+            (float st, float ct) = MathF.SinCos(t);
+            sx += ct; sy += st;
         }
         float theta = MathF.Atan2(sy, sx) / 4f;
         if (snapAngles && MathF.Abs(theta / Deg2Rad) <= AngleSnapDegrees) theta = 0f;
 
-        var (cos, sin) = (MathF.Cos(theta), MathF.Sin(theta));
+        (float sin, float cos) = MathF.SinCos(theta);
         float uMin = float.MaxValue, uMax = float.MinValue, vMin = float.MaxValue, vMax = float.MinValue;
         foreach (var v in q)
         {
@@ -127,9 +137,8 @@ public static class ShapeRecognizer
         return new ShapeResult(square ? ShapeKind.Square : ShapeKind.Rectangle, corners, true);
     }
 
-    private static ShapeResult MakeEllipse(Vector2 center, float a, float b, float theta, bool snapAngles)
+    private static ShapeResult MakeEllipse(Vector2 center, float a, float b, float theta, bool snapAngles, bool circle)
     {
-        bool circle = MathF.Abs(a - b) <= 0.12f * MathF.Max(a, b);
         if (circle) { a = b = (a + b) * 0.5f; theta = 0f; }
         else if (snapAngles)
         {
@@ -140,13 +149,19 @@ public static class ShapeRecognizer
         }
         int n = Math.Clamp((int)(MathF.Tau * MathF.Max(a, b) / 3f), 48, 240);
         var pts = new Vector2[n + 1];
-        var (cos, sin) = (MathF.Cos(theta), MathF.Sin(theta));
-        for (int i = 0; i <= n; i++)
+        (float sin, float cos) = MathF.SinCos(theta);
+        (float ds, float dc) = MathF.SinCos(MathF.Tau / n);
+        float aCos = a * cos, aSin = a * sin, bSin = b * sin, bCos = b * cos;
+        float ct = 1f, st = 0f;
+        for (int i = 0; i < n; i++)
         {
-            float t = i / (float)n * MathF.Tau;
-            float u = a * MathF.Cos(t), v = b * MathF.Sin(t);
-            pts[i] = new Vector2(center.X + u * cos - v * sin, center.Y + u * sin + v * cos);
+            pts[i] = new Vector2(center.X + aCos * ct - bSin * st, center.Y + aSin * ct + bCos * st);
+            float nextCt = ct * dc - st * ds;
+            float nextSt = st * dc + ct * ds;
+            ct = nextCt;
+            st = nextSt;
         }
+        pts[n] = pts[0];
         return new ShapeResult(circle ? ShapeKind.Circle : ShapeKind.Ellipse, pts, true);
     }
 
@@ -161,7 +176,7 @@ public static class ShapeRecognizer
         float sxx = 0, syy = 0, sxy = 0;
         foreach (var v in p) { var d = v - mean; sxx += d.X * d.X; syy += d.Y * d.Y; sxy += d.X * d.Y; }
         theta = 0.5f * MathF.Atan2(2 * sxy, sxx - syy);
-        var (cos, sin) = (MathF.Cos(theta), MathF.Sin(theta));
+        (float sin, float cos) = MathF.SinCos(theta);
         float uMin = float.MaxValue, uMax = float.MinValue, vMin = float.MaxValue, vMax = float.MinValue;
         foreach (var pt in p)
         {
@@ -175,15 +190,67 @@ public static class ShapeRecognizer
         return a > 4f && b > 4f && MathF.Min(a, b) >= 0.08f * MathF.Max(a, b);
     }
 
+    /// <summary>
+    /// How round a loop is: minor/major axis ratio (0..1) from the length-weighted second moments of one revolution, closed
+    /// across any gap. The extents used for the ellipse's size judged this badly: one bulge, the landing hook or the part
+    /// that overlaps the start stretched an axis, so most hand-drawn circles came out as ellipses. Here each piece counts
+    /// by its length, the overlap is cut off and the wobble of the hand mostly averages out.
+    /// </summary>
+    private static float Roundness(List<Vector2> p, Vector2 center)
+    {
+        // One revolution around the centre: what follows overlaps the start and would count twice.
+        int end = p.Count - 1;
+        float turned = 0;
+        for (int i = 1; i < p.Count; i++)
+        {
+            Vector2 u = p[i - 1] - center, v = p[i] - center;
+            turned += MathF.Atan2(u.X * v.Y - u.Y * v.X, Vector2.Dot(u, v));
+            if (MathF.Abs(turned) >= MathF.Tau) { end = i; break; }
+        }
+
+        // Length-weighted mean and covariance of the segment midpoints of the closed loop p[0..end].
+        int segments = end + 1; // the last segment closes the loop back to p[0]
+        Span<float> midX = segments <= 256 ? stackalloc float[segments] : new float[segments];
+        Span<float> midY = segments <= 256 ? stackalloc float[segments] : new float[segments];
+        Span<float> segLen = segments <= 256 ? stackalloc float[segments] : new float[segments];
+        double w = 0, mx = 0, my = 0;
+        for (int i = 0; i < segments; i++)
+        {
+            Vector2 s = p[i], e = i < end ? p[i + 1] : p[0];
+            float mx0 = (s.X + e.X) * 0.5f, my0 = (s.Y + e.Y) * 0.5f;
+            float dx0 = e.X - s.X, dy0 = e.Y - s.Y;
+            float len = MathF.Sqrt(dx0 * dx0 + dy0 * dy0);
+            midX[i] = mx0; midY[i] = my0; segLen[i] = len;
+            w += len; mx += mx0 * len; my += my0 * len;
+        }
+        if (w <= 0) return 0;
+        mx /= w; my /= w;
+        double sxx = 0, syy = 0, sxy = 0;
+        for (int i = 0; i < segments; i++)
+        {
+            float len = segLen[i];
+            double dx = midX[i] - mx, dy = midY[i] - my;
+            sxx += dx * dx * len; syy += dy * dy * len; sxy += dx * dy * len;
+        }
+
+        // Eigenvalues of the 2x2 covariance; their square-root ratio is the axis ratio.
+        double half = (sxx + syy) * 0.5, disc = Math.Sqrt(Math.Max(0, half * half - (sxx * syy - sxy * sxy)));
+        double major = half + disc, minor = half - disc;
+        return major > 0 ? (float)Math.Sqrt(Math.Max(0, minor) / major) : 0;
+    }
+
     private static float MeanDistanceToEllipse(List<Vector2> p, Vector2 c, float a, float b, float theta)
     {
-        var (cos, sin) = (MathF.Cos(theta), MathF.Sin(theta));
+        (float sin, float cos) = MathF.SinCos(theta);
+        float invA2 = 1f / (a * a), invB2 = 1f / (b * b);
         float scale = (a + b) * 0.5f, sum = 0;
-        foreach (var pt in p)
+        for (int i = 0; i < p.Count; i++)
         {
-            float u = (pt.X - c.X) * cos + (pt.Y - c.Y) * sin;
-            float w = -(pt.X - c.X) * sin + (pt.Y - c.Y) * cos;
-            sum += MathF.Abs(MathF.Sqrt(u * u / (a * a) + w * w / (b * b)) - 1f) * scale;
+            var pt = p[i];
+            float dx = pt.X - c.X, dy = pt.Y - c.Y;
+            float u = dx * cos + dy * sin;
+            float w = -dx * sin + dy * cos;
+            sum += MathF.Abs(MathF.Sqrt(u * u * invA2 + w * w * invB2) - 1f) * scale;
         }
         return sum / p.Count;
     }
@@ -191,11 +258,43 @@ public static class ShapeRecognizer
     private static float MeanDistanceToPolygon(List<Vector2> p, List<Vector2> poly)
     {
         float sum = 0;
-        foreach (var pt in p)
+        int pc = poly.Count;
+        Span<float> ex = pc <= 16 ? stackalloc float[pc] : new float[pc];
+        Span<float> ey = pc <= 16 ? stackalloc float[pc] : new float[pc];
+        Span<float> edx = pc <= 16 ? stackalloc float[pc] : new float[pc];
+        Span<float> edy = pc <= 16 ? stackalloc float[pc] : new float[pc];
+        Span<float> einv = pc <= 16 ? stackalloc float[pc] : new float[pc];
+        for (int i = 0; i < pc; i++)
         {
+            var a = poly[i];
+            var b = poly[i + 1 < pc ? i + 1 : 0];
+            float dx = b.X - a.X, dy = b.Y - a.Y;
+            float l2 = dx * dx + dy * dy;
+            ex[i] = a.X; ey[i] = a.Y; edx[i] = dx; edy[i] = dy;
+            einv[i] = l2 >= 1e-9f ? 1f / l2 : 0f;
+        }
+        for (int k = 0; k < p.Count; k++)
+        {
+            var pt = p[k];
             float best = float.MaxValue;
-            for (int i = 0; i < poly.Count; i++) best = MathF.Min(best, DistanceToSegment(pt, poly[i], poly[(i + 1) % poly.Count]));
-            sum += best;
+            for (int i = 0; i < pc; i++)
+            {
+                float px = pt.X - ex[i], py = pt.Y - ey[i];
+                float invL2 = einv[i];
+                float d2;
+                if (invL2 == 0f)
+                {
+                    d2 = px * px + py * py;
+                }
+                else
+                {
+                    float t = Math.Clamp((px * edx[i] + py * edy[i]) * invL2, 0f, 1f);
+                    float rx = px - edx[i] * t, ry = py - edy[i] * t;
+                    d2 = rx * rx + ry * ry;
+                }
+                if (d2 < best) best = d2;
+            }
+            sum += MathF.Sqrt(best);
         }
         return sum / p.Count;
     }
@@ -211,13 +310,19 @@ public static class ShapeRecognizer
             if (d > far) { far = d; pivot = i; }
         }
         float eps = 0.03f * length;
-        var keep = new bool[p.Count];
+        float eps2 = eps * eps;
+        if (t_keep is null || t_keep.Length < p.Count) t_keep = new bool[Math.Max(p.Count, 256)];
+        var keep = t_keep;
+        Array.Clear(keep, 0, p.Count);
         keep[0] = keep[pivot] = true;
-        Rdp(p, 0, pivot, eps, keep);
-        Rdp(p, pivot, p.Count - 1, eps, keep);
-        var ring = new List<Vector2>();
+        Rdp(p, 0, pivot, eps2, keep);
+        Rdp(p, pivot, p.Count - 1, eps2, keep);
+        var ring = t_ring ??= new List<Vector2>(32);
+        ring.Clear();
         for (int i = 0; i < p.Count - 1; i++) if (keep[i]) ring.Add(p[i]); // the last point closes onto the first
 
+        float tinyThresh = 0.07f * length;
+        float tinyThresh2 = tinyThresh * tinyThresh;
         bool changed = true;
         while (changed && ring.Count > 3)
         {
@@ -227,36 +332,55 @@ public static class ShapeRecognizer
                 var prev = ring[(i + ring.Count - 1) % ring.Count];
                 var next = ring[(i + 1) % ring.Count];
                 bool straight = AngleAt(prev, ring[i], next) > 155f;
-                bool tiny = Vector2.Distance(ring[i], next) < 0.07f * length;
+                bool tiny = Vector2.DistanceSquared(ring[i], next) < tinyThresh2;
                 if (straight || tiny) { ring.RemoveAt(i); changed = true; break; }
             }
         }
         return ring;
     }
 
-    private static void Rdp(List<Vector2> p, int first, int last, float eps, bool[] keep)
+    private static void Rdp(List<Vector2> p, int first, int last, float eps2, bool[] keep)
     {
         if (last <= first + 1) return;
         float best = -1; int idx = -1;
+        var a = p[first];
+        var b = p[last];
+        float dx = b.X - a.X, dy = b.Y - a.Y;
+        float l2 = dx * dx + dy * dy;
+        float invL2 = l2 >= 1e-9f ? 1f / l2 : 0f;
         for (int i = first + 1; i < last; i++)
         {
-            float d = DistanceToSegment(p[i], p[first], p[last]);
+            var pt = p[i];
+            float px = pt.X - a.X, py = pt.Y - a.Y;
+            float d;
+            if (invL2 == 0f)
+            {
+                d = px * px + py * py;
+            }
+            else
+            {
+                float t = Math.Clamp((px * dx + py * dy) * invL2, 0f, 1f);
+                float rx = px - dx * t, ry = py - dy * t;
+                d = rx * rx + ry * ry;
+            }
             if (d > best) { best = d; idx = i; }
         }
-        if (best <= eps) return;
+        if (best <= eps2) return;
         keep[idx] = true;
-        Rdp(p, first, idx, eps, keep);
-        Rdp(p, idx, last, eps, keep);
+        Rdp(p, first, idx, eps2, keep);
+        Rdp(p, idx, last, eps2, keep);
     }
 
     // ---- geometry ------------------------------------------------------------------------------
 
     private static List<Vector2> Dedupe(ReadOnlySpan<InkPoint> pts)
     {
-        var r = new List<Vector2>(pts.Length);
-        foreach (var ip in pts)
+        var r = t_dedupe ??= new List<Vector2>(256);
+        r.Clear();
+        if (r.Capacity < pts.Length) r.Capacity = pts.Length;
+        for (int i = 0; i < pts.Length; i++)
         {
-            var v = new Vector2(ip.X, ip.Y);
+            var v = new Vector2(pts[i].X, pts[i].Y);
             if (r.Count == 0 || Vector2.DistanceSquared(r[^1], v) >= 0.25f) r.Add(v);
         }
         return r;
@@ -277,26 +401,26 @@ public static class ShapeRecognizer
 
     private static float MaxDeviationFromChord(List<Vector2> p)
     {
+        var a = p[0];
+        var b = p[^1];
+        float dx = b.X - a.X, dy = b.Y - a.Y;
+        float len = MathF.Sqrt(dx * dx + dy * dy);
+        if (len < 1e-6f)
+        {
+            float bestSq = 0;
+            for (int i = 1; i < p.Count - 1; i++)
+                bestSq = MathF.Max(bestSq, Vector2.DistanceSquared(p[i], a));
+            return MathF.Sqrt(bestSq);
+        }
+        float invLen = 1f / len;
         float best = 0;
-        for (int i = 1; i < p.Count - 1; i++) best = MathF.Max(best, DistanceToLine(p[i], p[0], p[^1]));
+        for (int i = 1; i < p.Count - 1; i++)
+        {
+            var pt = p[i];
+            float d = MathF.Abs(dx * (pt.Y - a.Y) - dy * (pt.X - a.X)) * invLen;
+            if (d > best) best = d;
+        }
         return best;
-    }
-
-    private static float DistanceToLine(Vector2 pt, Vector2 a, Vector2 b)
-    {
-        var d = b - a;
-        float len = d.Length();
-        if (len < 1e-6f) return Vector2.Distance(pt, a);
-        return MathF.Abs(d.X * (pt.Y - a.Y) - d.Y * (pt.X - a.X)) / len;
-    }
-
-    private static float DistanceToSegment(Vector2 pt, Vector2 a, Vector2 b)
-    {
-        var d = b - a;
-        float l2 = d.LengthSquared();
-        if (l2 < 1e-9f) return Vector2.Distance(pt, a);
-        float t = Math.Clamp(Vector2.Dot(pt - a, d) / l2, 0f, 1f);
-        return Vector2.Distance(pt, a + d * t);
     }
 
     /// <summary>Interior angle at <paramref name="b"/> in degrees (0..180).</summary>
@@ -314,8 +438,11 @@ public static class ShapeRecognizer
     /// </summary>
     public static InkPoint[] ToInkPoints(in ShapeResult shape, ReadOnlySpan<InkPoint> original, float spacing = 2.5f)
     {
-        var path = new List<Vector2>(shape.Vertices);
-        if (shape.Closed && shape.Kind is not (ShapeKind.Ellipse or ShapeKind.Circle)) path.Add(path[0]);
+        var verts = shape.Vertices;
+        if (verts is null || verts.Length == 0) return Array.Empty<InkPoint>();
+        if (!float.IsFinite(spacing) || spacing < 0.05f) spacing = 2.5f;
+        bool closeLoop = shape.Closed && shape.Kind is not (ShapeKind.Ellipse or ShapeKind.Circle);
+        int segCount = closeLoop ? verts.Length : verts.Length - 1;
 
         float pressure = 0.5f, tx = 0, ty = 0, speed = 0.4f; // page units per ms
         if (original.Length > 0)
@@ -324,29 +451,51 @@ public static class ShapeRecognizer
             for (int i = 0; i < original.Length; i++)
             {
                 sp += original[i].Pressure; stx += original[i].TiltX; sty += original[i].TiltY;
-                if (i > 0) len += MathF.Sqrt(MathF.Pow(original[i].X - original[i - 1].X, 2) + MathF.Pow(original[i].Y - original[i - 1].Y, 2));
+                if (i > 0)
+                {
+                    float dx = original[i].X - original[i - 1].X, dy = original[i].Y - original[i - 1].Y;
+                    len += MathF.Sqrt(dx * dx + dy * dy);
+                }
             }
-            pressure = Math.Clamp(sp / original.Length, 0.2f, 1f);
-            tx = stx / original.Length; ty = sty / original.Length;
-            int ms = Math.Max(1, original[^1].TimeMs);
+            float invLen = 1f / original.Length;
+            pressure = Math.Clamp(sp * invLen, 0.2f, 1f);
+            tx = stx * invLen; ty = sty * invLen;
+            int ms = Math.Max(1, original[^1].TimeMs - original[0].TimeMs);
             speed = Math.Clamp(len / ms, 0.05f, 4f);
         }
 
-        var result = new List<InkPoint>(256);
-        float t = 0;
-        result.Add(new InkPoint(path[0].X, path[0].Y, pressure, tx, ty, -1, 0));
-        for (int i = 1; i < path.Count; i++)
+        float invSpacing = 1f / spacing;
+        float invSpeed = 1f / speed;
+        Span<float> segLens = segCount <= 256 ? stackalloc float[segCount] : new float[segCount];
+        int totalPoints = 1;
+        for (int i = 0; i < segCount; i++)
         {
-            var a = path[i - 1]; var b = path[i];
+            var a = verts[i];
+            var b = i + 1 < verts.Length ? verts[i + 1] : verts[0];
             float segLen = Vector2.Distance(a, b);
-            int steps = Math.Max(1, (int)MathF.Ceiling(segLen / spacing));
+            segLens[i] = segLen;
+            totalPoints += Math.Clamp((int)MathF.Ceiling(segLen * invSpacing), 1, 100_000);
+        }
+
+        var result = new InkPoint[totalPoints];
+        int outIdx = 0;
+        float t = 0;
+        result[outIdx++] = new InkPoint(verts[0].X, verts[0].Y, pressure, tx, ty, -1, 0);
+        for (int i = 0; i < segCount; i++)
+        {
+            var a = verts[i];
+            var b = i + 1 < verts.Length ? verts[i + 1] : verts[0];
+            float segLen = segLens[i];
+            int steps = Math.Clamp((int)MathF.Ceiling(segLen * invSpacing), 1, 100_000);
+            float invSteps = 1f / steps;
+            float dtPerStep = segLen * invSteps * invSpeed;
             for (int s = 1; s <= steps; s++)
             {
-                var v = Vector2.Lerp(a, b, s / (float)steps);
-                t += segLen / steps / speed;
-                result.Add(new InkPoint(v.X, v.Y, pressure, tx, ty, -1, (int)t));
+                var v = Vector2.Lerp(a, b, s * invSteps);
+                t += dtPerStep;
+                result[outIdx++] = new InkPoint(v.X, v.Y, pressure, tx, ty, -1, (int)t);
             }
         }
-        return result.ToArray();
+        return result;
     }
 }

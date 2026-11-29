@@ -53,7 +53,7 @@ internal static class PngExporter
 
             var builder = new StrokeGeometryBuilder();
             foreach (var s in page.Strokes)
-                if (s.Kind.IsBackgroundInk() && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
+                if (s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
 
             var shapes = new Win2DShapeCanvas { Session = ds };
             foreach (var t in page.Texts)
@@ -64,11 +64,19 @@ internal static class PngExporter
             }
 
             foreach (var s in page.Strokes)
-                if (!s.Kind.IsBackgroundInk() && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
+                if (!s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
         }
         string tmp = path + ".tmp";
-        await target.SaveAsync(tmp, CanvasBitmapFileFormat.Png);
-        System.IO.File.Move(tmp, path, overwrite: true);
+        try
+        {
+            await target.SaveAsync(tmp, CanvasBitmapFileFormat.Png);
+            System.IO.File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     private static void DrawStroke(CanvasDrawingSession ds, CanvasDevice device, StrokeGeometryBuilder builder, Stroke s)

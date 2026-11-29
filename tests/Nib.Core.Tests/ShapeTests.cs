@@ -99,6 +99,40 @@ public class ShapeTests
         Assert.All(r.Vertices, v => Assert.InRange(Vector2.Distance(c, v), 85, 95));
     }
 
+    [Theory]
+    [InlineData(100f, 85f, 0.6f, 1.15f)] // a typical quick hand circle: 15% oval, overlapping its start
+    [InlineData(70f, 58f, 2.2f, 1.22f)]  // smaller, 17% oval, long overlap
+    [InlineData(120f, 100f, 0f, 0.96f)]  // not quite closed
+    public void SlightlyOvalHandDrawnLoopBecomesACircle(float a, float b, float rotation, float turns)
+    {
+        var r = ShapeRecognizer.Recognize(Draw(Ellipse(new Vector2(400, 400), a, b, rotation, turns), wobble: 1.5f));
+        Assert.Equal(ShapeKind.Circle, r.Kind);
+        var c = new Vector2(r.Vertices.Average(v => v.X), r.Vertices.Average(v => v.Y));
+        Assert.All(r.Vertices, v => Assert.InRange(Vector2.Distance(c, v), b * 0.95f, a * 1.05f)); // a round circle between the axes
+    }
+
+    [Fact]
+    public void ARoundLoopWithOneBulgeIsStillACircle()
+    {
+        // One outward bump (a wobble of the hand) used to stretch one measured axis and turn the circle into an ellipse.
+        var path = Ellipse(new Vector2(300, 300), 80, 76, 0, 1.08f).Select(v =>
+        {
+            var d = v - new Vector2(300, 300);
+            float ang = MathF.Atan2(d.Y, d.X), bump = 1f + 0.14f * MathF.Exp(-MathF.Pow((ang - 1.2f) / 0.25f, 2));
+            return new Vector2(300, 300) + d * bump;
+        });
+        Assert.Equal(ShapeKind.Circle, ShapeRecognizer.Recognize(Draw(path)).Kind);
+    }
+
+    [Theory]
+    [InlineData(120f, 84f, 0.4f)] // 0.70: drawn as an ellipse on purpose
+    [InlineData(150f, 110f, 1.9f)] // 0.73
+    public void ClearlyOvalLoopStaysAnEllipse(float a, float b, float rotation)
+    {
+        var r = ShapeRecognizer.Recognize(Draw(Ellipse(new Vector2(400, 400), a, b, rotation, 1.1f), wobble: 1.5f));
+        Assert.Equal(ShapeKind.Ellipse, r.Kind);
+    }
+
     [Fact]
     public void FlatLoopBecomesAnEllipse()
     {

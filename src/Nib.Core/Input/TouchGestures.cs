@@ -36,8 +36,18 @@ public sealed class TouchGestureEngine
     private bool _tapPossible;
 
     private float _lastCx, _lastCy, _lastDist;
+    // Pan applied so far this session. Velocity is measured on it rather than on the raw centroid: when a finger lifts, the
+    // centroid jumps to the remaining finger (half the finger spacing in a few ms), which read as a hard flick and threw the
+    // page away after a pinch. The applied pan does not jump (see ResetReference).
+    private float _panX, _panY;
 
-    // Velocity estimation ring buffer of centroid samples.
+    // Multi-contact digitizer scan coalescing: Windows delivers simultaneous finger moves as separate PointerMoved events
+    // sharing the same scan timestamp (within 0–2 ms). Waiting until both primary contacts update prevents half-updated
+    // centroids from emitting fake zoom/pan oscillation on every parallel two-finger pan.
+    private uint _pendingMoveMask;
+    private long _pendingMoveScanMs = long.MinValue / 2;
+
+    // Velocity estimation ring buffer of applied-pan samples.
     private readonly long[] _vt = new long[8];
     private readonly float[] _vx = new float[8], _vy = new float[8];
     private int _vHead, _vCount;
@@ -53,6 +63,7 @@ public sealed class TouchGestureEngine
 
     public void Down(uint id, float x, float y, long timeMs)
     {
+        if (_pendingMoveMask != 0) FlushPendingMove(_pendingMoveScanMs);
         if (_count == 0)
         {
             _sessionStart = timeMs;
@@ -61,6 +72,8 @@ public sealed class TouchGestureEngine
             _tapPossible = true;
             _manipulating = false;
             _vCount = 0;
+            _panX = _panY = 0;
+            _pendingMoveMask = 0;
         }
         if (_count >= MaxContacts || IndexOf(id) >= 0) return;
         if (_count > 0 && timeMs - _lastDown > TapMaxSpreadMs) _tapPossible = false;
@@ -77,16 +90,50 @@ public sealed class TouchGestureEngine
     {
         int i = IndexOf(id);
         if (i < 0) return;
-        _x[i] = x;
-        _y[i] = y;
-        float mdx = x - _sx[i], mdy = y - _sy[i];
-        float moved = MathF.Sqrt(mdx * mdx + mdy * mdy);
-        if (moved > _sessionMaxMove) _sessionMaxMove = moved;
-        if (_sessionMaxMove > TapMaxMove) _tapPossible = false;
 
         bool canManipulate = _count >= 2 || (_count == 1 && OneFingerPans);
+        if (_count >= 2 && i < 2 && _pendingMoveMask != 0)
+        {
+            uint bit = 1u << i;
+            if ((_pendingMoveMask & bit) != 0 || Math.Abs(timeMs - _pendingMoveScanMs) > 2)
+                FlushPendingMove(_pendingMoveScanMs);
+        }
+
+        _x[i] = x;
+        _y[i] = y;
+        if (_tapPossible)
+        {
+            float mdx = x - _sx[i], mdy = y - _sy[i];
+            float moved2 = mdx * mdx + mdy * mdy;
+            if (moved2 > _sessionMaxMove * _sessionMaxMove) _sessionMaxMove = MathF.Sqrt(moved2);
+            if (moved2 > TapMaxMove * TapMaxMove) _tapPossible = false;
+        }
+
         if (!canManipulate) return;
 
+        if (_count >= 2)
+        {
+            if (i >= 2) return; // extra fingers beyond the primary pair don't drive centroid/pinch
+            if (_pendingMoveMask == 0) _pendingMoveScanMs = timeMs;
+            _pendingMoveMask |= 1u << i;
+            if (_pendingMoveMask != 0b11u) return;
+            FlushPendingMove(timeMs);
+            return;
+        }
+
+        ApplyCentroidStep(timeMs);
+    }
+
+    private void FlushPendingMove(long timeMs)
+    {
+        if (_pendingMoveMask == 0) return;
+        _pendingMoveMask = 0;
+        bool canManipulate = _count >= 2 || (_count == 1 && OneFingerPans);
+        if (canManipulate) ApplyCentroidStep(timeMs);
+    }
+
+    private void ApplyCentroidStep(long timeMs)
+    {
         Centroid(out float cx, out float cy, out float dist);
         if (!_manipulating)
         {
@@ -95,9 +142,11 @@ public sealed class TouchGestureEngine
             if (pan < Slop && pinch < Slop) return;
             _manipulating = true;
             _tapPossible = false;
+            _vCount = 0;
+            _panX = _panY = 0;
             // Start from the current position: no jump by the slop distance.
             _lastCx = cx; _lastCy = cy; _lastDist = dist;
-            RecordVelocity(timeMs, cx, cy);
+            RecordVelocity(timeMs, _panX, _panY);
             return;
         }
 
@@ -109,7 +158,11 @@ public sealed class TouchGestureEngine
             if (MathF.Abs(factor - 1f) > 1e-4f) _handler.OnZoom(factor, cx, cy);
         }
         _lastCx = cx; _lastCy = cy; _lastDist = dist;
-        RecordVelocity(timeMs, cx, cy);
+        if (dx != 0 || dy != 0)
+        {
+            _panX += dx; _panY += dy;
+            RecordVelocity(timeMs, _panX, _panY);
+        }
     }
 
     public void Up(uint id, float x, float y, long timeMs)
@@ -117,12 +170,17 @@ public sealed class TouchGestureEngine
         int i = IndexOf(id);
         if (i < 0) return;
         Move(id, x, y, timeMs);
+        FlushPendingMove(timeMs);
+        i = IndexOf(id);
+        if (i < 0) return;
         RemoveAt(i);
         if (_count == 0)
         {
             if (_manipulating)
             {
                 EstimateVelocity(timeMs, out float vx, out float vy);
+                _manipulating = false;
+                _vCount = 0;
                 _handler.OnPanEnd(vx, vy);
             }
             else if (_tapPossible && _sessionMaxContacts >= 2 && timeMs - _sessionStart <= TapMaxDurationMs)
@@ -136,8 +194,30 @@ public sealed class TouchGestureEngine
         {
             // Lifting one of two fingers ends the gesture when one finger can't pan.
             EstimateVelocity(timeMs, out float vx, out float vy);
-            _handler.OnPanEnd(vx, vy);
             _manipulating = false;
+            _vCount = 0;
+            _handler.OnPanEnd(vx, vy);
+        }
+        ResetReference();
+    }
+
+    /// <summary>
+    /// Forgets one contact that ended without a release (capture lost, or Windows routed it elsewhere). It must not stay
+    /// behind: the next finger would pinch against its last position. A lost contact never counts as a tap (no stray
+    /// undo) and never flings.
+    /// </summary>
+    public void Cancel(uint id)
+    {
+        int i = IndexOf(id);
+        if (i < 0) return;
+        _pendingMoveMask = 0;
+        RemoveAt(i);
+        _tapPossible = false;
+        if (_manipulating && (_count == 0 || (_count == 1 && !OneFingerPans)))
+        {
+            _manipulating = false;
+            _vCount = 0;
+            _handler.OnPanEnd(0, 0);
         }
         ResetReference();
     }
@@ -145,9 +225,13 @@ public sealed class TouchGestureEngine
     /// <summary>Cancels all contacts (e.g. the pen came into range: palm rejection).</summary>
     public void CancelAll()
     {
+        bool wasManip = _manipulating;
         _count = 0;
+        _pendingMoveMask = 0;
         _manipulating = false;
         _tapPossible = false;
+        _vCount = 0;
+        if (wasManip) _handler.OnPanEnd(0, 0);
     }
 
     private void ResetReference()
@@ -169,9 +253,21 @@ public sealed class TouchGestureEngine
 
     private void RecordVelocity(long t, float x, float y)
     {
+        // Coalesce multi-finger updates arriving in the same pointer frame (same timestamp) so half-updated centroids
+        // never pollute the velocity ring buffer.
+        if (_vCount > 0)
+        {
+            int prev = (_vHead - 1) & 7;
+            if (_vt[prev] == t)
+            {
+                _vx[prev] = x;
+                _vy[prev] = y;
+                return;
+            }
+        }
         _vt[_vHead] = t; _vx[_vHead] = x; _vy[_vHead] = y;
-        _vHead = (_vHead + 1) % _vt.Length;
-        if (_vCount < _vt.Length) _vCount++;
+        _vHead = (_vHead + 1) & 7;
+        if (_vCount < 8) _vCount++;
     }
 
     private void EstimateVelocity(long now, out float vx, out float vy)

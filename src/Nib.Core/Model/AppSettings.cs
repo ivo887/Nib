@@ -33,6 +33,8 @@ public sealed class AppSettings
     /// Dynamic refresh rate) and keep the ink thread on performance cores (hybrid CPUs such as Lunar Lake).
     /// </summary>
     public bool PerformanceModeWhileWriting { get; set; } = true;
+    /// <summary>Overall speed and resource budget: Auto (hardware-tuned), Balanced, or UltraFast (lowest CPU/GPU/RAM).</summary>
+    public PerformanceProfile PerformanceProfile { get; set; } = PerformanceProfile.Auto;
 
     /// <summary>Palm rejection: touch is ignored while the pen is near and for this long after it leaves (ms).</summary>
     public int PalmRejectionMs { get; set; } = 450;
@@ -47,6 +49,15 @@ public sealed class AppSettings
     public int ShapeSnapHoldMs { get; set; } = 600;
     /// <summary>Snapped lines and rectangles lock to horizontal, vertical and 45 degrees when close.</summary>
     public bool SnapLineAngles { get; set; } = true;
+
+    /// <summary>Fill bucket color (opaque ARGB). Fills paint underneath the ink.</summary>
+    public uint FillColor { get; set; } = 0xFFFFE08A;
+    /// <summary>Gaps up to about this wide (screen DIPs) still count as closed for the fill bucket.</summary>
+    public float FillGapDips { get; set; } = 4f;
+    /// <summary>Closed shapes snapped by the Shapes tool are also filled with <see cref="FillColor"/>.</summary>
+    public bool FillShapes { get; set; }
+    /// <summary>Custom colors picked recently (color picker or eyedropper), newest first; shared by every tool.</summary>
+    public List<uint> RecentColors { get; set; } = new();
 
     // Saving and exporting
     /// <summary>Format used by the Export commands.</summary>
@@ -73,23 +84,41 @@ public sealed class AppSettings
     /// <summary>Toolbar button size in DIPs; 0 picks it automatically (larger in tablet posture).</summary>
     public int ToolbarButtonSize { get; set; }
 
-    // Layout
+    // Layout & panels
     public DockSide ToolbarDock { get; set; } = DockSide.Top;
     public bool SidebarOnRight { get; set; }
     public bool SidebarCollapsed { get; set; }
-    /// <summary>Show the notebook rail as a thin strip of badges even when the window is wide.</summary>
+    /// <summary>Single collapsible tree navigator state (overlay by default so opening never reflows the canvas).</summary>
+    public bool NavigatorOpen { get; set; }
+    /// <summary>When true (and window >= 900 DIPs), pins the navigator beside the canvas instead of overlaying it.</summary>
+    public bool NavigatorPinned { get; set; }
+    /// <summary>Optional horizontal section tab bar above the canvas (off by default).</summary>
+    public bool ShowSectionTabs { get; set; }
+    /// <summary>Compact page boundary & viewport minimap overlay when the page is zoomed or larger than the viewport.</summary>
+    public bool ShowMinimap { get; set; } = true;
+    public List<long> CollapsedNotebooks { get; set; } = new();
+    public List<long> CollapsedSections { get; set; } = new();
+    /// <summary>Legacy: kept for older settings files.</summary>
     public bool RailCompact { get; set; }
-    /// <summary>Keep the page list closed (it opens as a drawer from the section bar).</summary>
+    /// <summary>Legacy: kept for older settings files.</summary>
     public bool PagesHidden { get; set; }
 
     // Appearance
     public ThemeMode Theme { get; set; } = ThemeMode.System;
+    /// <summary>Chrome style. Auto shows Glass under the Immersive profile and Fluent otherwise (see <see cref="VisualStyleRules"/>).</summary>
+    public VisualStyle Style { get; set; } = VisualStyle.Auto;
+    /// <summary>Where the accent color comes from in every visual style: Windows' accent, the wallpaper, or <see cref="AccentColor"/>.</summary>
+    public AccentSource AccentSource { get; set; } = AccentSource.Windows;
+    /// <summary>The custom accent (opaque ARGB) used when <see cref="AccentSource"/> is Custom.</summary>
+    public uint? AccentColor { get; set; }
     /// <summary>Window material: Mica (default), Mica Alt, Acrylic, or a plain solid color.</summary>
     public BackdropKind Backdrop { get; set; } = BackdropKind.Mica;
     /// <summary>In dark theme, show pages inverted (dark paper, light ink). Exports keep real colors.</summary>
     public bool InvertPagesInDarkTheme { get; set; } = true;
     /// <summary>Dark pages use pure black paper, so OLED pixels switch off (less power, no grey glow).</summary>
     public bool OledBlackPages { get; set; }
+    /// <summary>Lightweight GPU-composited UI and canvas animations, with per-category toggles.</summary>
+    public AnimationSettings Animations { get; set; } = new();
 
     // Pages
     public PageDefaults Defaults { get; set; } = PageDefaults.AppDefaults;

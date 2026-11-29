@@ -8,9 +8,11 @@ using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Media;
 using Microsoft.UI.Xaml.Shapes;
 using Nib.App.Ink;
+using Nib.App.Platform;
 using Nib.App.Services;
 using Nib.App.Shell;
 using Nib.Core.Device;
+using Nib.Core.Ink;
 using Nib.Core.Layout;
 using Nib.Core.Model;
 using Windows.System;
@@ -18,30 +20,137 @@ using Windows.System;
 namespace Nib.App;
 
 /// <summary>
-/// The Settings window: one tab per topic (pen, pointer, touch, toolbar, appearance, shortcuts, device).
-/// Nothing is applied until Save, except the pointer preview, which shows the choice right in the tab.
+/// Reordered, searchable Settings dialog:
+/// Performance · Pen &amp; Tilt · Pointer · Touch · Workspace · Appearance · Saving &amp; Export · Shortcuts · Device.
+/// Every setting card can be found via live cross-section search while keeping live control bindings intact.
 /// </summary>
 public sealed partial class MainWindow
 {
-    private static readonly string[] SettingsTabs = { "Pen", "Pointer", "Touch", "Toolbar", "Appearance", "Saving", "Shortcuts", "Device" };
+    private static readonly string[] SettingsTabs =
+    {
+        "Performance",
+        "Pen & Tilt",
+        "Pointer",
+        "Touch",
+        "Workspace",
+        "Appearance",
+        "Saving & Export",
+        "Shortcuts",
+        "Device",
+    };
+
+    private static readonly string[] SettingsGlyphs =
+    {
+        "\uE945", // SpeedHigh
+        "\uE76D", // InkingTool / Pen
+        "\uE8B0", // Pointer
+        "\uE815", // Touch
+        "\uE700", // Workspace / Navigation
+        "\uE790", // Color / Appearance
+        "\uE74E", // Save
+        "\uE765", // Keyboard
+        "\uE7F8", // System / Device
+    };
+
+    private static int ResolveSettingsTab(string? openTab)
+    {
+        if (string.IsNullOrWhiteSpace(openTab)) return 0;
+        for (int i = 0; i < SettingsTabs.Length; i++)
+            if (string.Equals(SettingsTabs[i], openTab, StringComparison.OrdinalIgnoreCase)) return i;
+        return openTab.ToLowerInvariant() switch
+        {
+            "pen" or "tilt" => 1,
+            "toolbar" or "layout" => 4,
+            "animations" => 5,
+            "saving" or "export" => 6,
+            _ => Math.Max(0, Array.FindIndex(SettingsTabs, t => t.Contains(openTab, StringComparison.OrdinalIgnoreCase))),
+        };
+    }
 
     // ---- small control helpers -----------------------------------------------------------------
 
-    private static ComboBox Combo(string header, IEnumerable<string> items, int selected)
+    private static StackPanel Tab() => new() { Spacing = 10, Padding = new Thickness(0, 4, 12, 12) };
+
+    private static TextBlock Hint(string text) => new()
     {
-        var c = new ComboBox { Header = header, HorizontalAlignment = HorizontalAlignment.Stretch };
+        Text = text, Opacity = 0.65, FontSize = 11.5, TextWrapping = TextWrapping.Wrap,
+    };
+
+    private static ToggleSwitch CompactToggle(bool on) => new()
+    {
+        IsOn = on,
+        MinWidth = 0,
+        OnContent = "",
+        OffContent = "",
+        HorizontalAlignment = HorizontalAlignment.Right,
+        VerticalAlignment = VerticalAlignment.Center,
+    };
+
+    private static ComboBox CompactCombo(IEnumerable<string> items, int selected)
+    {
+        var c = new ComboBox
+        {
+            MinWidth = 210,
+            MaxWidth = 270,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
         foreach (var i in items) c.Items.Add(i);
         c.SelectedIndex = Math.Max(0, selected);
         return c;
     }
 
-    private static Slider Sl(string header, double min, double max, double step, double value) =>
-        new() { Header = header, Minimum = min, Maximum = max, StepFrequency = step, Value = Math.Clamp(value, min, max) };
+    private static (StackPanel Host, Slider Slider) CompactSlider(double min, double max, double step, double value, string suffix)
+    {
+        double clamped = Math.Clamp(value, min, max);
+        var s = new Slider
+        {
+            Minimum = min,
+            Maximum = max,
+            StepFrequency = step,
+            Value = clamped,
+            Width = 165,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        var readout = new TextBlock
+        {
+            Text = $"{clamped:0.#}{suffix}",
+            Width = 54,
+            FontSize = 12,
+            Opacity = 0.78,
+            TextAlignment = TextAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        DesignTokens.SetTabularNumbers(readout);
+        s.ValueChanged += (_, e) => readout.Text = $"{e.NewValue:0.#}{suffix}";
+        var host = new StackPanel
+        {
+            Orientation = Orientation.Horizontal,
+            Spacing = 8,
+            HorizontalAlignment = HorizontalAlignment.Right,
+            VerticalAlignment = VerticalAlignment.Center,
+        };
+        host.Children.Add(s);
+        host.Children.Add(readout);
+        return (host, s);
+    }
 
-    private static ToggleSwitch Tg(string header, bool on, string? onText = null, string? offText = null) =>
-        new() { Header = header, IsOn = on, OnContent = onText ?? "On", OffContent = offText ?? "Off" };
+    private static Grid SettingRow(string title, string? description, UIElement rightControl)
+    {
+        var g = new Grid { ColumnSpacing = 16, Padding = new Thickness(0, 6, 0, 6) };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
 
-    private static StackPanel Tab() => new() { Spacing = 10, Padding = new Thickness(0, 8, 12, 8) };
+        var left = new StackPanel { Spacing = 2, VerticalAlignment = VerticalAlignment.Center };
+        left.Children.Add(new TextBlock { Text = title, FontSize = 13.5, TextWrapping = TextWrapping.Wrap });
+        if (!string.IsNullOrWhiteSpace(description))
+            left.Children.Add(new TextBlock { Text = description, FontSize = 11.5, Opacity = 0.62, TextWrapping = TextWrapping.Wrap });
+        g.Children.Add(left);
+
+        Grid.SetColumn(rightControl as FrameworkElement ?? throw new InvalidOperationException(), 1);
+        g.Children.Add(rightControl);
+        return g;
+    }
 
     private static uint[] Swatches => new uint[]
     {
@@ -62,86 +171,288 @@ public sealed partial class MainWindow
 
     private static SolidColorBrush Brush(uint argb) => new(Colors2D.From(argb));
 
+    private sealed class SearchableCard
+    {
+        public required int TabIndex;
+        public required string Section;
+        public required string Title;
+        public required string SearchText;
+        public required StackPanel HomePanel;
+        public required FrameworkElement Element;
+    }
+
     // ---- the dialog ----------------------------------------------------------------------------
 
     private async Task SettingsDialogAsync(string? openTab = null)
     {
+        if (_dialogOpen) return; // a double-click on the gear must not build (or show) a second Settings dialog
         var s = Settings;
+        bool dark = Root.ActualTheme == ElementTheme.Dark;
+        var cardBg = DesignTokens.SettingsCardBackground(dark);
+        var cardBorder = DesignTokens.CardBorder(dark);
+        var rowDivider = DesignTokens.RowDivider(dark);
+        var badgeBg = DesignTokens.AccentSubtleFill(dark);
 
-        // ===== Pen & eraser =====
+        var searchIndex = new List<SearchableCard>();
+
+        StackPanel Card(StackPanel tab, int tabIndex, string title, string keywords, params UIElement[] children)
+        {
+            var inner = new StackPanel { Spacing = 2 };
+            inner.Children.Add(new TextBlock
+            {
+                Text = title,
+                FontSize = 13.5,
+                FontWeight = Microsoft.UI.Text.FontWeights.SemiBold,
+                Margin = new Thickness(0, 0, 0, 4),
+            });
+            for (int i = 0; i < children.Length; i++)
+            {
+                if (i > 0 && children[i] is Grid && children[i - 1] is Grid)
+                    inner.Children.Add(new Rectangle { Height = 1, Fill = rowDivider, Margin = new Thickness(0, 1, 0, 1) });
+                inner.Children.Add(children[i]);
+            }
+            var box = new Border
+            {
+                Background = cardBg,
+                BorderBrush = cardBorder,
+                BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(8),
+                Padding = new Thickness(16, 12, 16, 12),
+                Child = inner,
+            };
+            tab.Children.Add(box);
+            searchIndex.Add(new SearchableCard
+            {
+                TabIndex = tabIndex,
+                Section = SettingsTabs[tabIndex],
+                Title = title,
+                SearchText = $"{SettingsTabs[tabIndex]} {title} {keywords}".ToLowerInvariant(),
+                HomePanel = tab,
+                Element = box,
+            });
+            return inner;
+        }
+
+        // ===== 0. Performance =====
+        var perfTab = Tab();
+        var perfProfile = CompactCombo(
+            new[]
+            {
+                "Auto (hardware-tuned)",
+                "Balanced (full visuals)",
+                "Ultra Fast (lowest overhead)",
+                "Immersive (Aurora style, richest visuals)",
+            },
+            (int)s.PerformanceProfile);
+        var perfSummary = new TextBlock { Opacity = 0.78, TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0) };
+        var perfMode = CompactToggle(s.PerformanceModeWhileWriting);
+        var autoPrediction = CompactToggle(s.AutoPrediction);
+        var (predictionHost, prediction) = CompactSlider(0, 30, 1, s.PredictionMs, " ms");
+        prediction.IsEnabled = !s.AutoPrediction;
+        autoPrediction.Toggled += (_, _) => prediction.IsEnabled = !autoPrediction.IsOn;
+        var debugToggle = CompactToggle(s.DebugOverlay);
+
+        Card(perfTab, 0, "Performance mode",
+            "performance ultra fast light resources speed ram vram battery lunar lake 256v 8250u uhd 620 cpu gpu",
+            SettingRow("Profile", "Select speed and memory budget", perfProfile),
+            perfSummary,
+            Hint("Ultra Fast disables backdrop blur, floating overlay translucency, UI animations and wallpaper decoding while keeping pen-to-pixel ink latency minimal. "
+                + "Immersive keeps every translucent surface on (even on battery saver) and switches the Automatic visual style to Aurora; ink latency is the same as Balanced."));
+
+        Card(perfTab, 0, "Ink latency & responsiveness",
+            "prediction latency p-core refresh rate drr 120hz boost writing performance",
+            SettingRow("Boost while writing", "Raise display refresh rate and pin ink to P-cores", perfMode),
+            SettingRow("Auto stroke prediction", $"Adapt horizon to display ({DeviceTuner.AutoPredictionMs(_device.RefreshHz):0} ms at {_device.RefreshHz:0} Hz)", autoPrediction),
+            SettingRow("Fixed prediction horizon", "0 ms disables lookahead prediction", predictionHost));
+
+        Card(perfTab, 0, "Diagnostics",
+            "debug overlay fps latency telemetry tilt readout",
+            SettingRow("Developer performance overlay", "Live FPS, latency & tilt (Ctrl+Alt+Shift+F12)", debugToggle));
+
+        // ===== 1. Pen & Tilt =====
         var penTab = Tab();
-        penTab.Children.Add(Header("Eraser"));
-        var eraserMode = Combo("Eraser type", new[] { "Stroke (removes whole strokes)", "Pixel (erases part of a stroke)" }, (int)s.EraserMode);
-        var eraserSize = Sl("Eraser size (DIPs)", 4, 60, 1, s.EraserSize);
-        penTab.Children.Add(eraserMode);
-        penTab.Children.Add(eraserSize);
-        penTab.Children.Add(Header("Shape and line snapping"));
-        var snapOn = Tg("Snap to shapes and lines", s.ShapeSnap, "On: hold the pen still at the end of a stroke", "Off");
-        var snapHold = Sl("Hold time before it snaps (ms)", 300, 1500, 50, s.ShapeSnapHoldMs);
-        snapHold.IsEnabled = s.ShapeSnap;
-        snapOn.Toggled += (_, _) => snapHold.IsEnabled = snapOn.IsOn;
-        var snapAngles = Tg("Lock lines and boxes to straight angles", s.SnapLineAngles, "On: horizontal, vertical and 45 degrees when close", "Off: keep the angle you drew");
-        penTab.Children.Add(snapOn);
-        penTab.Children.Add(snapHold);
-        penTab.Children.Add(snapAngles);
-        penTab.Children.Add(new TextBlock { Text = "Draw a line, circle, ellipse, triangle or rectangle and keep the pen still for a moment: it turns into the clean shape. A snapped line follows the pen until you lift.", Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
-        penTab.Children.Add(Header("Pen tilt"));
         var tiltCfg = s.Tilt;
-        var tiltOn = Tg("Use pen tilt", tiltCfg.Enabled, "On: brush, pencil, calligraphy, marker and watercolor respond to how you hold the pen", "Off: every pen acts as if held upright");
-        var tiltDead = Sl("Upright dead zone (degrees)", 0, 20, 1, tiltCfg.DeadZoneDeg);
-        var tiltFlipX = Tg("Flip tilt left / right", tiltCfg.InvertX, "On", "Off");
-        var tiltFlipY = Tg("Flip tilt up / down", tiltCfg.InvertY, "On", "Off");
+        var tiltOn = CompactToggle(tiltCfg.Enabled);
+        var (tiltDeadHost, tiltDead) = CompactSlider(0, 20, 1, tiltCfg.DeadZoneDeg, "°");
+        var tiltFlipX = CompactToggle(tiltCfg.InvertX);
+        var tiltFlipY = CompactToggle(tiltCfg.InvertY);
+
+        // Live interactive Tilt Test Pad: hover or tilt the pen here to verify hardware tilt & nib reaction immediately.
+        // All child visuals are IsHitTestVisible=false and animated purely via pre-allocated RenderTransforms so
+        // PointerMoved never triggers XAML hit-test re-entrancy or ContentDialog layout loops.
+        var tiltCanvas = new Canvas { Width = 140, Height = 76, IsHitTestVisible = false };
+        var tiltPadBorder = new Border
+        {
+            Height = 86,
+            CornerRadius = new CornerRadius(8),
+            BorderThickness = new Thickness(1),
+            BorderBrush = cardBorder,
+            Background = DesignTokens.InputWell(dark), // an interactive pad reads as a well, like the other inputs on the card
+            ManipulationMode = Microsoft.UI.Xaml.Input.ManipulationModes.None,
+        };
+        var tiltPadGrid = new Grid { ColumnSpacing = 12, Padding = new Thickness(10, 4, 10, 4), IsHitTestVisible = false };
+        tiltPadGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(140) });
+        tiltPadGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        tiltPadGrid.Children.Add(tiltCanvas);
+        var tiltReadout = new TextBlock
+        {
+            Text = "Hover or tilt your pen over this pad to test live tilt.\nFountain, Pencil, Brush, Calligraphy, Marker & Watercolor respond.",
+            FontSize = 11.5, Height = 54, Opacity = 0.8, TextWrapping = TextWrapping.NoWrap,
+            TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center,
+            IsHitTestVisible = false,
+        };
+        Grid.SetColumn(tiltReadout, 1);
+        tiltPadGrid.Children.Add(tiltReadout);
+        tiltPadBorder.Child = tiltPadGrid;
+
+        var tiltCrossH = new Line { X1 = 56, Y1 = 38, X2 = 84, Y2 = 38, Stroke = Toolbar.Divider(), StrokeThickness = 1, IsHitTestVisible = false };
+        var tiltCrossV = new Line { X1 = 70, Y1 = 24, X2 = 70, Y2 = 52, Stroke = Toolbar.Divider(), StrokeThickness = 1, IsHitTestVisible = false };
+        var nibTransform = new CompositeTransform { CenterX = 10, CenterY = 10, ScaleX = 1.0, ScaleY = 0.45, Rotation = -45 };
+        var tiltNibShape = new Ellipse
+        {
+            Width = 20, Height = 20,
+            Fill = DesignTokens.AccentSubtleFill(dark),
+            Stroke = DesignTokens.AccentBrush(dark),
+            StrokeThickness = 1.5,
+            RenderTransform = nibTransform,
+            IsHitTestVisible = false,
+        };
+        var dotTransform = new TranslateTransform();
+        var tiltDot = new Ellipse
+        {
+            Width = 6, Height = 6,
+            Fill = new SolidColorBrush(Colors2D.From(0xFFE53935)),
+            RenderTransform = dotTransform,
+            IsHitTestVisible = false,
+        };
+        tiltCanvas.Children.Add(tiltCrossH);
+        tiltCanvas.Children.Add(tiltCrossV);
+        tiltCanvas.Children.Add(tiltNibShape);
+        tiltCanvas.Children.Add(tiltDot);
+        Canvas.SetLeft(tiltNibShape, 70 - 10); Canvas.SetTop(tiltNibShape, 38 - 10);
+        Canvas.SetLeft(tiltDot, 70 - 3); Canvas.SetTop(tiltDot, 38 - 3);
+
+        TiltSettings ReadTilt() => new()
+        {
+            Enabled = tiltOn.IsOn,
+            DeadZoneDeg = (float)tiltDead.Value,
+            InvertX = tiltFlipX.IsOn,
+            InvertY = tiltFlipY.IsOn,
+        };
+
+        bool padClosed = false, updatingTiltPad = false;
+        long lastTiltPadTicks = 0;
+        float lastPadRawX = float.NaN, lastPadRawY = float.NaN;
+        var previewKind = s.ActivePenPreset.Kind == PenKind.Ballpoint ? PenKind.Fountain : s.ActivePenPreset.Kind;
+        var previewDyn = s.ActivePenPreset.Kind == PenKind.Ballpoint
+            ? new PenDynamics { TiltSensitivity = 0.85f }
+            : s.ActivePenPreset.Dynamics;
+
+        void UpdateTiltPad(Microsoft.UI.Xaml.Input.PointerRoutedEventArgs e, bool force = false)
+        {
+            if (padClosed || updatingTiltPad) return;
+            long now = System.Diagnostics.Stopwatch.GetTimestamp();
+            if (!force && lastTiltPadTicks != 0 && (now - lastTiltPadTicks) * 1000.0 / System.Diagnostics.Stopwatch.Frequency < 25.0)
+                return;
+            updatingTiltPad = true;
+            try
+            {
+                var pt = e.GetCurrentPoint(tiltPadBorder);
+                if (pt.PointerDeviceType != PointerDeviceType.Pen) return;
+                var (rawX, rawY, _, src) = PenTiltReader.Read(pt);
+                if (!force && MathF.Abs(rawX - lastPadRawX) < 0.25f && MathF.Abs(rawY - lastPadRawY) < 0.25f) return;
+                lastTiltPadTicks = now;
+                lastPadRawX = rawX; lastPadRawY = rawY;
+
+                var (ax, ay) = ReadTilt().Apply(rawX, rawY);
+                var (lean, az) = TiltMath.ToLeanAndAzimuth(ax, ay);
+                var sample = new InkPoint(0, 0, MathF.Max(pt.Properties.Pressure, 0.45f), ax, ay);
+                var flags = StrokeFlags.HasPressure | (ax != 0 || ay != 0 ? StrokeFlags.HasTilt : 0);
+                NibModel.Compute(previewKind, 5f, previewDyn, flags, sample, 0f, out var fp);
+
+                double sx = Math.Clamp(fp.Rx * 0.42, 0.4, 4.8);
+                double sy = Math.Clamp(fp.Ry * 0.42, 0.2, 2.4);
+                double deg = float.IsFinite(fp.Angle) ? fp.Angle * 180.0 / Math.PI : 0.0;
+                nibTransform.ScaleX = sx;
+                nibTransform.ScaleY = sy;
+                nibTransform.Rotation = deg;
+
+                dotTransform.X = Math.Clamp(ax / 90.0 * 32.0, -32.0, 32.0);
+                dotTransform.Y = Math.Clamp(ay / 90.0 * 24.0, -24.0, 24.0);
+
+                tiltReadout.Text =
+                    $"Source: {src} · Lean: {lean:0.0}° · Azimuth: {az:0.0}°\n" +
+                    $"Raw: ({rawX:0.0}°, {rawY:0.0}°) → Applied: ({ax:0.0}°, {ay:0.0}°)\n" +
+                    $"Preview ({previewKind}): {fp.Rx * 2:0.0} × {fp.Ry * 2:0.0} DIPs";
+            }
+            catch (Exception) { /* never let pointer telemetry crash the Settings dialog */ }
+            finally { updatingTiltPad = false; }
+        }
+        tiltPadBorder.PointerEntered += (_, e) => UpdateTiltPad(e, force: true);
+        tiltPadBorder.PointerMoved += (_, e) => UpdateTiltPad(e);
+        tiltPadBorder.PointerPressed += (_, e) => { e.Handled = true; UpdateTiltPad(e, force: true); };
+
         void TiltEnable() { tiltDead.IsEnabled = tiltFlipX.IsEnabled = tiltFlipY.IsEnabled = tiltOn.IsOn; }
         tiltOn.Toggled += (_, _) => TiltEnable();
         TiltEnable();
-        penTab.Children.Add(tiltOn);
-        penTab.Children.Add(tiltDead);
-        penTab.Children.Add(tiltFlipX);
-        penTab.Children.Add(tiltFlipY);
-        penTab.Children.Add(new TextBlock { Text = "Each pen's own tilt strength is in its flyout (tap the active pen). If the brush leans the wrong way on your pen, flip the axis here.", Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
-        penTab.Children.Add(Header("Pen hardware"));
-        var barrel = Combo("Pen barrel button", new[] { "Eraser", "Lasso select", "Right-click", "Nothing" }, (int)s.BarrelButton);
-        penTab.Children.Add(barrel);
-        var autoPrediction = Tg("Stroke prediction", s.AutoPrediction,
-            $"Automatic from the refresh rate ({DeviceTuner.AutoPredictionMs(_device.RefreshHz):0} ms at {_device.RefreshHz:0} Hz)", "Fixed");
-        var prediction = Sl("Fixed prediction (ms, 0 = off)", 0, 30, 1, s.PredictionMs);
-        prediction.IsEnabled = !s.AutoPrediction;
-        autoPrediction.Toggled += (_, _) => prediction.IsEnabled = !autoPrediction.IsOn;
-        penTab.Children.Add(autoPrediction);
-        penTab.Children.Add(prediction);
-        var perfMode = Tg("Performance while writing", s.PerformanceModeWhileWriting,
-            "On: high refresh rate and performance cores while the pen is near", "Off: let Windows decide");
-        penTab.Children.Add(perfMode);
-        penTab.Children.Add(new TextBlock
-        {
-            Text = "Pen color, width, pressure curve, tilt and stabilizer are per pen: tap the active pen on the toolbar.",
-            Opacity = 0.7, TextWrapping = TextWrapping.Wrap,
-        });
 
-        // ===== Pointer =====
+        Card(penTab, 1, "Pen tilt",
+            "tilt angle lean shade azimuth invert flip dead zone fountain pencil brush calligraphy marker watercolor",
+            SettingRow("Use pen tilt", "Fountain, Pencil, Brush, Calligraphy, Marker & Watercolor respond to lean", tiltOn),
+            SettingRow("Upright dead zone", "Ignore minor lean around upright", tiltDeadHost),
+            SettingRow("Flip tilt horizontally", "Invert left / right axis", tiltFlipX),
+            SettingRow("Flip tilt vertically", "Invert up / down axis", tiltFlipY),
+            tiltPadBorder,
+            Hint("Per-pen tilt strength is in each pen's popover (tap the active pen on the toolbar). Ballpoint ignores tilt."));
+
+        var eraserMode = CompactCombo(new[] { "Stroke (whole strokes)", "Pixel (part of a stroke)" }, (int)s.EraserMode);
+        var (eraserSizeHost, eraserSize) = CompactSlider(4, 60, 1, s.EraserSize, " px");
+        Card(penTab, 1, "Eraser",
+            "eraser stroke pixel size radius",
+            SettingRow("Eraser type", "Erase whole strokes or parts of a stroke", eraserMode),
+            SettingRow("Eraser diameter", "Screen DIPs regardless of zoom", eraserSizeHost));
+
+        var snapOn = CompactToggle(s.ShapeSnap);
+        var (snapHoldHost, snapHold) = CompactSlider(300, 1500, 50, s.ShapeSnapHoldMs, " ms");
+        snapHold.IsEnabled = s.ShapeSnap;
+        snapOn.Toggled += (_, _) => snapHold.IsEnabled = snapOn.IsOn;
+        var snapAngles = CompactToggle(s.SnapLineAngles);
+        Card(penTab, 1, "Shape & line snapping",
+            "shape snap line circle ellipse triangle rectangle hold angle lock",
+            SettingRow("Hold-to-snap when using Pen", "Pause pen at the end of a line or shape to snap", snapOn),
+            SettingRow("Hold delay", "Time stationary before snapping", snapHoldHost),
+            SettingRow("Lock straight angles", "Snap near horizontal, vertical & 45°", snapAngles));
+
+        var barrel = CompactCombo(new[] { "Eraser", "Lasso select", "Right-click", "Nothing" }, (int)s.BarrelButton);
+        Card(penTab, 1, "Pen hardware",
+            "barrel button side button eraser lasso right click",
+            SettingRow("Barrel button action", "Action while holding stylus side button", barrel));
+
+        // ===== 2. Pointer =====
         var p = s.Pointer.Sanitized();
         var pointerTab = Tab();
         var preview = new Canvas { Width = 150, Height = 90 };
         var previewBox = new Border
         {
-            Width = 150, Height = 90, CornerRadius = new CornerRadius(8), HorizontalAlignment = HorizontalAlignment.Left,
-            Background = new SolidColorBrush(Colors2D.From(0xFFFAFAF7)), Child = preview,
+            Width = 150, Height = 90, CornerRadius = new CornerRadius(8), BorderThickness = new Thickness(1),
+            BorderBrush = cardBorder, HorizontalAlignment = HorizontalAlignment.Left,
+            Background = new SolidColorBrush(Colors2D.From(_darkPages ? (s.OledBlackPages ? 0xFF08080Au : 0xFF18191Du) : 0xFFFAFAF7u)), Child = preview,
         };
-        var style = Combo("Pointer style", new[] { "Nib outline", "Dot", "Crosshair", "Ring", "None" }, (int)p.Style);
-        var sizeMode = Combo("Pointer size", new[] { "Follow the pen width", "Fixed size" }, (int)p.SizeMode);
-        var sysCursor = Combo("Windows cursor (the cross)", new[] { "Automatic (hidden when Nib draws its own pointer)", "Cross", "Arrow", "Hidden" }, (int)p.SystemCursor);
-        var fixedSize = Sl("Fixed size (DIPs)", 4, 80, 1, p.FixedSize);
+        var style = CompactCombo(new[] { "Nib outline", "Dot", "Crosshair", "Ring", "None" }, (int)p.Style);
+        var sysCursor = CompactCombo(new[] { "Automatic (hidden on hover)", "Cross", "Arrow", "Hidden" }, (int)p.SystemCursor);
+        var sizeMode = CompactCombo(new[] { "Follow pen width", "Fixed size" }, (int)p.SizeMode);
+        var (fixedSizeHost, fixedSize) = CompactSlider(4, 80, 1, p.FixedSize, " px");
         fixedSize.IsEnabled = p.SizeMode == PointerSizeMode.Fixed;
-        var colorMode = Combo("Pointer color", new[] { "Same as the pen", "Custom color" }, (int)p.ColorMode);
+        var colorMode = CompactCombo(new[] { "Same as pen", "Custom color" }, (int)p.ColorMode);
         uint custom = p.CustomColor;
-        var hexBox = new TextBox { Header = "Custom color (hex)", Text = Hex(custom), Width = 140, HorizontalAlignment = HorizontalAlignment.Left };
-        var swatchRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 4 };
-        var opacity = Sl("Opacity", 10, 100, 5, p.Opacity * 100);
-        var lineWidth = Sl("Line thickness (DIPs)", 0.5, 4, 0.5, p.LineWidth);
-        var centerDot = Tg("Dot at the exact contact point", p.CenterDot);
-        var showWhileDrawing = Tg("Pointer while drawing", p.ShowWhileDrawing, "Shown while hovering and drawing", "Shown only while hovering");
+        var hexBox = new TextBox { Text = Hex(custom), Width = 110, HorizontalAlignment = HorizontalAlignment.Right };
+        var swatchRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5, HorizontalAlignment = HorizontalAlignment.Left, Margin = new Thickness(0, 4, 0, 2) };
+        var (opacityHost, opacity) = CompactSlider(10, 100, 5, p.Opacity * 100, "%");
+        var (lineWidthHost, lineWidth) = CompactSlider(0.5, 4, 0.5, p.LineWidth, " px");
+        var centerDot = CompactToggle(p.CenterDot);
+        var showWhileDrawing = CompactToggle(p.ShowWhileDrawing);
 
-        PointerSettings ReadPointer() => new PointerSettings()
+        PointerSettings ReadPointer() => new PointerSettings
         {
             Style = (PointerStyle)Math.Max(0, style.SelectedIndex),
             SystemCursor = (SystemCursorMode)Math.Max(0, sysCursor.SelectedIndex),
@@ -160,28 +471,47 @@ public sealed partial class MainWindow
             var cur = ReadPointer();
             preview.Children.Clear();
             fixedSize.IsEnabled = cur.SizeMode == PointerSizeMode.Fixed;
-            // The pen the preview pretends to be: blue ink, a 5 DIP wide nib.
-            uint argb = cur.ColorMode == PointerColorMode.Custom ? cur.CustomColor : 0xFF1A3A8A;
+            uint penSampleArgb = _darkPages
+                ? Nib.Core.Rendering.ColorUtil.ToDarkMode(s.ActivePenPreset.Color, s.OledBlackPages)
+                : s.ActivePenPreset.Color;
+            uint argb = cur.ColorMode == PointerColorMode.Custom ? cur.CustomColor : penSampleArgb;
             var color = Colors2D.From(argb);
             color.A = (byte)(color.A * cur.Opacity);
+            float lum = (0.299f * color.R + 0.587f * color.G + 0.114f * color.B) / 255f;
+            var haloColor = lum > 0.55f
+                ? Windows.UI.Color.FromArgb((byte)Math.Clamp(145f * cur.Opacity, 0f, 255f), 0x18, 0x18, 0x18)
+                : Windows.UI.Color.FromArgb((byte)Math.Clamp(175f * cur.Opacity, 0f, 255f), 0xFF, 0xFF, 0xFF);
             var brush = new SolidColorBrush(color);
+            var haloBrush = new SolidColorBrush(haloColor);
             double cx = 75, cy = 45;
-            double r = cur.SizeMode == PointerSizeMode.Fixed ? cur.FixedSize / 2 : 5;
-            // A short stroke behind the pointer shows how large it is next to real ink.
-            preview.Children.Add(new Rectangle { Width = 70, Height = 5, RadiusX = 2.5, RadiusY = 2.5, Fill = new SolidColorBrush(Colors2D.From(0xFF1A3A8A)), Margin = new Thickness(0, 0, 0, 0) });
+            double r = cur.SizeMode == PointerSizeMode.Fixed ? cur.FixedSize / 2.0 : 2.5;
+            preview.Children.Add(new Rectangle { Width = 70, Height = 5, RadiusX = 2.5, RadiusY = 2.5, Fill = new SolidColorBrush(Colors2D.From(penSampleArgb)) });
             Canvas.SetLeft(preview.Children[0], 4); Canvas.SetTop(preview.Children[0], cy - 2.5);
             void Add(UIElement e, double x, double y) { preview.Children.Add(e); Canvas.SetLeft(e, x); Canvas.SetTop(e, y); }
+            double haloW = cur.LineWidth + 1.5;
             switch (cur.Style)
             {
                 case PointerStyle.Dot:
-                    Add(new Ellipse { Width = r * 2, Height = r * 2, Fill = brush }, cx - r, cy - r);
+                {
+                    double dr = Math.Max(r, 2.25);
+                    Add(new Ellipse { Width = dr * 2 + 1, Height = dr * 2 + 1, Stroke = haloBrush, StrokeThickness = 1.25 }, cx - dr - 0.5, cy - dr - 0.5);
+                    Add(new Ellipse { Width = dr * 2, Height = dr * 2, Fill = brush }, cx - dr, cy - dr);
                     break;
+                }
                 case PointerStyle.Ring:
-                    Add(new Ellipse { Width = r * 2, Height = r * 2, Stroke = brush, StrokeThickness = cur.LineWidth }, cx - r, cy - r);
+                {
+                    double rr = Math.Max(r, 2.25);
+                    Add(new Ellipse { Width = rr * 2, Height = rr * 2, Stroke = haloBrush, StrokeThickness = haloW }, cx - rr, cy - rr);
+                    Add(new Ellipse { Width = rr * 2, Height = rr * 2, Stroke = brush, StrokeThickness = cur.LineWidth }, cx - rr, cy - rr);
                     break;
+                }
                 case PointerStyle.Crosshair:
                 {
-                    double arm = Math.Max(r, 5) + 3, gap = 2;
+                    double arm = Math.Max(r, 5) + 3.5, gap = cur.CenterDot ? 3 : 2;
+                    Add(new Rectangle { Width = arm - gap, Height = haloW, Fill = haloBrush }, cx - arm, cy - haloW / 2);
+                    Add(new Rectangle { Width = arm - gap, Height = haloW, Fill = haloBrush }, cx + gap, cy - haloW / 2);
+                    Add(new Rectangle { Width = haloW, Height = arm - gap, Fill = haloBrush }, cx - haloW / 2, cy - arm);
+                    Add(new Rectangle { Width = haloW, Height = arm - gap, Fill = haloBrush }, cx - haloW / 2, cy + gap);
                     Add(new Rectangle { Width = arm - gap, Height = cur.LineWidth, Fill = brush }, cx - arm, cy - cur.LineWidth / 2);
                     Add(new Rectangle { Width = arm - gap, Height = cur.LineWidth, Fill = brush }, cx + gap, cy - cur.LineWidth / 2);
                     Add(new Rectangle { Width = cur.LineWidth, Height = arm - gap, Fill = brush }, cx - cur.LineWidth / 2, cy - arm);
@@ -192,10 +522,28 @@ public sealed partial class MainWindow
                     Add(new TextBlock { Text = "no pointer", Opacity = 0.5, FontSize = 11 }, 80, 70);
                     break;
                 default:
-                    Add(new Ellipse { Width = r * 2, Height = cur.SizeMode == PointerSizeMode.Fixed ? r * 2 : r * 1.4, Stroke = brush, StrokeThickness = cur.LineWidth }, cx - r, cy - (cur.SizeMode == PointerSizeMode.Fixed ? r : r * 0.7));
+                {
+                    double rx = Math.Max(r, 2.25);
+                    double ry = cur.SizeMode == PointerSizeMode.Fixed ? rx : Math.Max(rx * 0.45, 1.0);
+                    var rot = cur.SizeMode == PointerSizeMode.Fixed ? null : new RotateTransform { Angle = -35, CenterX = rx, CenterY = ry };
+                    Add(new Ellipse { Width = rx * 2, Height = ry * 2, Stroke = haloBrush, StrokeThickness = haloW, RenderTransform = rot }, cx - rx, cy - ry);
+                    Add(new Ellipse { Width = rx * 2, Height = ry * 2, Stroke = brush, StrokeThickness = cur.LineWidth, RenderTransform = rot }, cx - rx, cy - ry);
                     break;
+                }
             }
-            if (cur.CenterDot) Add(new Ellipse { Width = 3, Height = 3, Fill = brush }, cx - 1.5, cy - 1.5);
+            if (cur.CenterDot)
+            {
+                if (cur.Style == PointerStyle.Dot)
+                {
+                    var contrast = lum > 0.55f ? Windows.UI.Color.FromArgb(color.A, 0x18, 0x18, 0x18) : Windows.UI.Color.FromArgb(color.A, 0xFF, 0xFF, 0xFF);
+                    Add(new Ellipse { Width = 2.7, Height = 2.7, Fill = new SolidColorBrush(contrast) }, cx - 1.35, cy - 1.35);
+                }
+                else
+                {
+                    Add(new Ellipse { Width = 4.2, Height = 4.2, Fill = haloBrush }, cx - 2.1, cy - 2.1);
+                    Add(new Ellipse { Width = 2.7, Height = 2.7, Fill = brush }, cx - 1.35, cy - 1.35);
+                }
+            }
         }
 
         foreach (uint sw in Swatches)
@@ -211,57 +559,66 @@ public sealed partial class MainWindow
             swatchRow.Children.Add(b);
         }
         hexBox.TextChanged += (_, _) => { if (TryHex(hexBox.Text, out var v)) { custom = v; colorMode.SelectedIndex = 1; DrawPreview(); } };
-        foreach (var c in new Control[] { style, sizeMode, colorMode })
-            if (c is ComboBox cb) cb.SelectionChanged += (_, _) => DrawPreview();
+        foreach (var cb in new[] { style, sizeMode, colorMode }) cb.SelectionChanged += (_, _) => DrawPreview();
         foreach (var sl in new[] { fixedSize, opacity, lineWidth }) sl.ValueChanged += (_, _) => DrawPreview();
         centerDot.Toggled += (_, _) => DrawPreview();
-
-        pointerTab.Children.Add(new TextBlock { Text = "Preview (a 5 DIP pen, ink shown beside it)", Opacity = 0.7 });
-        pointerTab.Children.Add(previewBox);
-        pointerTab.Children.Add(style);
-        pointerTab.Children.Add(sysCursor);
-        pointerTab.Children.Add(sizeMode);
-        pointerTab.Children.Add(fixedSize);
-        pointerTab.Children.Add(colorMode);
-        pointerTab.Children.Add(swatchRow);
-        pointerTab.Children.Add(hexBox);
-        pointerTab.Children.Add(opacity);
-        pointerTab.Children.Add(lineWidth);
-        pointerTab.Children.Add(centerDot);
-        pointerTab.Children.Add(showWhileDrawing);
         DrawPreview();
 
-        // ===== Touch =====
-        var touchTab = Tab();
-        var touchDraws = Tg("Draw with finger", s.TouchDraws, "On: two fingers scroll", "Off: one finger scrolls");
-        var palmMs = Sl("Palm rejection delay after the pen leaves (ms)", 0, 1500, 50, s.PalmRejectionMs);
-        var palmSize = Sl("Treat touches wider than this as a palm (DIPs)", 20, 80, 1, s.PalmSizeDips);
-        var twoTap = Tg("Two-finger tap undoes", s.TwoFingerTapUndo);
-        var threeTap = Tg("Three-finger tap redoes", s.ThreeFingerTapRedo);
-        touchTab.Children.Add(touchDraws);
-        touchTab.Children.Add(Header("Palm rejection"));
-        touchTab.Children.Add(palmMs);
-        touchTab.Children.Add(palmSize);
-        touchTab.Children.Add(Header("Gestures"));
-        touchTab.Children.Add(twoTap);
-        touchTab.Children.Add(threeTap);
+        Card(pointerTab, 2, "Hover pointer & cursor",
+            "pointer cursor hover nib dot crosshair ring hidden windows cross preview",
+            Hint("Preview (a 5 DIP pen, ink shown beside it)"),
+            previewBox,
+            SettingRow("Pointer style", "Shape drawn beneath hovering stylus", style),
+            SettingRow("Windows system cursor", "Override OS pointer on canvas", sysCursor),
+            SettingRow("Show while drawing", "Keep pointer visible after contact", showWhileDrawing));
 
-        // ===== Toolbar =====
-        var toolbarTab = Tab();
-        var dock = Combo("Toolbar position (left/right keeps tools away from your writing hand)", new[] { "Top", "Bottom", "Left", "Right" }, (int)s.ToolbarDock);
+        Card(pointerTab, 2, "Pointer size & styling",
+            "pointer size fixed color hex opacity thickness center dot",
+            SettingRow("Pointer sizing", "Match active nib or use a fixed size", sizeMode),
+            SettingRow("Fixed size", "Diameter in screen pixels", fixedSizeHost),
+            SettingRow("Pointer color", "Follow pen or custom hex color", colorMode),
+            swatchRow,
+            SettingRow("Custom color hex", "RGB hex (#RRGGBB)", hexBox),
+            SettingRow("Opacity", "Translucent cursor outline", opacityHost),
+            SettingRow("Stroke thickness", "Outline line width", lineWidthHost),
+            SettingRow("Center contact dot", "Exact point indicator", centerDot));
+
+        // ===== 3. Touch =====
+        var touchTab = Tab();
+        var touchDraws = CompactToggle(s.TouchDraws);
+        var (palmMsHost, palmMs) = CompactSlider(0, 1500, 50, s.PalmRejectionMs, " ms");
+        var (palmSizeHost, palmSize) = CompactSlider(20, 80, 1, s.PalmSizeDips, " px");
+        var twoTap = CompactToggle(s.TwoFingerTapUndo);
+        var threeTap = CompactToggle(s.ThreeFingerTapRedo);
+
+        Card(touchTab, 3, "Finger input", "touch finger draw scroll pan",
+            SettingRow("Draw with finger", "When on, two fingers scroll the canvas", touchDraws));
+        Card(touchTab, 3, "Palm rejection", "palm rejection touch grace delay size hand",
+            SettingRow("Palm rejection delay", "Grace period after pen leaves range", palmMsHost),
+            SettingRow("Palm width threshold", "Ignore contacts larger than this", palmSizeHost));
+        Card(touchTab, 3, "Touch gestures", "gestures two finger undo three finger redo tap",
+            SettingRow("Two-finger tap", "Undo last action", twoTap),
+            SettingRow("Three-finger tap", "Redo last undone action", threeTap));
+
+        // ===== 4. Workspace =====
+        var workspaceTab = Tab();
+        var dock = CompactCombo(new[] { "Top", "Bottom", "Left", "Right" }, (int)s.ToolbarDock);
         int[] sizes = { 0, 32, 40, 48, 56 };
-        var btnSize = Combo("Button size", new[] { "Automatic (larger in tablet mode)", "Small (32)", "Medium (40)", "Large (48)", "Extra large (56)" },
+        var btnSize = CompactCombo(new[] { "Auto (larger in tablet mode)", "Small (32 px)", "Medium (40 px)", "Large (48 px)", "Extra large (56 px)" },
             Math.Max(0, Array.IndexOf(sizes, s.ToolbarButtonSize)));
-        var sidebarRight = Tg("Swap sides (for left-handed use)", s.SidebarOnRight, "On: notebooks on the right, pages on the left", "Off: notebooks on the left, pages on the right");
-        var railCompact = Tg("Notebook list", s.RailCompact, "Badges only (names open on tap)", "Names beside the badges when there is room");
-        var pagesHidden = Tg("Page list", s.PagesHidden, "Hidden (open it from the section bar)", "Shown beside the page when there is room");
-        toolbarTab.Children.Add(dock);
-        toolbarTab.Children.Add(btnSize);
-        toolbarTab.Children.Add(sidebarRight);
-        toolbarTab.Children.Add(railCompact);
-        toolbarTab.Children.Add(pagesHidden);
-        toolbarTab.Children.Add(Header("Buttons on the toolbar"));
-        toolbarTab.Children.Add(new TextBlock { Text = "Tick what you want, then move it up or down. Everything else stays in the ⋯ menu.", Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
+        var sidebarRight = CompactToggle(s.SidebarOnRight);
+        var navPinned = CompactToggle(s.NavigatorPinned);
+        var showTabs = CompactToggle(s.ShowSectionTabs);
+        var showMinimap = CompactToggle(s.ShowMinimap);
+
+        Card(workspaceTab, 4, "Layout & navigator",
+            "toolbar dock position button size left handed sidebar navigator pin overlay tabs minimap",
+            SettingRow("Toolbar position", "Dock edge (Left/Right avoids your writing hand)", dock),
+            SettingRow("Toolbar button size", "Touch/pen hit target sizing", btnSize),
+            SettingRow("Left-handed layout", "Open navigator drawer on the right side", sidebarRight),
+            SettingRow("Pin navigator beside canvas", "Inline split layout on wide displays", navPinned),
+            SettingRow("Show section tabs bar", "Display horizontal section strip above page", showTabs),
+            SettingRow("Show page minimap", "Corner navigation overview when zoomed or multi-sheet", showMinimap));
 
         var rows = new List<(string Id, bool On)>();
         void ResetRows(IEnumerable<string> visible)
@@ -290,7 +647,7 @@ public sealed partial class MainWindow
 
                 if (divider)
                 {
-                    g.Children.Add(new FontIcon { Glyph = "", FontSize = 14, Opacity = 0.6 });
+                    g.Children.Add(new FontIcon { Glyph = "\uE76F", FontSize = 14, Opacity = 0.6 });
                     var t = new TextBlock { Text = "── divider ──", Opacity = 0.7, VerticalAlignment = VerticalAlignment.Center };
                     Grid.SetColumn(t, 1); g.Children.Add(t);
                 }
@@ -302,75 +659,162 @@ public sealed partial class MainWindow
                     g.Children.Add(cb);
                     var info = Toolbar.Catalog.TryGetValue(id, out var ii) ? ii : null;
                     var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Opacity = on ? 1 : 0.55 };
-                    label.Children.Add(new FontIcon { Glyph = info?.Glyph ?? "", FontSize = 14 });
+                    label.Children.Add(new FontIcon { Glyph = info?.Glyph ?? "\uE10C", FontSize = 14 });
                     label.Children.Add(new TextBlock { Text = info?.Label ?? id });
                     Grid.SetColumn(label, 1); g.Children.Add(label);
                 }
 
                 Button Mini(string glyph, string name, int col, Action act, bool enabled = true)
                 {
-                    var b = new Button { Content = new FontIcon { Glyph = glyph, FontSize = 11 }, Width = 30, Height = 28, Padding = new Thickness(0), IsEnabled = enabled };
+                    var b = new Button { Content = new FontIcon { Glyph = glyph, FontSize = 11 }, Width = 30, Height = 28, Padding = new Thickness(0), CornerRadius = new CornerRadius(6), IsEnabled = enabled };
                     AutomationProperties_SetName(b, name);
                     b.Click += (_, _) => act();
                     Grid.SetColumn(b, col); g.Children.Add(b);
                     return b;
                 }
-                Mini("", "Move up", 2, () => { (rows[idx], rows[idx - 1]) = (rows[idx - 1], rows[idx]); RenderRows(); }, idx > 0);
-                Mini("", "Move down", 3, () => { (rows[idx], rows[idx + 1]) = (rows[idx + 1], rows[idx]); RenderRows(); }, idx < rows.Count - 1);
-                if (divider) Mini("", "Remove divider", 4, () => { rows.RemoveAt(idx); RenderRows(); });
+                Mini("\uE70E", "Move up", 2, () => { (rows[idx], rows[idx - 1]) = (rows[idx - 1], rows[idx]); RenderRows(); }, idx > 0);
+                Mini("\uE70D", "Move down", 3, () => { (rows[idx], rows[idx + 1]) = (rows[idx + 1], rows[idx]); RenderRows(); }, idx < rows.Count - 1);
+                if (divider) Mini("\uE711", "Remove divider", 4, () => { rows.RemoveAt(idx); RenderRows(); });
                 rowHost.Children.Add(g);
             }
         }
         RenderRows();
-        toolbarTab.Children.Add(rowHost);
         var rowButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var addDivider = new Button { Content = "Add divider" };
+        var addDivider = new Button { Content = "Add divider", CornerRadius = new CornerRadius(6) };
         addDivider.Click += (_, _) =>
         {
             int firstHidden = rows.FindIndex(r => !r.On && r.Id != ToolbarLayout.Separator);
             rows.Insert(firstHidden < 0 ? rows.Count : firstHidden, (ToolbarLayout.Separator, true));
             RenderRows();
         };
-        var resetToolbar = new Button { Content = "Reset to default" };
+        var resetToolbar = new Button { Content = "Reset to default", CornerRadius = new CornerRadius(6) };
         resetToolbar.Click += (_, _) => { ResetRows(ToolbarLayout.Default); RenderRows(); };
         rowButtons.Children.Add(addDivider);
         rowButtons.Children.Add(resetToolbar);
-        toolbarTab.Children.Add(rowButtons);
 
-        // ===== Appearance =====
+        Card(workspaceTab, 4, "Toolbar buttons",
+            "customize toolbar buttons reorder divider pen highlighter eraser lasso text shapes undo redo zoom focus",
+            Hint("Tick what you want, then move it up or down. Navigator, Search (Ctrl+K), Zoom, View and Settings stay in the top bar."),
+            rowHost, rowButtons);
+
+        // ===== 5. Appearance & Animations =====
         var appearanceTab = Tab();
-        var theme = Combo("Theme", new[] { "Use system setting", "Light", "Dark" }, (int)s.Theme);
-        var backdrop = Combo("Window material", new[] { "Mica (follows your wallpaper)", "Mica Alt (stronger tint)", "Acrylic (translucent)", "Solid color" }, (int)s.Backdrop);
-        var invert = Tg("Dark pages in dark theme", s.InvertPagesInDarkTheme, "On (exports keep the real colors)", "Off: pages stay white");
-        var oled = Tg("Pure black dark pages", s.OledBlackPages, "On: best on OLED, black pixels switch off", "Off");
-        appearanceTab.Children.Add(theme);
-        appearanceTab.Children.Add(backdrop);
-        appearanceTab.Children.Add(invert);
-        appearanceTab.Children.Add(oled);
+        var theme = CompactCombo(new[] { "Use system setting", "Light", "Dark" }, (int)s.Theme);
+        var visualStyle = CompactCombo(new[] { "Automatic (follows performance profile)", "Fluent (Windows 11)", "Aurora (floating glass)" }, (int)s.Style);
+        var styleNote = Hint("");
+        // Accent color for every style: Windows accent (default) or a custom color picked with the same picker the pens use.
+        uint auroraCustom = s.AccentColor ?? DesignTokens.AccentArgb(false);
+        var auroraMode = CompactCombo(new[] { "Windows accent color", "Wallpaper colors", "Custom color" }, (int)s.AccentSource);
+        var auroraDot = new Border { Width = 20, Height = 20, CornerRadius = new CornerRadius(10), BorderThickness = new Thickness(1),
+            BorderBrush = DesignTokens.SwatchRing(Root.ActualTheme == ElementTheme.Dark), Background = Brush(auroraCustom) };
+        var auroraPick = new Button { Padding = new Thickness(6), Content = auroraDot, VerticalAlignment = VerticalAlignment.Center };
+        Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(auroraPick, "Choose accent color");
+        ToolTipService.SetToolTip(auroraPick, "Choose accent color");
+        var auroraFlyout = new Flyout
+        {
+            Content = AdvancedColorPicker.Create(auroraCustom, c =>
+            {
+                auroraCustom = c | 0xFF000000u;
+                auroraDot.Background = Brush(auroraCustom);
+            }, pickFromPage: null, out _, expanded: true),
+        };
+        auroraPick.Flyout = auroraFlyout;
+        var auroraControls = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        auroraControls.Children.Add(auroraPick);
+        auroraControls.Children.Add(auroraMode);
+        var auroraRow = SettingRow("Accent color", "Follow Windows' accent, your wallpaper, or pick your own (every visual style)", auroraControls);
+        void SyncAuroraPick() => auroraPick.Visibility = auroraMode.SelectedIndex == (int)AccentSource.Custom ? Visibility.Visible : Visibility.Collapsed;
+        auroraMode.SelectionChanged += (_, _) => SyncAuroraPick();
+        SyncAuroraPick();
+        var backdrop = CompactCombo(new[] { "Mica (wallpaper tint)", "Mica Alt (richer tint)", "Acrylic (translucent)", "Solid color (lowest GPU)" }, (int)s.Backdrop);
+        var materialRow = SettingRow("Window material", "Backdrop texture behind window chrome", backdrop);
+        var backdropPerfNote = Hint("Ultra Fast performance mode overrides window material to Solid color for lowest GPU overhead.");
+        var invert = CompactToggle(s.InvertPagesInDarkTheme);
+        var oled = CompactToggle(s.OledBlackPages);
+        // Dependent options read as unavailable instead of silently doing nothing: dark pages only exist in a dark theme
+        // (forced Light disables both), and pure black is a variant of dark pages. Values are kept, only greyed out.
+        void SyncPageToggles()
+        {
+            bool lightLocked = theme.SelectedIndex == (int)ThemeMode.Light;
+            invert.IsEnabled = !lightLocked;
+            oled.IsEnabled = !lightLocked && invert.IsOn;
+        }
+        theme.SelectionChanged += (_, _) => SyncPageToggles();
+        invert.Toggled += (_, _) => SyncPageToggles();
+        SyncPageToggles();
 
-        // ===== Saving =====
+        Card(appearanceTab, 5, "Theme & material",
+            "theme light dark mica acrylic solid backdrop oled pure black invert paper",
+            SettingRow("App theme", "Follow Windows or lock Light / Dark", theme),
+            auroraRow,
+            SettingRow("Visual style", "Fluent chrome, or Aurora's floating glass in your accent color", visualStyle),
+            styleNote,
+            materialRow,
+            backdropPerfNote,
+            SettingRow("Dark pages in dark theme", "Invert paper & ink colors on screen (exports keep real colors)", invert),
+            SettingRow("Pure black dark pages", "Switch off black pixels on OLED panels", oled));
+
+        var anim = s.Animations ?? new AnimationSettings();
+        var animEnabled = CompactToggle(anim.Enabled);
+        var animPanes = CompactToggle(anim.PaneTransitions);
+        var animOverlays = CompactToggle(anim.OverlaysAndPopups);
+        var animCanvas = CompactToggle(anim.CanvasMotion);
+        var animMicro = CompactToggle(anim.MicroInteractions);
+        var animSpeed = CompactCombo(new[] { "Snappy (120 ms)", "Normal (175 ms)", "Relaxed (250 ms)" }, (int)anim.Speed);
+        var animPerfNote = Hint("Animations are paused while Ultra Fast performance mode is active.");
+
+        void SyncPerfAndAnimStates()
+        {
+            var chosenProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
+            var previewSettings = new AppSettings { PerformanceProfile = chosenProfile };
+            perfSummary.Text = "Active tuning: " + DeviceTuner.ComputeTuning(_device, previewSettings).Summary;
+            bool ultra = chosenProfile == PerformanceProfile.UltraFast;
+            var shownStyle = VisualStyleRules.Resolve((VisualStyle)Math.Max(0, visualStyle.SelectedIndex), chosenProfile);
+            bool automatic = visualStyle.SelectedIndex == (int)VisualStyle.Auto;
+            styleNote.Text = ultra && visualStyle.SelectedIndex == (int)VisualStyle.Glass
+                ? "Ultra Fast always shows Fluent: Aurora needs translucency and blur."
+                : shownStyle == VisualStyle.Glass
+                    ? (automatic ? "Showing Aurora because the performance profile is Immersive. " : "")
+                      + "Aurora uses your accent color; pages and ink keep their own colors. Pointer light and hover lift follow Animations and Windows' animation setting."
+                    : automatic
+                        ? "Showing Fluent. Automatic shows Aurora only with the Immersive performance profile (Performance > Profile); pick Aurora here to use it with any profile."
+                        : "Showing Fluent.";
+            // Aurora brings its own backdrop, so the material choice only matters for Fluent.
+            materialRow.Visibility = shownStyle == VisualStyle.Glass ? Visibility.Collapsed : Visibility.Visible;
+            backdropPerfNote.Visibility = ultra ? Visibility.Visible : Visibility.Collapsed;
+            animPerfNote.Visibility = ultra ? Visibility.Visible : Visibility.Collapsed;
+            animEnabled.IsEnabled = !ultra;
+            bool sub = !ultra && animEnabled.IsOn;
+            animPanes.IsEnabled = animOverlays.IsEnabled = animCanvas.IsEnabled = animMicro.IsEnabled = animSpeed.IsEnabled = sub;
+        }
+        perfProfile.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
+        visualStyle.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
+        animEnabled.Toggled += (_, _) => SyncPerfAndAnimStates();
+        SyncPerfAndAnimStates();
+
+        Card(appearanceTab, 5, "Animations",
+            "animation smooth motion transitions panes drawers overlays toast zoom scroll inertia micro speed snappy",
+            SettingRow("Enable smooth animations", "GPU-composited UI & canvas motion", animEnabled),
+            animPerfNote,
+            SettingRow("Pane & drawer transitions", "Navigator drawer, section tabs & settings", animPanes),
+            SettingRow("Overlays & popups", "Toasts, selection bar, minimap & toolbar dock", animOverlays),
+            SettingRow("Smooth canvas zoom & scroll", "Eased zoom steps, arrow keys & fling inertia", animCanvas),
+            SettingRow("Tactile button press feedback", "Press-down scale on buttons; in Glass also hover lift and pointer light", animMicro),
+            SettingRow("Animation speed", "Base transition pacing", animSpeed));
+
+        // ===== 6. Saving & Export =====
         var savingTab = Tab();
         ContentDialog? settingsDialog = null;
         bool restartRequested = false;
         Action? pendingAction = null;
 
-        savingTab.Children.Add(Header("Where your notebooks are stored"));
         var folderText = new TextBlock { Text = AppPaths.DataFolder, TextWrapping = TextWrapping.Wrap, IsTextSelectionEnabled = true };
-        savingTab.Children.Add(folderText);
-        savingTab.Children.Add(new TextBlock
-        {
-            Text = "Notebooks and settings live together in this folder. Point it at OneDrive, Dropbox or a network folder to keep them in sync between devices (open Nib on one device at a time).",
-            Opacity = 0.7, TextWrapping = TextWrapping.Wrap,
-        });
-
-        // Changes that need a restart are confirmed inline: a second dialog cannot open on top of this one.
-        var confirmBox = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed, Padding = new Thickness(12), CornerRadius = new CornerRadius(8) };
-        confirmBox.Background = new SolidColorBrush(Colors2D.From(0x1A2B6CB0));
+        var confirmBox = new StackPanel { Spacing = 8, Visibility = Visibility.Collapsed, Padding = new Thickness(12), CornerRadius = new CornerRadius(8), Background = badgeBg };
         var confirmText = new TextBlock { TextWrapping = TextWrapping.Wrap };
         var confirmButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var confirmYes = new Button { Content = "Restart and apply" };
-        var confirmAlt = new Button { Content = "", Visibility = Visibility.Collapsed };
-        var confirmNo = new Button { Content = "Cancel" };
+        var confirmYes = new Button { Content = "Restart and apply", CornerRadius = new CornerRadius(6) };
+        var confirmAlt = new Button { Content = "", Visibility = Visibility.Collapsed, CornerRadius = new CornerRadius(6) };
+        var confirmNo = new Button { Content = "Cancel", CornerRadius = new CornerRadius(6) };
         confirmButtons.Children.Add(confirmYes); confirmButtons.Children.Add(confirmAlt); confirmButtons.Children.Add(confirmNo);
         confirmBox.Children.Add(confirmText); confirmBox.Children.Add(confirmButtons);
         Action? altAction = null;
@@ -379,40 +823,45 @@ public sealed partial class MainWindow
             confirmText.Text = text;
             pendingAction = apply; altAction = alt;
             confirmAlt.Content = altLabel ?? ""; confirmAlt.Visibility = altLabel is null ? Visibility.Collapsed : Visibility.Visible;
-            confirmBox.Visibility = Visibility.Visible;
+            UiAnimator.ShowOverlay(confirmBox, slideY: -4f);
         }
         void Restart() { restartRequested = true; settingsDialog?.Hide(); }
         confirmYes.Click += (_, _) => { pendingAction?.Invoke(); Restart(); };
         confirmAlt.Click += (_, _) => { altAction?.Invoke(); Restart(); };
-        confirmNo.Click += (_, _) => { confirmBox.Visibility = Visibility.Collapsed; pendingAction = null; };
+        confirmNo.Click += (_, _) => { UiAnimator.HideOverlay(confirmBox, slideY: -4f); pendingAction = null; };
 
         var folderButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var changeFolder = new Button { Content = "Change folder…" };
-        var openFolder = new Button { Content = "Open folder" };
-        var defaultFolderBtn = new Button { Content = "Use default" };
-        defaultFolderBtn.IsEnabled = DataLocation.Configured() is not null;
+        var changeFolder = new Button { Content = "Change folder…", CornerRadius = new CornerRadius(6) };
+        var openFolder = new Button { Content = "Open folder", CornerRadius = new CornerRadius(6) };
+        var defaultFolderBtn = new Button { Content = "Use default", CornerRadius = new CornerRadius(6), IsEnabled = DataLocation.Configured() is not null };
         folderButtons.Children.Add(changeFolder); folderButtons.Children.Add(openFolder); folderButtons.Children.Add(defaultFolderBtn);
-        savingTab.Children.Add(folderButtons);
-        savingTab.Children.Add(confirmBox);
 
         openFolder.Click += (_, _) => System.Diagnostics.Process.Start(new System.Diagnostics.ProcessStartInfo("explorer.exe", $"\"{AppPaths.DataFolder}\"") { UseShellExecute = true });
-        changeFolder.Click += async (_, _) =>
+        changeFolder.Click += (_, _) => Run(async () =>
         {
             var to = await ExportService.PickFolder(_windows.Hwnd);
             if (to is null) return;
             string from = AppPaths.DataFolder;
             if (string.Equals(System.IO.Path.GetFullPath(to).TrimEnd('\\'), System.IO.Path.GetFullPath(from).TrimEnd('\\'), StringComparison.OrdinalIgnoreCase))
-            { AskRestartClear(); ShowToast("That is already the notebook folder"); return; }
-            if (!IsWritableFolder(to)) { AskRestartClear(); ShowToast("Nib cannot write to that folder"); return; }
+            { confirmBox.Visibility = Visibility.Collapsed; ShowToast("That is already the notebook folder"); return; }
+            if (IsNetworkFolder(to))
+            {
+                confirmBox.Visibility = Visibility.Collapsed;
+                ShowToast("Notebooks need a folder on this PC: the database can be damaged on a network drive. A OneDrive folder works.", 6000);
+                return;
+            }
+            if (!IsWritableFolder(to)) { confirmBox.Visibility = Visibility.Collapsed; ShowToast("Nib cannot write to that folder"); return; }
+            string synced = IsCloudSyncedFolder(to)
+                ? " OneDrive syncs the whole database file, so never have these notebooks open on two PCs at the same time."
+                : "";
             if (DataLocation.HasNotebooks(to))
-                AskRestart($"{to} already contains Nib notebooks. Switch to them? (Your current notebooks stay untouched in {from}.)",
+                AskRestart($"{to} already contains Nib notebooks. Switch to them? (Your current notebooks stay untouched in {from}.){synced}",
                     () => DataLocation.ScheduleMove(from, to, copyData: false));
             else
-                AskRestart($"Copy your notebooks and settings to {to} and use that folder from now on? Your current copy stays in {from} until you delete it.",
+                AskRestart($"Copy your notebooks and settings to {to} and use that folder from now on? Your current copy stays in {from} until you delete it.{synced}",
                     () => DataLocation.ScheduleMove(from, to, copyData: true),
                     "Start empty there", () => DataLocation.ScheduleMove(from, to, copyData: false));
-        };
-        void AskRestartClear() { confirmBox.Visibility = Visibility.Collapsed; }
+        });
         defaultFolderBtn.Click += (_, _) =>
         {
             string from = AppPaths.DataFolder, to = DataLocation.DefaultFolder;
@@ -422,13 +871,16 @@ public sealed partial class MainWindow
                 () => DataLocation.ScheduleMove(from, to, copyData: !DataLocation.HasNotebooks(to)));
         };
 
-        savingTab.Children.Add(Header("Backup"));
-        savingTab.Children.Add(new TextBlock { Text = "A backup is a single .nibpkg file holding every notebook. Restoring replaces your notebooks with it and keeps a copy of the current ones.", Opacity = 0.7, TextWrapping = TextWrapping.Wrap });
+        Card(savingTab, 6, "Notebook storage folder",
+            "storage folder location data path onedrive dropbox sync database",
+            folderText,
+            Hint("Notebooks and settings live together in this folder. Point it at OneDrive or Dropbox to sync between PCs (open Nib on one PC at a time)."),
+            folderButtons, confirmBox);
+
         var backupButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var backUp = new Button { Content = "Back up all notebooks…" };
-        var restore = new Button { Content = "Restore from backup…" };
+        var backUp = new Button { Content = "Back up all notebooks…", CornerRadius = new CornerRadius(6) };
+        var restore = new Button { Content = "Restore from backup…", CornerRadius = new CornerRadius(6) };
         backupButtons.Children.Add(backUp); backupButtons.Children.Add(restore);
-        savingTab.Children.Add(backupButtons);
         backUp.Click += async (_, _) =>
         {
             if (_export is null || _engine is null) return;
@@ -439,7 +891,7 @@ public sealed partial class MainWindow
             }
             catch (Exception e) { Services.CrashLog.Write(e); ShowToast("Could not back up: " + e.Message); }
         };
-        restore.Click += async (_, _) =>
+        restore.Click += (_, _) => Run(async () =>
         {
             var picker = new Windows.Storage.Pickers.FileOpenPicker { SuggestedStartLocation = Windows.Storage.Pickers.PickerLocationId.DocumentsLibrary };
             picker.FileTypeFilter.Add(".nibpkg");
@@ -449,113 +901,294 @@ public sealed partial class MainWindow
             string package = file.Path, data = AppPaths.DataFolder;
             AskRestart($"Replace your notebooks with the backup \"{file.Name}\"? A copy of your current notebooks is kept next to them.",
                 () => DataLocation.ScheduleRestore(package, data));
-        };
+        });
 
-        savingTab.Children.Add(Header("Exporting pages"));
-        var exportFormat = Combo("Default export format", new[] { "PDF document (vector)", "PNG image", "SVG drawing (vector)" }, (int)s.ExportFormat);
+        Card(savingTab, 6, "Backup & restore",
+            "backup restore nibpkg archive copy",
+            Hint("A backup is a single .nibpkg file holding every notebook. Restoring keeps a copy of your current notebooks."),
+            backupButtons);
+
+        var exportFormat = CompactCombo(new[] { "PDF document (vector)", "PNG image", "SVG drawing (vector)" }, (int)s.ExportFormat);
         int[] dpis = { 96, 150, 200, 300, 600 };
-        var pngDpi = Combo("PNG resolution", new[] { "96 dpi (screen)", "150 dpi", "200 dpi", "300 dpi (print)", "600 dpi (very large)" }, Math.Max(0, Array.IndexOf(dpis, s.PngDpi)));
-        var exportBg = Tg("Include the paper pattern (lines, grids)", s.ExportBackground);
-        var askWhere = Tg("Ask where to save each export", s.AskExportLocation, "On: choose a file name and folder every time", "Off: save straight to the export folder");
+        var pngDpi = CompactCombo(new[] { "96 dpi (screen)", "150 dpi", "200 dpi", "300 dpi (print)", "600 dpi (very large)" }, Math.Max(0, Array.IndexOf(dpis, s.PngDpi)));
+        var exportBg = CompactToggle(s.ExportBackground);
+        var askWhere = CompactToggle(s.AskExportLocation);
         string? exportFolder = s.ExportFolder;
-        var exportFolderText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.8 };
+        var exportFolderText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.72, FontSize = 11.5 };
         void ShowExportFolder() => exportFolderText.Text = "Export folder: " + (exportFolder ?? "Documents");
         ShowExportFolder();
-        var exportFolderButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
-        var chooseExport = new Button { Content = "Choose export folder…" };
-        var clearExport = new Button { Content = "Use Documents" };
+        var exportFolderButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+        var chooseExport = new Button { Content = "Choose export folder…", CornerRadius = new CornerRadius(6) };
+        var clearExport = new Button { Content = "Use Documents", CornerRadius = new CornerRadius(6) };
         exportFolderButtons.Children.Add(chooseExport); exportFolderButtons.Children.Add(clearExport);
-        chooseExport.Click += async (_, _) => { var f = await ExportService.PickFolder(_windows.Hwnd); if (f is not null) { exportFolder = f; ShowExportFolder(); } };
+        chooseExport.Click += (_, _) => Run(async () => { var f = await ExportService.PickFolder(_windows.Hwnd); if (f is not null) { exportFolder = f; ShowExportFolder(); } });
         clearExport.Click += (_, _) => { exportFolder = null; ShowExportFolder(); };
-        savingTab.Children.Add(exportFormat);
-        savingTab.Children.Add(pngDpi);
-        savingTab.Children.Add(exportBg);
-        savingTab.Children.Add(askWhere);
-        savingTab.Children.Add(exportFolderText);
-        savingTab.Children.Add(exportFolderButtons);
 
-        // ===== Shortcuts =====
+        Card(savingTab, 6, "Exporting pages",
+            "export pdf png svg dpi resolution background paper documents folder",
+            SettingRow("Default export format", "Format used by Export page / section / notebook", exportFormat),
+            SettingRow("PNG resolution", "Pixel density for raster exports", pngDpi),
+            SettingRow("Include paper pattern", "Include lines, dots or grids in exports", exportBg),
+            SettingRow("Ask where to save", "Choose folder and filename on each export", askWhere),
+            exportFolderText, exportFolderButtons);
+
+        // ===== 7. Shortcuts =====
         var shortcutTab = Tab();
-        shortcutTab.Children.Add(new TextBlock
-        {
-            Text = "Click a box and press the new shortcut. Escape in a box does nothing; use Reset to go back to the default.",
-            Opacity = 0.7, TextWrapping = TextWrapping.Wrap,
-        });
+        shortcutTab.Children.Add(Hint("Click a box and press the new shortcut. Escape does nothing; use Reset to restore the default."));
         var gestureBoxes = new List<(string Action, string Default, TextBox Box)>();
         foreach (var (action, def) in KeyMap.Defaults)
         {
             var current = s.KeyMap.TryGetValue(action, out var ov) && !string.IsNullOrWhiteSpace(ov) ? ov : def;
-            var g = new Grid { ColumnSpacing = 6 };
+            var labelText = ActionLabel(action);
+            var g = new Grid { ColumnSpacing = 8 };
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(150) });
             g.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
-            g.Children.Add(new TextBlock { Text = ActionLabel(action), VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
-            var box = new TextBox { Text = current, IsReadOnly = true, Width = 150, PlaceholderText = def };
+            g.Children.Add(new TextBlock { Text = labelText, VerticalAlignment = VerticalAlignment.Center, TextTrimming = TextTrimming.CharacterEllipsis });
+            var box = new TextBox { Text = current, IsReadOnly = true, Width = 150, PlaceholderText = def, CornerRadius = new CornerRadius(6) };
             string a = action, d = def;
-            box.KeyDown += (_, e) =>
+            box.PreviewKeyDown += (_, e) =>
             {
                 string? gesture = GestureFromKey(e.Key);
-                if (gesture is null) return; // a bare modifier: wait for the real key
+                if (gesture is null) return;
                 e.Handled = true;
                 if (e.Key == VirtualKey.Escape) return;
                 box.Text = gesture;
             };
             Grid.SetColumn(box, 1); g.Children.Add(box);
-            var reset = new Button { Content = new FontIcon { Glyph = "", FontSize = 11 }, Width = 30, Height = 28, Padding = new Thickness(0) };
-            AutomationProperties_SetName(reset, "Reset " + ActionLabel(action));
+            var reset = new Button { Content = new FontIcon { Glyph = "\uE777", FontSize = 11 }, Width = 30, Height = 28, Padding = new Thickness(0), CornerRadius = new CornerRadius(6) };
+            AutomationProperties_SetName(reset, "Reset " + labelText);
             reset.Click += (_, _) => box.Text = d;
             Grid.SetColumn(reset, 2); g.Children.Add(reset);
             gestureBoxes.Add((a, d, box));
-            shortcutTab.Children.Add(g);
+
+            var rowCard = new Border
+            {
+                Background = cardBg, BorderBrush = cardBorder, BorderThickness = new Thickness(1),
+                CornerRadius = new CornerRadius(6), Padding = new Thickness(12, 6, 8, 6), Child = g,
+            };
+            shortcutTab.Children.Add(rowCard);
+            searchIndex.Add(new SearchableCard
+            {
+                TabIndex = 7,
+                Section = SettingsTabs[7],
+                Title = labelText,
+                SearchText = $"shortcuts keyboard hotkey keymap {labelText} {current} {def} {action}".ToLowerInvariant(),
+                HomePanel = shortcutTab,
+                Element = rowCard,
+            });
         }
         var shortcutError = new TextBlock { Foreground = Brush(0xFFD13438), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
 
-        // ===== Device =====
+        // ===== 8. Device =====
         var deviceTab = Tab();
-        deviceTab.Children.Add(new TextBlock
+        var deviceInfoText = new TextBlock
         {
             Text = string.Join("\n", DeviceTuner.Describe(_device, s)),
-            TextWrapping = TextWrapping.Wrap, Opacity = 0.8, IsTextSelectionEnabled = true,
-        });
-        deviceTab.Children.Add(Header("About"));
-        deviceTab.Children.Add(new TextBlock
+            TextWrapping = TextWrapping.Wrap, Opacity = 0.86, IsTextSelectionEnabled = true,
+        };
+        perfProfile.SelectionChanged += (_, _) =>
         {
-            Text = $"Nib {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} · data: {AppPaths.DataFolder}",
-            TextWrapping = TextWrapping.Wrap, Opacity = 0.7, IsTextSelectionEnabled = true,
-        });
+            var previewSettings = new AppSettings
+            {
+                PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex),
+                AutoPrediction = autoPrediction.IsOn,
+                PredictionMs = (float)prediction.Value,
+            };
+            deviceInfoText.Text = string.Join("\n", DeviceTuner.Describe(_device, previewSettings));
+        };
+        Card(deviceTab, 8, "This device & hardware tuning",
+            $"device hardware cpu gpu pen digitizer display oled refresh lunar lake 256v 8250u {_device.ModelName} {_device.CpuName}",
+            deviceInfoText);
+        Card(deviceTab, 8, "About Nib",
+            "about version data folder",
+            new TextBlock
+            {
+                Text = $"Nib {typeof(MainWindow).Assembly.GetName().Version?.ToString(3)} · data: {AppPaths.DataFolder}",
+                TextWrapping = TextWrapping.Wrap, Opacity = 0.78, IsTextSelectionEnabled = true,
+            });
 
-        // ===== Assemble =====
-        var panels = new[] { penTab, pointerTab, touchTab, toolbarTab, appearanceTab, savingTab, shortcutTab, deviceTab };
-        string[] glyphs = { "", "", "", "", "", "", "", "" };
+        // ===== Assemble navigation + live cross-section search =====
+        var panels = new[] { perfTab, penTab, pointerTab, touchTab, workspaceTab, appearanceTab, savingTab, shortcutTab, deviceTab };
+        // Capture exact original order in each tab so search can lift matching cards and cleanly restore them.
+        var homeOrders = panels.ToDictionary(panel => panel, panel => panel.Children.ToList());
 
-        // Windows 11 Settings layout: a navigation list on the left, the chosen page on the right.
-        var content = new ContentPresenter { HorizontalAlignment = HorizontalAlignment.Stretch };
-        var nav = new ListView { SelectionMode = ListViewSelectionMode.Single, Width = 170, VerticalAlignment = VerticalAlignment.Top };
+        var searchResultsPanel = Tab();
+        var scroller = new ScrollViewer { MaxHeight = 500, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalAlignment = HorizontalAlignment.Stretch };
+        var content = new ContentPresenter { HorizontalAlignment = HorizontalAlignment.Stretch, Content = scroller };
+
+        var nav = new ListView { SelectionMode = ListViewSelectionMode.Single, Width = 188, VerticalAlignment = VerticalAlignment.Top };
+        // The dialog already animates in; the default entrance transition would slide the nav list in a second time behind it.
+        nav.ItemContainerTransitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection();
         AutomationProperties_SetName(nav, "Settings sections");
         for (int i = 0; i < panels.Length; i++)
         {
-            var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 12, Padding = new Thickness(0, 6, 0, 6) };
-            label.Children.Add(new FontIcon { Glyph = glyphs[i], FontSize = 16 });
-            label.Children.Add(new TextBlock { Text = SettingsTabs[i], VerticalAlignment = VerticalAlignment.Center });
-            var navItem = new ListViewItem { Content = label };
+            var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 10, Padding = new Thickness(0, 4, 0, 4) };
+            label.Children.Add(new FontIcon { Glyph = SettingsGlyphs[i], FontSize = 14 });
+            label.Children.Add(new TextBlock { Text = SettingsTabs[i], FontSize = 13, VerticalAlignment = VerticalAlignment.Center });
+            var navItem = new ListViewItem
+            {
+                Content = label,
+                CornerRadius = new CornerRadius(6),
+                Padding = new Thickness(10, 4, 10, 4),
+                Margin = new Thickness(0, 1, 0, 1),
+                MinHeight = 0,
+            };
             AutomationProperties_SetName(navItem, SettingsTabs[i]);
             nav.Items.Add(navItem);
         }
-        var scroller = new ScrollViewer { MaxHeight = 520, VerticalScrollBarVisibility = ScrollBarVisibility.Auto, HorizontalAlignment = HorizontalAlignment.Stretch };
-        content.Content = scroller;
-        void ShowTab(int i) { i = Math.Clamp(i, 0, panels.Length - 1); if (nav.SelectedIndex != i) nav.SelectedIndex = i; scroller.Content = panels[i]; scroller.ChangeView(0, 0, null, true); }
-        nav.SelectionChanged += (_, _) => { if (nav.SelectedIndex >= 0) scroller.Content = panels[nav.SelectedIndex]; };
-        ShowTab(openTab is null ? 0 : Array.IndexOf(SettingsTabs, openTab));
 
-        var split = new Grid { ColumnSpacing = 20, MinWidth = 760 };
+        // Top search box with icon and clear button.
+        var searchBox = new TextBox
+        {
+            PlaceholderText = "Search settings (e.g. tilt, performance, animation, eraser, mica, shortcuts…)",
+            CornerRadius = new CornerRadius(8),
+            HorizontalAlignment = HorizontalAlignment.Stretch,
+        };
+        AutomationProperties_SetName(searchBox, "Search settings");
+        var clearSearchBtn = new Button
+        {
+            Content = new FontIcon { Glyph = "\uE711", FontSize = 11 },
+            Width = 32, Height = 32, Padding = new Thickness(0), CornerRadius = new CornerRadius(6),
+            Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0),
+            Visibility = Visibility.Collapsed,
+        };
+        DesignTokens.ApplyGhostButtonResources(clearSearchBtn, dark);
+        AutomationProperties_SetName(clearSearchBtn, "Clear search");
+        clearSearchBtn.Click += (_, _) => { searchBox.Text = ""; searchBox.Focus(FocusState.Programmatic); };
+
+        // Icon and clear button sit INSIDE the input well, like the navigator filter and the palette (the icon used to float
+        // outside the box's left edge, the only search field in the app built that way).
+        var searchBar = new Grid { Margin = new Thickness(0, 0, 0, 10) };
+        searchBox.Padding = new Thickness(32, 5, 36, 6);
+        var searchIcon = new FontIcon
+        {
+            Glyph = "\uE721", FontSize = 13, Opacity = 0.65, IsHitTestVisible = false,
+            HorizontalAlignment = HorizontalAlignment.Left, VerticalAlignment = VerticalAlignment.Center, Margin = new Thickness(11, 0, 0, 0),
+        };
+        clearSearchBtn.HorizontalAlignment = HorizontalAlignment.Right;
+        clearSearchBtn.VerticalAlignment = VerticalAlignment.Center;
+        clearSearchBtn.Width = 26; clearSearchBtn.Height = 26; clearSearchBtn.CornerRadius = new CornerRadius(5);
+        clearSearchBtn.Margin = new Thickness(0, 0, 4, 0);
+        searchBar.Children.Add(searchBox);
+        searchBar.Children.Add(searchIcon);
+        searchBar.Children.Add(clearSearchBtn);
+
+        bool inSearch = false;
+        void RestoreAllCards()
+        {
+            if (!inSearch) return;
+            inSearch = false;
+            // Detach lifted elements from search wrapper containers first so WinUI never sees a dual parent.
+            for (int i = 0; i < searchResultsPanel.Children.Count; i++)
+                if (searchResultsPanel.Children[i] is StackPanel wrapper) wrapper.Children.Clear();
+            searchResultsPanel.Children.Clear();
+            foreach (var (panel, original) in homeOrders)
+            {
+                panel.Children.Clear();
+                foreach (var el in original) panel.Children.Add(el);
+            }
+        }
+
+        void ShowTab(int i)
+        {
+            RestoreAllCards();
+            i = Math.Clamp(i, 0, panels.Length - 1);
+            if (nav.SelectedIndex != i) nav.SelectedIndex = i;
+            scroller.Content = panels[i];
+            scroller.ChangeView(0, 0, null, true);
+        }
+
+        void ApplySearch(string query)
+        {
+            var trimmed = query.Trim();
+            if (trimmed.Length > 0)
+            {
+                if (clearSearchBtn.Visibility != Visibility.Visible || UiAnimator.IsHiding(clearSearchBtn))
+                    UiAnimator.ShowOverlay(clearSearchBtn, slideY: 0f, slideX: 4f);
+            }
+            else if (clearSearchBtn.Visibility == Visibility.Visible && !UiAnimator.IsHiding(clearSearchBtn))
+            {
+                UiAnimator.HideOverlay(clearSearchBtn, slideY: 0f, slideX: 4f);
+            }
+            if (trimmed.Length == 0)
+            {
+                ShowTab(Math.Max(0, nav.SelectedIndex));
+                return;
+            }
+            RestoreAllCards();
+            var tokens = trimmed.ToLowerInvariant().Split(' ', StringSplitOptions.RemoveEmptyEntries);
+            var matches = searchIndex.Where(entry => tokens.All(tok => entry.SearchText.Contains(tok, StringComparison.Ordinal))).ToList();
+            inSearch = true;
+            searchResultsPanel.Children.Clear();
+
+            if (matches.Count == 0)
+            {
+                var empty = new StackPanel { Spacing = 8, Padding = new Thickness(8, 20, 8, 20), HorizontalAlignment = HorizontalAlignment.Center };
+                empty.Children.Add(new FontIcon { Glyph = "\uE721", FontSize = 24, Opacity = 0.45, HorizontalAlignment = HorizontalAlignment.Center });
+                empty.Children.Add(new TextBlock { Text = $"No settings match \"{trimmed}\"", Opacity = 0.78, HorizontalAlignment = HorizontalAlignment.Center });
+                var resetBtn = new Button { Content = "Clear search", HorizontalAlignment = HorizontalAlignment.Center, CornerRadius = new CornerRadius(6) };
+                resetBtn.Click += (_, _) => searchBox.Text = "";
+                empty.Children.Add(resetBtn);
+                searchResultsPanel.Children.Add(empty);
+            }
+            else
+            {
+                searchResultsPanel.Children.Add(Hint($"{matches.Count} matching setting{(matches.Count == 1 ? "" : "s")}"));
+                foreach (var m in matches)
+                {
+                    m.HomePanel.Children.Remove(m.Element);
+                    var wrapper = new StackPanel { Spacing = 4 };
+                    var meta = new Grid();
+                    var sectionBadge = new Border
+                    {
+                        Background = badgeBg, CornerRadius = new CornerRadius(4), Padding = new Thickness(7, 2, 7, 2),
+                        HorizontalAlignment = HorizontalAlignment.Left,
+                        Child = new TextBlock { Text = m.Section, FontSize = 11, FontWeight = Microsoft.UI.Text.FontWeights.SemiBold },
+                    };
+                    var jumpBtn = new Button
+                    {
+                        Content = $"Open {m.Section}",
+                        FontSize = 11, Height = 24, Padding = new Thickness(8, 0, 8, 0), CornerRadius = new CornerRadius(4),
+                        Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent), BorderThickness = new Thickness(0),
+                        HorizontalAlignment = HorizontalAlignment.Right, Opacity = 0.8,
+                    };
+                    int targetTab = m.TabIndex;
+                    jumpBtn.Click += (_, _) => { searchBox.Text = ""; ShowTab(targetTab); };
+                    meta.Children.Add(sectionBadge);
+                    meta.Children.Add(jumpBtn);
+                    wrapper.Children.Add(meta);
+                    wrapper.Children.Add(m.Element);
+                    searchResultsPanel.Children.Add(wrapper);
+                }
+            }
+            scroller.Content = searchResultsPanel;
+            scroller.ChangeView(0, 0, null, true);
+        }
+
+        searchBox.TextChanged += (_, _) => ApplySearch(searchBox.Text);
+        nav.SelectionChanged += (_, _) =>
+        {
+            if (nav.SelectedIndex < 0) return;
+            if (inSearch) { searchBox.Text = ""; return; }
+            ShowTab(nav.SelectedIndex);
+        };
+        ShowTab(ResolveSettingsTab(openTab));
+
+        // Fixed width: the dialog used to size to each section's text, so switching Performance → Appearance shrank it by
+        // ~130 px and the whole dialog jumped sideways. One width for every section (clamped for narrow windows).
+        double settingsWidth = Math.Clamp((Root.ActualWidth > 0 ? Root.ActualWidth : 1200) - 120, 560, 860);
+        var split = new Grid { ColumnSpacing = 18, Width = settingsWidth };
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         split.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
         split.Children.Add(nav);
         Grid.SetColumn(content, 1); split.Children.Add(content);
 
         var host = new StackPanel { Spacing = 4 };
+        host.Children.Add(searchBar);
         host.Children.Add(split);
         host.Children.Add(shortcutError);
+
         var dialog = new ContentDialog
         {
             Title = "Settings",
@@ -563,35 +1196,55 @@ public sealed partial class MainWindow
             PrimaryButtonText = "Save",
             CloseButtonText = "Cancel",
             DefaultButton = ContentDialogButton.Primary,
-            XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme,
+            XamlRoot = Root.XamlRoot,
+            RequestedTheme = Root.ActualTheme,
         };
-        dialog.Resources["ContentDialogMaxWidth"] = 960.0;
-        dialog.Resources["ContentDialogMinWidth"] = 760.0;
+        dialog.Resources["ContentDialogMaxWidth"] = 980.0;
+        dialog.Resources["ContentDialogMinWidth"] = Math.Min(780.0, settingsWidth + 48);
+        DesignTokens.ApplyDynamicAccentResources(dialog, dark);
         dialog.PrimaryButtonClick += (_, e) =>
         {
             string? problem = FindShortcutConflict(gestureBoxes.Select(b => (b.Action, b.Box.Text)));
             shortcutError.Visibility = problem is null ? Visibility.Collapsed : Visibility.Visible;
             shortcutError.Text = problem ?? "";
-            if (problem is not null) { e.Cancel = true; ShowTab(Array.IndexOf(SettingsTabs, "Shortcuts")); }
+            if (problem is not null)
+            {
+                e.Cancel = true;
+                searchBox.Text = "";
+                ShowTab(Array.IndexOf(SettingsTabs, "Shortcuts"));
+            }
         };
         settingsDialog = dialog;
-        var shown = await dialog.ShowAsync();
+        var prevAccelStates = _accelerators.Select(a => a.Accelerator.IsEnabled).ToArray();
+        foreach (var (_, acc) in _accelerators) acc.IsEnabled = false;
+        ContentDialogResult shown;
+        try { shown = await ShowDialogAsync(dialog); }
+        finally
+        {
+            for (int i = 0; i < prevAccelStates.Length && i < _accelerators.Count; i++)
+                _accelerators[i].Accelerator.IsEnabled = prevAccelStates[i];
+        }
+        padClosed = true;
+        RestoreAllCards();
         if (shown != ContentDialogResult.Primary && !restartRequested) return;
 
         // ===== Apply =====
+        s.PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
+        s.PerformanceModeWhileWriting = perfMode.IsOn;
+        s.AutoPrediction = autoPrediction.IsOn;
+        s.PredictionMs = (float)prediction.Value;
+        s.DebugOverlay = debugToggle.IsOn;
+        _debug.Toggle(s.DebugOverlay);
+
+        s.Tilt = ReadTilt();
         s.EraserMode = (EraserMode)Math.Max(0, eraserMode.SelectedIndex);
         s.EraserSize = (float)eraserSize.Value;
         s.BarrelButton = (BarrelButtonAction)Math.Max(0, barrel.SelectedIndex);
-        s.Tilt = new TiltSettings { Enabled = tiltOn.IsOn, DeadZoneDeg = (float)tiltDead.Value, InvertX = tiltFlipX.IsOn, InvertY = tiltFlipY.IsOn };
         s.ShapeSnap = snapOn.IsOn;
         s.ShapeSnapHoldMs = (int)snapHold.Value;
         s.SnapLineAngles = snapAngles.IsOn;
-        s.AutoPrediction = autoPrediction.IsOn;
-        s.PredictionMs = (float)prediction.Value;
-        s.PerformanceModeWhileWriting = perfMode.IsOn;
 
         s.Pointer = ReadPointer();
-        UpdateSystemCursor();
 
         s.TouchDraws = touchDraws.IsOn;
         s.PalmRejectionMs = (int)palmMs.Value;
@@ -602,13 +1255,27 @@ public sealed partial class MainWindow
         s.ToolbarButtonSize = sizes[Math.Clamp(btnSize.SelectedIndex, 0, sizes.Length - 1)];
         s.ToolbarItems = ToolbarLayout.Normalize(rows.Where(r => r.On).Select(r => r.Id));
         s.SidebarOnRight = sidebarRight.IsOn;
-        s.RailCompact = railCompact.IsOn;
-        s.PagesHidden = pagesHidden.IsOn;
+        s.NavigatorPinned = navPinned.IsOn;
+        s.ShowSectionTabs = showTabs.IsOn;
+        s.ShowMinimap = showMinimap.IsOn;
+        MinimapControl.Enabled = s.ShowMinimap;
 
         s.Theme = (ThemeMode)Math.Max(0, theme.SelectedIndex);
+        s.Style = (VisualStyle)Math.Max(0, visualStyle.SelectedIndex);
+        s.AccentSource = (AccentSource)Math.Clamp(auroraMode.SelectedIndex, 0, 2);
+        if (s.AccentSource == AccentSource.Custom) s.AccentColor = auroraCustom; // kept when switching away, for next time
         s.Backdrop = (BackdropKind)Math.Max(0, backdrop.SelectedIndex);
         s.InvertPagesInDarkTheme = invert.IsOn;
         s.OledBlackPages = oled.IsOn;
+        s.Animations = new AnimationSettings
+        {
+            Enabled = animEnabled.IsOn,
+            PaneTransitions = animPanes.IsOn,
+            OverlaysAndPopups = animOverlays.IsOn,
+            CanvasMotion = animCanvas.IsOn,
+            MicroInteractions = animMicro.IsOn,
+            Speed = (AnimationSpeed)Math.Clamp(animSpeed.SelectedIndex, 0, 2),
+        };
 
         s.ExportFormat = (ExportFormat)Math.Clamp(exportFormat.SelectedIndex, 0, 2);
         s.PngDpi = dpis[Math.Clamp(pngDpi.SelectedIndex, 0, dpis.Length - 1)];
@@ -621,12 +1288,14 @@ public sealed partial class MainWindow
             if (!string.Equals(box.Text, def, StringComparison.OrdinalIgnoreCase)) s.KeyMap[action] = box.Text;
         ReRegisterAccelerators();
 
-        ApplyDock((DockSide)Math.Max(0, dock.SelectedIndex)); // rebuilds the toolbar with the new buttons and size
-        _lastEffectiveDock = (DockSide)255;
+        ApplyDeviceTuning(); // updates _tuning, UiAnimator, engine hardware tuning & canvas motion, pushes ToolState
+        var prevDock = Settings.ToolbarDock;
+        var nextDock = (DockSide)Math.Max(0, dock.SelectedIndex);
+        ApplyDock(nextDock, animate: nextDock != prevDock); // rebuilds the toolbar with the new buttons and size
+        _lastEffectiveDock = nextDock;
         ApplyBackdrop();
         ApplyResponsiveLayout();
-        ApplyDeviceTuning(); // also pushes the tool state (pointer, palm rejection, eraser)
-        BuildOverflowMenu(); // its export format and background toggles read these settings
+        BuildOverflowMenu();
         _settings.SaveSoon();
         if (restartRequested) await RestartNowAsync();
     }
@@ -653,7 +1322,8 @@ public sealed partial class MainWindow
         "Paste" => "Paste",
         "Delete" => "Delete selection",
         "ExportPdf" => "Export page as PDF",
-        "ToggleSidebar" => "Show / hide sidebar",
+        "QuickSwitch" => "Quick switch (pages, tags, commands)",
+        "ToggleSidebar" => "Show / hide navigator",
         "DebugOverlay" => "Debug overlay",
         _ when action.StartsWith("Tag", StringComparison.Ordinal) && int.TryParse(action.AsSpan(3), out int n) =>
             TagDefinition.BuiltIn.FirstOrDefault(t => t.Shortcut == n)?.Name is { } name ? $"Tag: {name}" : $"Custom tag {n}",
@@ -708,6 +1378,38 @@ public sealed partial class MainWindow
     }
 
     // ---- restarting after a location change ----
+
+    /// <summary>
+    /// A UNC path or a mapped network drive. SQLite's WAL journal needs shared memory and file locking that network file
+    /// systems do not provide reliably, so a database there can be damaged.
+    /// </summary>
+    internal static bool IsNetworkFolder(string folder)
+    {
+        try
+        {
+            string full = System.IO.Path.GetFullPath(folder);
+            if (full.StartsWith(@"\\?\UNC\", StringComparison.OrdinalIgnoreCase)) return true;
+            if (full.StartsWith(@"\\?\", StringComparison.Ordinal)) full = full[4..];
+            if (full.StartsWith(@"\\", StringComparison.Ordinal)) return true; // \\server\share
+            string? root = System.IO.Path.GetPathRoot(full);
+            return !string.IsNullOrEmpty(root) && new System.IO.DriveInfo(root).DriveType == System.IO.DriveType.Network;
+        }
+        catch (Exception) { return false; }
+    }
+
+    /// <summary>Inside a OneDrive folder (personal or work), where the database file is synced as a whole.</summary>
+    private static bool IsCloudSyncedFolder(string folder)
+    {
+        string full;
+        try { full = System.IO.Path.GetFullPath(folder).TrimEnd('\\') + "\\"; }
+        catch (Exception) { return false; }
+        foreach (var name in new[] { "OneDrive", "OneDriveConsumer", "OneDriveCommercial" })
+        {
+            if (Environment.GetEnvironmentVariable(name) is not { Length: > 0 } root) continue;
+            if (full.StartsWith(root.TrimEnd('\\') + "\\", StringComparison.OrdinalIgnoreCase)) return true;
+        }
+        return false;
+    }
 
     private static bool IsWritableFolder(string folder)
     {

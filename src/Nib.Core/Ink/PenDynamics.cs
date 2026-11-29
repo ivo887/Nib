@@ -35,7 +35,7 @@ public sealed record PenPreset
     /// <summary>Opaque ARGB.</summary>
     public uint Color { get; init; } = 0xFF1F1F1F;
     /// <summary>Maximum width in page units.</summary>
-    public float Width { get; init; } = 2.0f;
+    public float Width { get; init; } = 1.8f;
     public PenDynamics Dynamics { get; init; } = PenDynamics.Default;
     /// <summary>Stabilizer strength 0 (raw) .. 1 (very smooth, more lag).</summary>
     public float Stabilizer { get; init; } = 0.2f;

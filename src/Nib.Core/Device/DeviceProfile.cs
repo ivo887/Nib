@@ -26,6 +26,8 @@ public sealed record PenCapabilities(
     public const ushort TipPressure = 0x30;
     public const ushort XTilt = 0x3D;
     public const ushort YTilt = 0x3E;
+    public const ushort Azimuth = 0x3F;
+    public const ushort Altitude = 0x40;
     public const ushort Twist = 0x41;
     public const ushort Invert = 0x3C;
     public const ushort BarrelSwitch = 0x44;
@@ -35,33 +37,47 @@ public sealed record PenCapabilities(
     public static PenCapabilities FromHidUsages(string product, IEnumerable<HidUsage> usages)
     {
         int levels = 0;
-        bool xt = false, yt = false, twist = false, eraser = false, barrel = false;
+        bool xt = false, yt = false, az = false, alt = false, twist = false, eraser = false, barrel = false;
         float maxTilt = 0;
         foreach (var u in usages)
         {
             if (u.Page != DigitizerPage) continue;
             switch (u.Id)
             {
-                case TipPressure: levels = Math.Max(levels, u.LogicalMax - u.LogicalMin + 1); break;
+                case TipPressure:
+                {
+                    long span = (long)u.LogicalMax - u.LogicalMin + 1;
+                    levels = Math.Max(levels, (int)Math.Clamp(span, 0, int.MaxValue));
+                    break;
+                }
                 case XTilt: xt = true; maxTilt = Math.Max(maxTilt, TiltDegrees(u)); break;
                 case YTilt: yt = true; maxTilt = Math.Max(maxTilt, TiltDegrees(u)); break;
+                case Azimuth: az = true; break;
+                case Altitude: alt = true; maxTilt = Math.Max(maxTilt, TiltDegrees(u)); break;
                 case Twist: twist = true; break;
                 case Invert: case Eraser: eraser = true; break;
                 case BarrelSwitch: case SecondaryBarrelSwitch: barrel = true; break;
             }
         }
-        return new PenCapabilities(product.Trim(), levels, xt && yt, twist, eraser, barrel, maxTilt);
+        bool hasTilt = (xt && yt) || (az && alt);
+        return new PenCapabilities(product.Trim(), levels, hasTilt, twist, eraser, barrel, hasTilt ? maxTilt : 0f);
     }
 
     /// <summary>Tilt range in degrees. HID reports degrees (unit 0x14, English rotation) with an exponent,
     /// often as ±9000 × 10⁻²; when the descriptor is incomplete we fall back to the logical range.</summary>
     private static float TiltDegrees(in HidUsage u)
     {
-        int phys = Math.Max(Math.Abs(u.PhysicalMin), Math.Abs(u.PhysicalMax));
-        if (phys == 0) return Math.Min(90, Math.Max(Math.Abs(u.LogicalMin), Math.Abs(u.LogicalMax)));
+        double phys = Math.Max(Math.Abs((long)u.PhysicalMin), Math.Abs((long)u.PhysicalMax));
+        if (phys == 0)
+        {
+            double logi = Math.Max(Math.Abs((long)u.LogicalMin), Math.Abs((long)u.LogicalMax));
+            return (float)Math.Min(90.0, logi);
+        }
         int exp = (int)(u.UnitExponent & 0xF);
         if (exp >= 8) exp -= 16; // HID unit exponent is a signed nibble
-        return (float)Math.Min(90, phys * Math.Pow(10, exp));
+        double deg = phys * Math.Pow(10, exp);
+        if ((u.Unit & 0xFF) == 0x12) deg *= 180.0 / Math.PI; // SI rotation (radians)
+        return (float)Math.Min(90.0, deg);
     }
 
     public string Describe()
@@ -130,6 +146,110 @@ public static class KnownDevices
     }
 }
 
+/// <summary>Hardware CPU/iGPU tier used to tune worker parallelism, tile budgets and compositing.</summary>
+public enum CpuArchitectureTier : byte
+{
+    Generic = 0,
+    /// <summary>Intel Core Ultra 200V (Lunar Lake, e.g. Core Ultra 7 256V): 4 Lion Cove P-cores + 4 Skymont LP E-cores, Arc Xe2.</summary>
+    LunarLake = 1,
+    /// <summary>Intel 6th–8th Gen 15 W ULV (Kaby Lake-R, e.g. Core i5-8250U): 4C/8T 15 W TDP, UHD 620 iGPU.</summary>
+    KabyLakeUlv = 2,
+}
+
+public static class CpuClassifier
+{
+    /// <summary>Identifies target CPU architectures from the processor brand string and core topology.</summary>
+    public static CpuArchitectureTier Classify(string? cpuName, IReadOnlyList<CpuCore> cores)
+    {
+        string name = cpuName ?? "";
+        // Lunar Lake: Core Ultra 5/7/9 2xxV (e.g. "Intel(R) Core(TM) Ultra 7 256V", 258V, 266V, 268V, 288V).
+        if (name.Contains("256V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("258V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("266V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("268V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("288V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("226V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("228V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("236V", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("238V", StringComparison.OrdinalIgnoreCase)
+            || (name.Contains("Ultra", StringComparison.OrdinalIgnoreCase) && HasModelSuffix(name, 'V') && CpuTopology.IsHybrid(cores)))
+        {
+            return CpuArchitectureTier.LunarLake;
+        }
+        // Kaby Lake-R / Whiskey Lake / Skylake / Kaby Lake 15 W ULV (e.g. "Intel(R) Core(TM) i5-8250U").
+        if (name.Contains("8250U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8350U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8550U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8650U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8265U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8565U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("8130U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("7200U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("7500U", StringComparison.OrdinalIgnoreCase)
+            || name.Contains("6200U", StringComparison.OrdinalIgnoreCase)
+            || (name.Contains("Core(TM)", StringComparison.OrdinalIgnoreCase)
+                && (name.Contains("-8", StringComparison.OrdinalIgnoreCase) || name.Contains("-7", StringComparison.OrdinalIgnoreCase))
+                && HasModelSuffix(name, 'U')))
+        {
+            return CpuArchitectureTier.KabyLakeUlv;
+        }
+        return CpuArchitectureTier.Generic;
+    }
+
+    /// <summary>Matches a CPU model token ending with <paramref name="suffix"/> after digits (e.g. "256V" or "7600U" inside "i7-7600U CPU @ 2.80GHz").</summary>
+    private static bool HasModelSuffix(string name, char suffix)
+    {
+        char upper = char.ToUpperInvariant(suffix);
+        for (int i = 1; i < name.Length; i++)
+        {
+            if (char.ToUpperInvariant(name[i]) == upper
+                && char.IsDigit(name[i - 1])
+                && (i + 1 == name.Length || !char.IsLetterOrDigit(name[i + 1])))
+                return true;
+        }
+        return false;
+    }
+
+    public static string ShortName(string? cpuName)
+    {
+        if (string.IsNullOrWhiteSpace(cpuName)) return "";
+        return cpuName
+            .Replace("(R)", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("(TM)", "", StringComparison.OrdinalIgnoreCase)
+            .Replace("CPU ", "", StringComparison.OrdinalIgnoreCase)
+            .Trim();
+    }
+}
+
+/// <summary>
+/// Concrete runtime resource &amp; latency parameters derived from the detected hardware and the user's
+/// <see cref="PerformanceProfile"/>. Applied live to the ink engine, renderer, tile cache and shell chrome.
+/// </summary>
+public sealed record HardwareTuning(
+    CpuArchitectureTier Tier,
+    PerformanceProfile Profile,
+    int WorkerParallelism,
+    float TileFineBudgetMs,
+    float TileBudgetScale,
+    int TilePoolCap,
+    int TileTrimAgeFrames,
+    int PageCacheSize,
+    int PreloadRadius,
+    int MaxPreloadStrokes,
+    float FlatteningTolerance,
+    int MaxCachedStrokeRuns,
+    bool AllowCompositorBoost,
+    bool PinToPerformanceCores,
+    bool SkipPaperShadow,
+    bool SimplePointerHalo,
+    bool ForceSolidBackdrop,
+    bool TrimOnMinimize,
+    string Summary,
+    bool SkipWallpaperSampling = false,
+    bool DisableSearchGlow = false,
+    bool SolidOverlays = false,
+    int MinimapThrottleMs = 0);
+
 /// <summary>Everything the app learned about the machine at startup.</summary>
 public sealed record DeviceSnapshot(
     string ModelName,
@@ -141,9 +261,12 @@ public sealed record DeviceSnapshot(
     int DisplayHeightPx,
     bool SlateMode,
     bool OnBattery,
-    bool BatterySaver)
+    bool BatterySaver,
+    string CpuName = "")
 {
-    public static DeviceSnapshot Unknown { get; } = new("Unknown PC", null, null, Array.Empty<CpuCore>(), 60, 1920, 1080, false, false, false);
+    public static DeviceSnapshot Unknown { get; } = new("Unknown PC", null, null, Array.Empty<CpuCore>(), 60, 1920, 1080, false, false, false, "");
+
+    public CpuArchitectureTier CpuTier => CpuClassifier.Classify(CpuName, Cores);
 }
 
 public static class DeviceTuner
@@ -168,10 +291,176 @@ public static class DeviceTuner
 
     /// <summary>Prediction actually used: automatic from the refresh rate, or the user's fixed value.</summary>
     public static float EffectivePredictionMs(AppSettings s, double refreshHz) =>
-        s.AutoPrediction ? AutoPredictionMs(refreshHz) : Math.Clamp(s.PredictionMs, 0, 30);
+        s.AutoPrediction || !float.IsFinite(s.PredictionMs) ? AutoPredictionMs(refreshHz) : Math.Clamp(s.PredictionMs, 0, 30);
 
     /// <summary>Toolbar button size: touch-sized when the convertible is folded into a tablet.</summary>
     public static double ToolbarButtonSize(bool slateMode) => slateMode ? 48 : 40;
+
+    /// <summary>
+    /// Computes the live runtime budgets for the detected CPU/GPU and the user's chosen <see cref="PerformanceProfile"/>.
+    /// Keeps pen-to-pixel latency ultra-low on every machine while tailoring background threads, VRAM tiles,
+    /// tessellation detail and backdrop compositing to the actual silicon (Lunar Lake 256V, Kaby Lake-R i5-8250U, etc.).
+    /// </summary>
+    public static HardwareTuning ComputeTuning(DeviceSnapshot d, AppSettings s)
+    {
+        var tier = d.CpuTier;
+        var profile = s.PerformanceProfile;
+        bool hybrid = CpuTopology.IsHybrid(d.Cores);
+        int logical = d.Cores.Count > 0 ? d.Cores.Count : 4;
+
+        if (profile == PerformanceProfile.UltraFast)
+        {
+            int workers = tier == CpuArchitectureTier.KabyLakeUlv ? 2 : Math.Clamp(logical / 2, 2, 4);
+            return new HardwareTuning(
+                Tier: tier,
+                Profile: profile,
+                WorkerParallelism: workers,
+                TileFineBudgetMs: 2.5f,
+                TileBudgetScale: 0.45f,
+                TilePoolCap: 16,
+                TileTrimAgeFrames: 6,
+                PageCacheSize: 2,
+                PreloadRadius: 1,
+                MaxPreloadStrokes: 5_000,
+                FlatteningTolerance: 0.14f,
+                MaxCachedStrokeRuns: 2_000,
+                AllowCompositorBoost: tier != CpuArchitectureTier.KabyLakeUlv && d.RefreshHz >= 60,
+                PinToPerformanceCores: hybrid,
+                SkipPaperShadow: true,
+                SimplePointerHalo: true,
+                ForceSolidBackdrop: true,
+                TrimOnMinimize: true,
+                Summary: "Ultra Fast (solid chrome & overlays, animations off, no wallpaper decode, throttled minimap, lean cache)",
+                SkipWallpaperSampling: true,
+                DisableSearchGlow: true,
+                SolidOverlays: true,
+                MinimapThrottleMs: 66);
+        }
+
+        if (profile == PerformanceProfile.Auto && tier == CpuArchitectureTier.LunarLake)
+        {
+            // Core Ultra 7 256V (Lunar Lake): 4 Lion Cove P-cores + 4 Skymont LP E-cores, Arc 140V Xe2 iGPU.
+            // Pin ink to the 4 P-cores while writing; cap background geometry prep to 4 threads to avoid waking LP E-cores.
+            bool saver = d.BatterySaver;
+            return new HardwareTuning(
+                Tier: tier,
+                Profile: profile,
+                WorkerParallelism: saver ? 2 : 4,
+                TileFineBudgetMs: 4.0f,
+                TileBudgetScale: saver ? 0.75f : 1.0f,
+                TilePoolCap: saver ? 32 : 48,
+                TileTrimAgeFrames: 30,
+                PageCacheSize: saver ? 4 : 6,
+                PreloadRadius: saver ? 1 : 2,
+                MaxPreloadStrokes: 30_000,
+                FlatteningTolerance: 0.05f,
+                MaxCachedStrokeRuns: 6_000,
+                AllowCompositorBoost: true,
+                PinToPerformanceCores: hybrid,
+                SkipPaperShadow: false,
+                SimplePointerHalo: false,
+                ForceSolidBackdrop: false,
+                TrimOnMinimize: true,
+                Summary: "Auto — Intel Lunar Lake (4 P-core ink pin, 4 workers, DRR boost, Xe2 tile budget)",
+                SkipWallpaperSampling: saver,
+                DisableSearchGlow: saver,
+                SolidOverlays: saver,
+                MinimapThrottleMs: saver ? 33 : 0);
+        }
+
+        if (profile == PerformanceProfile.Auto && tier == CpuArchitectureTier.KabyLakeUlv)
+        {
+            // Core i5-8250U (Kaby Lake-R, 4C/8T 15 W TDP, Intel UHD 620 iGPU):
+            // Keep background parallelism at 2 so 15 W PL1 never throttles the ink thread; tighten UHD 620 tile & tessellation budgets.
+            bool saveGpu = d.OnBattery || d.BatterySaver;
+            return new HardwareTuning(
+                Tier: tier,
+                Profile: profile,
+                WorkerParallelism: 2,
+                TileFineBudgetMs: 3.0f,
+                TileBudgetScale: saveGpu ? 0.55f : 0.65f,
+                TilePoolCap: 24,
+                TileTrimAgeFrames: 15,
+                PageCacheSize: saveGpu ? 3 : 4,
+                PreloadRadius: 1,
+                MaxPreloadStrokes: 12_000,
+                FlatteningTolerance: 0.08f,
+                MaxCachedStrokeRuns: 3_500,
+                AllowCompositorBoost: false,
+                PinToPerformanceCores: false,
+                SkipPaperShadow: saveGpu,
+                SimplePointerHalo: false,
+                ForceSolidBackdrop: d.BatterySaver,
+                TrimOnMinimize: true,
+                Summary: "Auto — Intel 15 W ULV / UHD 620 (2 workers, thermal-safe 60 Hz pacing, lean tile cache)",
+                SkipWallpaperSampling: d.BatterySaver,
+                DisableSearchGlow: saveGpu,
+                SolidOverlays: d.BatterySaver,
+                MinimapThrottleMs: saveGpu ? 50 : 33);
+        }
+
+        if (profile == PerformanceProfile.Immersive)
+        {
+            // Balanced's ink and cache budgets, but the shell keeps every translucent surface, the wallpaper tint and
+            // the minimap at full rate even on battery saver: the person chose visuals over the last few percent of GPU.
+            // Ink latency is untouched (same prediction, P-core pin and compositor boost as Balanced).
+            int immersiveWorkers = tier == CpuArchitectureTier.KabyLakeUlv ? 2 : Math.Clamp(logical / 2, 2, 4);
+            bool ulv = tier == CpuArchitectureTier.KabyLakeUlv;
+            return new HardwareTuning(
+                Tier: tier,
+                Profile: profile,
+                WorkerParallelism: immersiveWorkers,
+                TileFineBudgetMs: ulv ? 3.2f : 4.0f,
+                TileBudgetScale: ulv ? 0.75f : 1.0f,
+                TilePoolCap: ulv ? 32 : 48,
+                TileTrimAgeFrames: 30,
+                PageCacheSize: ulv ? 4 : 6,
+                PreloadRadius: ulv ? 1 : 2,
+                MaxPreloadStrokes: 30_000,
+                FlatteningTolerance: ulv ? 0.07f : 0.05f,
+                MaxCachedStrokeRuns: ulv ? 4_000 : 6_000,
+                AllowCompositorBoost: !ulv,
+                PinToPerformanceCores: hybrid,
+                SkipPaperShadow: false,
+                SimplePointerHalo: false,
+                ForceSolidBackdrop: false,
+                TrimOnMinimize: true,
+                Summary: $"Immersive ({immersiveWorkers} workers, glass chrome, pointer light & spring motion, ink latency as Balanced)",
+                SkipWallpaperSampling: false,
+                DisableSearchGlow: false,
+                SolidOverlays: false,
+                MinimapThrottleMs: 0);
+        }
+
+        // Balanced (or Auto on a generic PC).
+        int balancedWorkers = tier == CpuArchitectureTier.KabyLakeUlv ? 2 : Math.Clamp(logical / 2, 2, 4);
+        return new HardwareTuning(
+            Tier: tier,
+            Profile: profile,
+            WorkerParallelism: balancedWorkers,
+            TileFineBudgetMs: tier == CpuArchitectureTier.KabyLakeUlv ? 3.2f : 4.0f,
+            TileBudgetScale: tier == CpuArchitectureTier.KabyLakeUlv ? 0.75f : 1.0f,
+            TilePoolCap: tier == CpuArchitectureTier.KabyLakeUlv ? 32 : 48,
+            TileTrimAgeFrames: 30,
+            PageCacheSize: tier == CpuArchitectureTier.KabyLakeUlv ? 4 : 6,
+            PreloadRadius: tier == CpuArchitectureTier.KabyLakeUlv ? 1 : 2,
+            MaxPreloadStrokes: 30_000,
+            FlatteningTolerance: tier == CpuArchitectureTier.KabyLakeUlv ? 0.07f : 0.05f,
+            MaxCachedStrokeRuns: tier == CpuArchitectureTier.KabyLakeUlv ? 4_000 : 6_000,
+            AllowCompositorBoost: tier != CpuArchitectureTier.KabyLakeUlv,
+            PinToPerformanceCores: hybrid,
+            SkipPaperShadow: false,
+            SimplePointerHalo: false,
+            ForceSolidBackdrop: false,
+            TrimOnMinimize: true,
+            Summary: profile == PerformanceProfile.Balanced
+                ? $"Balanced ({balancedWorkers} workers, full visual quality)"
+                : $"Auto ({balancedWorkers} workers)",
+            SkipWallpaperSampling: false,
+            DisableSearchGlow: false,
+            SolidOverlays: false,
+            MinimapThrottleMs: 0);
+    }
 
     /// <summary>
     /// Defaults chosen once, when Nib runs for the first time on this machine (no settings file yet).
@@ -184,6 +473,12 @@ public static class DeviceTuner
         if (d.Pen is { HasEraserButton: true }) s.BarrelButton = BarrelButtonAction.Lasso;
         // OLED: dark pages with truly black paper switch pixels off (less power, no grey glow).
         if (d.Known is { OledPanel: true }) s.OledBlackPages = true;
+        // Older 15 W ULV iGPUs (e.g. i5-8250U / UHD 620) stay noticeably snappier with solid chrome and snappy animations.
+        if (d.CpuTier == CpuArchitectureTier.KabyLakeUlv)
+        {
+            s.Backdrop = BackdropKind.None;
+            s.Animations = s.Animations with { Speed = AnimationSpeed.Snappy };
+        }
         s.AutoPrediction = true;
         s.PerformanceModeWhileWriting = true;
     }
@@ -191,12 +486,18 @@ public static class DeviceTuner
     /// <summary>One line per fact, for the Settings "This device" section and the debug overlay.</summary>
     public static IReadOnlyList<string> Describe(DeviceSnapshot d, AppSettings s)
     {
+        var tuning = ComputeTuning(d, s);
+        string cpuBrand = CpuClassifier.ShortName(d.CpuName);
+        string cpuLine = string.IsNullOrEmpty(cpuBrand)
+            ? "CPU: " + CpuTopology.Describe(d.Cores)
+            : $"CPU: {cpuBrand} ({CpuTopology.Describe(d.Cores)})";
         var lines = new List<string>
         {
             d.Known?.Name ?? d.ModelName,
             $"Display: {d.DisplayWidthPx}×{d.DisplayHeightPx}, {d.RefreshHz:0} Hz{(d.Known?.OledPanel == true ? ", OLED" : "")}",
             "Pen: " + (d.Pen is null ? "none detected" : $"{(d.Pen.Product.Length > 0 ? d.Pen.Product + ", " : "")}{d.Pen.Describe()}"),
-            "CPU: " + CpuTopology.Describe(d.Cores),
+            cpuLine,
+            "Tuning: " + tuning.Summary,
             $"Stroke prediction: {EffectivePredictionMs(s, d.RefreshHz):0} ms{(s.AutoPrediction ? " (automatic)" : "")}",
         };
         if (d.OnBattery) lines.Add(d.BatterySaver ? "On battery, battery saver on" : "On battery");

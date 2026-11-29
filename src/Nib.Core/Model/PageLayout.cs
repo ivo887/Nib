@@ -71,7 +71,10 @@ public sealed record PaperSize(string Name, float WidthMm, float HeightMm)
     public static readonly PaperSize A5 = new("A5", 148f, 210f);
     public static readonly PaperSize Letter = new("Letter", 215.9f, 279.4f);
 
-    public static PaperSize Custom(float widthMm, float heightMm) => new("Custom", widthMm, heightMm);
+    public static PaperSize Custom(float widthMm, float heightMm) => new(
+        "Custom",
+        float.IsFinite(widthMm) ? Math.Clamp(widthMm, 20f, 5000f) : 210f,
+        float.IsFinite(heightMm) ? Math.Clamp(heightMm, 20f, 5000f) : 297f);
 
     public static PaperSize ByName(string? name) => name switch
     {
@@ -110,9 +113,11 @@ public sealed record PageLayout
     /// keeping a fresh sheet available once writing gets into the last 20% of the final sheet.</summary>
     public PageLayout EnsureSheetsFor(float contentBottom)
     {
-        if (Mode != PageMode.Fixed) return this;
-        float h = SheetHeight;
-        int needed = Math.Max(1, (int)MathF.Ceiling((contentBottom + h * 0.2f) / h));
+        if (Mode != PageMode.Fixed || !float.IsFinite(contentBottom)) return this;
+        double h = SheetHeight;
+        if (!(h > 0.0) || !double.IsFinite(h)) return this;
+        double raw = Math.Ceiling((contentBottom + h * 0.2) / h);
+        int needed = (int)Math.Clamp(double.IsFinite(raw) ? raw : 1.0, 1.0, 10_000.0);
         return needed > SheetCount ? this with { SheetCount = needed } : this;
     }
 }

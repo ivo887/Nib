@@ -64,11 +64,6 @@ internal static class DataLocation
         File.WriteAllText(PendingFile, $"restore\n{package}\n{dataFolder}\n");
     }
 
-    public static void CancelPending()
-    {
-        try { if (File.Exists(PendingFile)) File.Delete(PendingFile); } catch (IOException) { }
-    }
-
     /// <summary>Carries out a scheduled move or restore. Call first thing at startup, before the data folder is used.</summary>
     public static void ApplyPending()
     {
@@ -90,12 +85,14 @@ internal static class DataLocation
     private static string ApplyMove(string from, string to, bool copy)
     {
         Directory.CreateDirectory(to);
-        if (copy)
+        if (copy && !SamePath(from, to))
         {
             foreach (var name in DataFiles)
             {
                 string src = Path.Combine(from, name);
-                if (File.Exists(src)) File.Copy(src, Path.Combine(to, name), overwrite: true);
+                string dst = Path.Combine(to, name);
+                if (File.Exists(src)) File.Copy(src, dst, overwrite: true);
+                else if (name is "notebooks.db-wal" or "notebooks.db-shm" && File.Exists(dst)) File.Delete(dst);
             }
         }
         SetConfigured(to);
@@ -127,8 +124,13 @@ internal static class DataLocation
         string keep = null!;
         if (File.Exists(db))
         {
-            keep = Path.Combine(dataFolder, $"notebooks.before-restore-{DateTime.Now:yyyyMMdd-HHmmss}.db");
+            string baseKeep = Path.Combine(dataFolder, $"notebooks.before-restore-{DateTime.Now:yyyyMMdd-HHmmss}");
+            keep = baseKeep + ".db";
+            for (int n = 2; File.Exists(keep); n++) keep = $"{baseKeep}-{n}.db";
             File.Move(db, keep);
+            // The write-ahead log can hold the newest changes (not yet merged into the main file): it moves with the kept copy,
+            // under the name SQLite looks for, so opening that copy still applies them.
+            if (File.Exists(db + "-wal")) File.Move(db + "-wal", keep + "-wal");
         }
         foreach (var extra in new[] { db + "-wal", db + "-shm" }) if (File.Exists(extra)) File.Delete(extra);
         File.Move(staged, db);

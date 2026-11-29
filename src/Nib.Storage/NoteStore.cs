@@ -29,6 +29,8 @@ public sealed class NoteStore : IDisposable
 {
     public const int SchemaVersion = 1;
     private readonly SqliteDb _db;
+    private string? _lastLayoutJson;
+    private PageLayout? _lastLayout;
 
     public string Path { get; }
 
@@ -36,11 +38,16 @@ public sealed class NoteStore : IDisposable
     {
         Path = path;
         _db = new SqliteDb(path, readOnly);
-        _db.Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;");
-        if (!readOnly) Migrate();
+        if (readOnly)
+        {
+            _db.Execute("PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;");
+        }
+        else
+        {
+            _db.Execute("PRAGMA journal_mode=WAL; PRAGMA synchronous=NORMAL; PRAGMA foreign_keys=ON; PRAGMA temp_store=MEMORY; PRAGMA cache_size=-16000;");
+            Migrate();
+        }
     }
-
-    internal SqliteDb Db => _db;
 
     private void Migrate()
     {
@@ -124,7 +131,9 @@ public sealed class NoteStore : IDisposable
     public NotebookInfo CreateNotebook(string name, uint color)
     {
         long id = IdGenerator.Next();
-        double sort = _db.ScalarInt64("SELECT IFNULL(MAX(sort),0) FROM notebooks") + 1;
+        var maxSt = _db.Prepare("SELECT IFNULL(MAX(sort),0) FROM notebooks");
+        double sort = (maxSt.Step() ? maxSt.GetDouble(0) : 0) + 1;
+        maxSt.Reset();
         long now = Now();
         _db.Prepare("INSERT INTO notebooks(id, name, color, sort, created, modified) VALUES(?1,?2,?3,?4,?5,?5)")
             .Bind(1, id).Bind(2, name).Bind(3, (long)color).Bind(4, sort).Bind(5, now).Run();
@@ -193,7 +202,12 @@ public sealed class NoteStore : IDisposable
 
     public SectionInfo? GetSection(long id)
     {
-        var st = _db.Prepare("SELECT notebook_id, group_id, name, color, sort, defaults FROM sections WHERE id=?1");
+        var st = _db.Prepare("""
+            SELECT s.notebook_id, s.group_id, s.name, s.color, s.sort, s.defaults
+            FROM sections s
+            JOIN notebooks n ON n.id = s.notebook_id AND n.deleted IS NULL
+            WHERE s.id=?1 AND s.deleted IS NULL
+            """);
         st.Bind(1, id);
         SectionInfo? s = null;
         if (st.Step())
@@ -241,11 +255,27 @@ public sealed class NoteStore : IDisposable
     // ---------------- pages ----------------
 
     private const string PageColumns = "id, section_id, title, sort, level, layout, created, modified, favorite";
+    private const string PageColumnsP = "p.id, p.section_id, p.title, p.sort, p.level, p.layout, p.created, p.modified, p.favorite";
 
-    private static PageInfo ReadPage(SqliteStatement st) => new(
-        st.GetInt64(0), st.GetInt64(1), st.GetString(2) ?? "", st.GetDouble(3), st.GetInt32(4),
-        NibJson.DeserializePageLayout(st.GetString(5)) ?? new PageLayout(),
-        FromMs(st.GetInt64(6)), FromMs(st.GetInt64(7)), st.GetInt64(8) != 0);
+    private PageInfo ReadPage(SqliteStatement st)
+    {
+        string? layoutJson = st.GetString(5);
+        PageLayout layout;
+        if (layoutJson is not null && layoutJson == _lastLayoutJson && _lastLayout is not null)
+        {
+            layout = _lastLayout;
+        }
+        else
+        {
+            layout = NibJson.DeserializePageLayout(layoutJson) ?? new PageLayout();
+            _lastLayoutJson = layoutJson;
+            _lastLayout = layout;
+        }
+        return new(
+            st.GetInt64(0), st.GetInt64(1), st.GetString(2) ?? "", st.GetDouble(3), st.GetInt32(4),
+            layout,
+            FromMs(st.GetInt64(6)), FromMs(st.GetInt64(7)), st.GetInt64(8) != 0);
+    }
 
     public List<PageInfo> ListPages(long sectionId)
     {
@@ -259,7 +289,13 @@ public sealed class NoteStore : IDisposable
 
     public PageInfo? GetPageInfo(long id)
     {
-        var st = _db.Prepare($"SELECT {PageColumns} FROM pages WHERE id=?1 AND deleted IS NULL");
+        var st = _db.Prepare($"""
+            SELECT {PageColumnsP}
+            FROM pages p
+            JOIN sections s ON s.id = p.section_id AND s.deleted IS NULL
+            JOIN notebooks n ON n.id = s.notebook_id AND n.deleted IS NULL
+            WHERE p.id=?1 AND p.deleted IS NULL
+            """);
         st.Bind(1, id);
         PageInfo? p = st.Step() ? ReadPage(st) : null;
         st.Reset();
@@ -271,18 +307,26 @@ public sealed class NoteStore : IDisposable
     {
         long id = IdGenerator.Next();
         double sort = NextSort(sectionId, afterPageId);
+        int clampedLevel = Math.Clamp(level, 0, PageInfo.MaxLevel);
         long now = Now();
         _db.Prepare("INSERT INTO pages(id, section_id, title, sort, level, layout, created, modified) VALUES(?1,?2,?3,?4,?5,?6,?7,?7)")
-            .Bind(1, id).Bind(2, sectionId).Bind(3, title).Bind(4, sort).Bind(5, Math.Clamp(level, 0, PageInfo.MaxLevel))
+            .Bind(1, id).Bind(2, sectionId).Bind(3, title).Bind(4, sort).Bind(5, clampedLevel)
             .Bind(6, NibJson.Serialize(layout)).Bind(7, now).Run();
-        return new PageInfo(id, sectionId, title, sort, level, layout, FromMs(now), FromMs(now), false);
+        return new PageInfo(id, sectionId, title, sort, clampedLevel, layout, FromMs(now), FromMs(now), false);
     }
 
     private double NextSort(long sectionId, long? afterPageId)
     {
+        if (afterPageId is null)
+        {
+            var maxSt = _db.Prepare("SELECT IFNULL(MAX(sort),0) FROM pages WHERE section_id=?1 AND deleted IS NULL");
+            maxSt.Bind(1, sectionId);
+            double sort = (maxSt.Step() ? maxSt.GetDouble(0) : 0) + 1;
+            maxSt.Reset();
+            return sort;
+        }
         var pages = ListPages(sectionId);
         if (pages.Count == 0) return 1;
-        if (afterPageId is null) return pages[^1].Sort + 1;
         int idx = pages.FindIndex(p => p.Id == afterPageId);
         if (idx < 0) return pages[^1].Sort + 1;
         // Skip the page's subpages so the new page follows its whole group.
@@ -316,16 +360,17 @@ public sealed class NoteStore : IDisposable
     /// <summary>Moves a page (with its subpages) to the end of another section.</summary>
     public void MovePageToSection(long pageId, long sectionId)
     {
-        var info = GetPageInfo(pageId);
-        if (info is null) return;
-        var source = ListPages(info.SectionId);
-        int idx = source.FindIndex(p => p.Id == pageId);
-        var group = new List<PageInfo> { info };
-        for (int i = idx + 1; i < source.Count && source[i].Level > info.Level; i++) group.Add(source[i]);
-        var target = ListPages(sectionId);
-        double sort = target.Count == 0 ? 1 : target[^1].Sort + 1;
         _db.InTransaction(() =>
         {
+            var info = GetPageInfo(pageId);
+            if (info is null || info.SectionId == sectionId) return;
+            var source = ListPages(info.SectionId);
+            int idx = source.FindIndex(p => p.Id == pageId);
+            if (idx < 0) return;
+            var group = new List<PageInfo> { info };
+            for (int i = idx + 1; i < source.Count && source[i].Level > info.Level; i++) group.Add(source[i]);
+            var target = ListPages(sectionId);
+            double sort = target.Count == 0 ? 1 : target[^1].Sort + 1;
             foreach (var p in group)
             {
                 MovePage(p.Id, sectionId, sort++);
@@ -349,7 +394,14 @@ public sealed class NoteStore : IDisposable
     public List<PageInfo> RecentPages(int count)
     {
         var list = new List<PageInfo>();
-        var st = _db.Prepare($"SELECT {PageColumns} FROM pages WHERE deleted IS NULL AND opened IS NOT NULL ORDER BY opened DESC LIMIT ?1");
+        var st = _db.Prepare($"""
+            SELECT {PageColumnsP}
+            FROM pages p
+            JOIN sections s ON s.id = p.section_id AND s.deleted IS NULL
+            JOIN notebooks n ON n.id = s.notebook_id AND n.deleted IS NULL
+            WHERE p.deleted IS NULL AND p.opened IS NOT NULL
+            ORDER BY p.opened DESC LIMIT ?1
+            """);
         st.Bind(1, count);
         while (st.Step()) list.Add(ReadPage(st));
         st.Reset();
@@ -359,8 +411,81 @@ public sealed class NoteStore : IDisposable
     public List<PageInfo> FavoritePages()
     {
         var list = new List<PageInfo>();
-        var st = _db.Prepare($"SELECT {PageColumns} FROM pages WHERE deleted IS NULL AND favorite=1 ORDER BY title");
+        var st = _db.Prepare($"""
+            SELECT {PageColumnsP}
+            FROM pages p
+            JOIN sections s ON s.id = p.section_id AND s.deleted IS NULL
+            JOIN notebooks n ON n.id = s.notebook_id AND n.deleted IS NULL
+            WHERE p.deleted IS NULL AND p.favorite=1
+            ORDER BY p.title
+            """);
         while (st.Step()) list.Add(ReadPage(st));
+        st.Reset();
+        return list;
+    }
+
+    /// <summary>Loads the non-deleted notebook → section → page hierarchy in one fast read for the unified tree.</summary>
+    public (List<NotebookInfo> Notebooks, List<SectionInfo> Sections, List<PageInfo> Pages) ListAllTreeData()
+    {
+        var notebooks = ListNotebooks();
+        var nbSet = new HashSet<long>(notebooks.Count);
+        foreach (var nb in notebooks) nbSet.Add(nb.Id);
+
+        var sections = new List<SectionInfo>();
+        var secSet = new HashSet<long>();
+        var secSt = _db.Prepare("SELECT id, notebook_id, group_id, name, color, sort, defaults FROM sections WHERE deleted IS NULL ORDER BY sort");
+        while (secSt.Step())
+        {
+            long nbId = secSt.GetInt64(1);
+            if (!nbSet.Contains(nbId)) continue;
+            long id = secSt.GetInt64(0);
+            secSet.Add(id);
+            sections.Add(new SectionInfo(id, nbId, secSt.IsNull(2) ? null : secSt.GetInt64(2), secSt.GetString(3) ?? "",
+                (uint)secSt.GetInt64(4), secSt.GetDouble(5), NibJson.DeserializePageDefaults(secSt.GetString(6))));
+        }
+        secSt.Reset();
+
+        var pages = new List<PageInfo>();
+        var pageSt = _db.Prepare($"SELECT {PageColumns} FROM pages WHERE deleted IS NULL ORDER BY sort");
+        while (pageSt.Step())
+        {
+            var p = ReadPage(pageSt);
+            if (secSet.Contains(p.SectionId)) pages.Add(p);
+        }
+        pageSt.Reset();
+
+        return (notebooks, sections, pages);
+    }
+
+    /// <summary>Lists all non-deleted pages joined with notebook and section metadata for the Ctrl+K Quick-Switch palette.</summary>
+    public List<PageSummary> ListAllPagesWithContext()
+    {
+        var list = new List<PageSummary>();
+        var st = _db.Prepare("""
+            SELECT p.id, p.section_id, s.notebook_id, n.name, n.color, s.name, s.color,
+                   p.title, p.level, p.favorite, p.modified, p.opened
+            FROM pages p
+            JOIN sections s ON s.id = p.section_id
+            JOIN notebooks n ON n.id = s.notebook_id
+            WHERE p.deleted IS NULL AND s.deleted IS NULL AND n.deleted IS NULL
+            ORDER BY n.sort, s.sort, p.sort
+            """);
+        while (st.Step())
+        {
+            list.Add(new PageSummary(
+                PageId: st.GetInt64(0),
+                SectionId: st.GetInt64(1),
+                NotebookId: st.GetInt64(2),
+                NotebookName: st.GetString(3) ?? "",
+                NotebookColor: (uint)st.GetInt64(4),
+                SectionName: st.GetString(5) ?? "",
+                SectionColor: (uint)st.GetInt64(6),
+                PageTitle: st.GetString(7) ?? "",
+                Level: st.GetInt32(8),
+                Favorite: st.GetInt64(9) != 0,
+                Modified: FromMs(st.GetInt64(10)),
+                Opened: st.IsNull(11) ? null : FromMs(st.GetInt64(11))));
+        }
         st.Reset();
         return list;
     }
@@ -377,8 +502,10 @@ public sealed class NoteStore : IDisposable
         st.Bind(1, pageId);
         while (st.Step())
         {
+            // Skip a damaged row rather than losing the page. Decode rejects damaged data as FormatException; anything else it
+            // might throw on unexpected bytes is treated the same way. The row stays in the database untouched.
             try { strokes.Add(InkCodec.Decode(st.GetInt64(0), st.GetInt64(1), st.GetBlob(2))); }
-            catch (FormatException) { /* skip a corrupt stroke rather than losing the page */ }
+            catch (Exception e) when (e is FormatException or OverflowException or ArgumentException or IndexOutOfRangeException) { }
         }
         st.Reset();
         var texts = new List<TextContainer>();
@@ -387,7 +514,7 @@ public sealed class NoteStore : IDisposable
         while (tt.Step())
         {
             try { texts.Add(TextCodec.Decode(tt.GetInt64(0), tt.GetInt64(1), tt.GetBlob(2))); }
-            catch (FormatException) { }
+            catch (Exception e) when (e is FormatException or OverflowException or ArgumentException or IndexOutOfRangeException) { }
         }
         tt.Reset();
         return Page.Load(info.Id, info.SectionId, info.Title, info.Layout, strokes, texts);
@@ -402,39 +529,62 @@ public sealed class NoteStore : IDisposable
             if (c.UpsertStrokes.Count > 0)
             {
                 var up = _db.Prepare("INSERT OR REPLACE INTO strokes(page_id, id, z, data) VALUES(?1,?2,?3,?4)");
-                foreach (var s in c.UpsertStrokes)
+                up.Bind(1, c.PageId);
+                try
                 {
-                    up.Bind(1, c.PageId).Bind(2, s.Id).Bind(3, s.Z).Bind(4, InkCodec.Encode(s));
-                    up.Run();
+                    foreach (var s in c.UpsertStrokes)
+                    {
+                        up.Bind(2, s.Id).Bind(3, s.Z).Bind(4, InkCodec.EncodeToSpan(s));
+                        up.RunKeepBindings();
+                    }
                 }
+                finally { up.Reset(); }
             }
             if (c.DeleteStrokes.Count > 0)
             {
                 var del = _db.Prepare("DELETE FROM strokes WHERE page_id=?1 AND id=?2");
-                foreach (var id in c.DeleteStrokes) { del.Bind(1, c.PageId).Bind(2, id); del.Run(); }
+                del.Bind(1, c.PageId);
+                try
+                {
+                    foreach (var id in c.DeleteStrokes) { del.Bind(2, id); del.RunKeepBindings(); }
+                }
+                finally { del.Reset(); }
             }
             if (c.UpsertTexts.Count > 0 || c.DeleteTexts.Count > 0)
             {
                 var upT = _db.Prepare("INSERT OR REPLACE INTO texts(page_id, id, z, data, plain) VALUES(?1,?2,?3,?4,?5)");
                 var clearTags = _db.Prepare("DELETE FROM tag_items WHERE page_id=?1 AND text_id=?2");
                 var addTag = _db.Prepare("INSERT OR REPLACE INTO tag_items(page_id, text_id, paragraph, tag_id, checked, snippet) VALUES(?1,?2,?3,?4,?5,?6)");
-                foreach (var t in c.UpsertTexts)
+                upT.Bind(1, c.PageId);
+                clearTags.Bind(1, c.PageId);
+                addTag.Bind(1, c.PageId);
+                try
                 {
-                    upT.Bind(1, c.PageId).Bind(2, t.Id).Bind(3, t.Z).Bind(4, TextCodec.Encode(t)).Bind(5, t.Text.PlainText);
-                    upT.Run();
-                    clearTags.Bind(1, c.PageId).Bind(2, t.Id); clearTags.Run();
-                    foreach (var (para, tag, isChecked, snippet) in TagOps.Extract(t))
+                    foreach (var t in c.UpsertTexts)
                     {
-                        addTag.Bind(1, c.PageId).Bind(2, t.Id).Bind(3, para).Bind(4, tag).Bind(5, isChecked).Bind(6, snippet);
-                        addTag.Run();
+                        upT.Bind(2, t.Id).Bind(3, t.Z).Bind(4, TextCodec.EncodeToSpan(t)).Bind(5, t.Text.PlainText);
+                        upT.RunKeepBindings();
+                        clearTags.Bind(2, t.Id); clearTags.RunKeepBindings();
+                        addTag.Bind(2, t.Id);
+                        foreach (var (para, tag, isChecked, snippet) in TagOps.Extract(t))
+                        {
+                            addTag.Bind(3, para).Bind(4, tag).Bind(5, isChecked).Bind(6, snippet);
+                            addTag.RunKeepBindings();
+                        }
                     }
+                    var delT = _db.Prepare("DELETE FROM texts WHERE page_id=?1 AND id=?2");
+                    delT.Bind(1, c.PageId);
+                    try
+                    {
+                        foreach (var id in c.DeleteTexts)
+                        {
+                            delT.Bind(2, id); delT.RunKeepBindings();
+                            clearTags.Bind(2, id); clearTags.RunKeepBindings();
+                        }
+                    }
+                    finally { delT.Reset(); }
                 }
-                var delT = _db.Prepare("DELETE FROM texts WHERE page_id=?1 AND id=?2");
-                foreach (var id in c.DeleteTexts)
-                {
-                    delT.Bind(1, c.PageId).Bind(2, id); delT.Run();
-                    clearTags.Bind(1, c.PageId).Bind(2, id); clearTags.Run();
-                }
+                finally { upT.Reset(); clearTags.Reset(); addTag.Reset(); }
             }
             if (c.Layout is not null)
                 _db.Prepare("UPDATE pages SET layout=?2 WHERE id=?1").Bind(1, c.PageId).Bind(2, NibJson.Serialize(c.Layout)).Run();

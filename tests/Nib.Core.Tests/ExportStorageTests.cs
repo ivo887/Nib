@@ -115,6 +115,30 @@ public class PdfTests
     }
 
     [Fact]
+    public void Form_xobject_dictionaries_are_well_formed()
+    {
+        // Regression: the knockout-group dictionary aliased the writer's header buffer and came out as
+        // "<< << pe /XObject ..." (strict readers reject it; qpdf flagged every form). Checked without external tools.
+        using var ms = new MemoryStream();
+        PdfExporter.Export(new[] { SamplePage(new PageLayout { Background = BackgroundSpec.Graph1mm }), SamplePage(new PageLayout { Mode = PageMode.Infinite }, 120) },
+            ms, new PdfExportOptions(), new BoxOutliner());
+        string pdf = System.Text.Encoding.Latin1.GetString(ms.ToArray());
+        int forms = 0;
+        for (int i = pdf.IndexOf(" 0 obj\n", StringComparison.Ordinal); i >= 0; i = pdf.IndexOf(" 0 obj\n", i + 1, StringComparison.Ordinal))
+        {
+            int start = i + " 0 obj\n".Length;
+            string head = pdf.Substring(start, Math.Min(64, pdf.Length - start));
+            Assert.False(head.StartsWith("<< <<", StringComparison.Ordinal), $"malformed dictionary: {head}");
+            if (head.Contains("/Subtype /Form", StringComparison.Ordinal))
+            {
+                forms++;
+                Assert.StartsWith("<< /Type /XObject /Subtype /Form /BBox [", head);
+            }
+        }
+        Assert.True(forms > 0, "sample pages should produce knockout groups");
+    }
+
+    [Fact]
     public void Exported_pdf_is_parsed_by_qpdf_when_available()
     {
         // Optional external validation (runs in CI images that have qpdf installed).
@@ -125,7 +149,9 @@ public class PdfTests
             PdfExporter.Export(new[] { SamplePage(new PageLayout { Background = BackgroundSpec.Graph1mm }), SamplePage(new PageLayout { Mode = PageMode.Infinite }, 120) }, f, new PdfExportOptions(), new BoxOutliner());
         var psi = new System.Diagnostics.ProcessStartInfo(qpdf, $"--check \"{path}\"") { RedirectStandardOutput = true, RedirectStandardError = true };
         using var p = System.Diagnostics.Process.Start(psi)!;
-        string output = p.StandardOutput.ReadToEnd() + p.StandardError.ReadToEnd();
+        // Drain stderr concurrently: reading stdout to the end first deadlocked once qpdf filled the stderr pipe with warnings.
+        var stderr = p.StandardError.ReadToEndAsync();
+        string output = p.StandardOutput.ReadToEnd() + stderr.GetAwaiter().GetResult();
         p.WaitForExit();
         File.Delete(path);
         Assert.True(p.ExitCode == 0, output);

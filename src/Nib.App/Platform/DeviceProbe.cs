@@ -29,7 +29,18 @@ internal static unsafe class DeviceProbe
             Win32.RefreshRate(hwnd),
             w, h,
             IsSlateMode(),
-            onBattery, saver);
+            onBattery, saver,
+            ProbeCpuName());
+    }
+
+    private static string ProbeCpuName()
+    {
+        try
+        {
+            using var key = Registry.LocalMachine.OpenSubKey(@"HARDWARE\DESCRIPTION\System\CentralProcessor\0");
+            return (key?.GetValue("ProcessorNameString") as string)?.Trim() ?? "";
+        }
+        catch (Exception) { return ""; }
     }
 
     // ------------------------------------------------------------------ model
@@ -105,7 +116,9 @@ internal static unsafe class DeviceProbe
                         string product = new string(pd[i].productString);
                         int nul = product.IndexOf('\0');
                         if (nul >= 0) product = product[..nul];
-                        return PenCapabilities.FromHidUsages(product, Usages(pd[i].device));
+                        var usages = Usages(pd[i].device);
+                        PenTiltReader.ConfigureHidUsages(usages);
+                        return PenCapabilities.FromHidUsages(product, usages);
                     }
                 }
             }
@@ -208,6 +221,12 @@ internal static unsafe class DeviceProbe
     }
 
     [DllImport("kernel32.dll")] private static extern bool GetSystemPowerStatus(out SYSTEM_POWER_STATUS status);
+
+    /// <summary>Windows Energy Saver (battery saver) is on: the user asked the system to save power.</summary>
+    public static bool EnergySaverOn() => Power().Saver;
+
+    /// <summary>Reads current AC/battery and Windows Energy Saver status.</summary>
+    public static (bool OnBattery, bool Saver) ReadPowerState() => Power();
 
     private static (bool OnBattery, bool Saver) Power()
     {

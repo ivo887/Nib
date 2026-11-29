@@ -53,11 +53,13 @@ public sealed class PdfExportOptions
 /// </summary>
 public static class PdfExporter
 {
+    [ThreadStatic] private static StrokeGeometryBuilder? t_builder;
+
     public static int Export(IReadOnlyList<ExportPage> pages, Stream output, PdfExportOptions options,
         ITextOutliner? text = null, IProgress<double>? progress = null, CancellationToken ct = default)
     {
         using var doc = new PdfDocumentBuilder(output, options.Title);
-        var builder = new StrokeGeometryBuilder();
+        var builder = t_builder ??= new StrokeGeometryBuilder();
         for (int pi = 0; pi < pages.Count; pi++)
         {
             ct.ThrowIfCancellationRequested();
@@ -87,7 +89,7 @@ public static class PdfExporter
     internal static void PaintContent(ExportPage page, RectF region, PdfPageCanvas canvas, StrokeGeometryBuilder builder, ITextOutliner? text)
     {
         foreach (var s in page.Strokes)
-            if (s.Kind.IsBackgroundInk() && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
+            if (s.IsBackground && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
         if (text is not null)
         {
             var target = new PdfVectorTarget(canvas);
@@ -95,20 +97,12 @@ public static class PdfExporter
                 if (t.Bounds.Intersects(region)) text.Outline(t, target);
         }
         foreach (var s in page.Strokes)
-            if (!s.Kind.IsBackgroundInk() && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
+            if (!s.IsBackground && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
     }
 
     private static void DrawStroke(Stroke s, PdfPageCanvas canvas, StrokeGeometryBuilder builder)
     {
         if (!s.Kind.IsMultiplyInk())
-        {
-            builder.Build(s, canvas);
-            return;
-        }
-        // Count runs first: a single-run translucent stroke needs no knockout group.
-        var counter = new RunCounter();
-        builder.Build(s, counter);
-        if (counter.Runs <= 1)
         {
             builder.Build(s, canvas);
             return;
@@ -128,7 +122,7 @@ public static class PdfExporter
         if (layout.Mode == PageMode.Fixed)
         {
             int count = Math.Max(1, layout.SheetCount);
-            if (options.TrimEmptyTrailingSheets)
+            if (options.TrimEmptyTrailingSheets && layout.SheetHeight > 0f)
             {
                 float bottom = 0;
                 foreach (var s in page.Strokes) bottom = MathF.Max(bottom, s.Bounds.Bottom);
@@ -143,7 +137,8 @@ public static class PdfExporter
         // Infinite canvas: fit content width to paper width (never enlarge), then break vertically.
         var paperW = PageUnits.FromMillimeters(options.InfinitePaper.WidthMm);
         var paperH = PageUnits.FromMillimeters(options.InfinitePaper.HeightMm);
-        float m = options.InfiniteMargin;
+        float maxMargin = MathF.Min(paperW, paperH) * 0.4f;
+        float m = float.IsFinite(options.InfiniteMargin) ? Math.Clamp(options.InfiniteMargin, 0f, maxMargin) : MathF.Min(48f, maxMargin);
         var content = RectF.Empty;
         foreach (var s in page.Strokes) content = content.Union(s.Bounds);
         foreach (var t in page.Texts) content = content.Union(t.Bounds);
@@ -169,17 +164,6 @@ public static class PdfExporter
             sheets.Add(new Sheet(region, scale, pw, ph, m / scale));
         }
         return sheets;
-    }
-
-    private sealed class RunCounter : IStrokeRunSink, IPathSink
-    {
-        public int Runs;
-        public IPathSink BeginRun(in StrokeRun run) { Runs++; return this; }
-        public void EndRun() { }
-        public void BeginFigure(float x, float y) { }
-        public void LineTo(float x, float y) { }
-        public void EndFigure() { }
-        public void AddCircle(float cx, float cy, float r) { }
     }
 
     private sealed class PdfVectorTarget : IVectorTarget
@@ -208,29 +192,74 @@ public static class PageBreaker
     {
         var breaks = new List<float> { top };
         if (sheetHeight <= 1) return breaks;
+        int itemCount = items.Count;
+        var sorted = new (float Top, float Bottom)[itemCount];
+        for (int i = 0; i < itemCount; i++) sorted[i] = items[i];
+        Array.Sort(sorted, static (a, b) => a.Top.CompareTo(b.Top));
+
         float y = top;
         var candidates = new List<float>();
+        var starts = new List<float>();
+        var ends = new List<float>();
+        var activeTall = new List<(float Top, float Bottom)>();
+        int nextIdx = 0;
         int guard = 0;
         while (y + sheetHeight < bottom && guard++ < 10_000)
         {
             float target = y + sheetHeight;
             float min = y + sheetHeight * 0.75f;
             candidates.Clear();
+            starts.Clear();
+            ends.Clear();
             candidates.Add(target);
-            foreach (var (t, b) in items)
+
+            // Process active items carried forward whose Bottom exceeded previous sheet's target (always Top < min <= target).
+            int write = 0;
+            for (int i = 0; i < activeTall.Count; i++)
             {
+                var item = activeTall[i];
+                float t = item.Top, b = item.Bottom;
                 if (b >= min && b <= target) candidates.Add(MathF.Min(b + 0.5f, target));
                 if (t >= min && t <= target) candidates.Add(MathF.Max(t - 0.5f, min));
+                if (t < target && b > min)
+                {
+                    starts.Add(t);
+                    ends.Add(b);
+                }
+                if (b > target) activeTall[write++] = item;
             }
+            if (write < activeTall.Count) activeTall.RemoveRange(write, activeTall.Count - write);
+
+            // Advance sweep pointer through sorted items starting on or before this sheet's target.
+            while (nextIdx < itemCount && sorted[nextIdx].Top <= target)
+            {
+                var item = sorted[nextIdx++];
+                float t = item.Top, b = item.Bottom;
+                if (b >= min && b <= target) candidates.Add(MathF.Min(b + 0.5f, target));
+                if (t >= min && t <= target) candidates.Add(MathF.Max(t - 0.5f, min));
+                if (t < target && b > min)
+                {
+                    starts.Add(t);
+                    ends.Add(b);
+                }
+                if (b > target) activeTall.Add(item);
+            }
+
+            starts.Sort();
+            ends.Sort();
+            candidates.Sort();
+
             float best = target;
             int bestCross = int.MaxValue;
-            foreach (float c in candidates)
+            int active = 0, si = 0, ei = 0;
+            for (int i = 0; i < candidates.Count; i++)
             {
-                int cross = 0;
-                foreach (var (t, b) in items) if (t < c && b > c) cross++;
-                if (cross < bestCross || (cross == bestCross && c > best))
+                float c = candidates[i];
+                while (si < starts.Count && starts[si] < c) { active++; si++; }
+                while (ei < ends.Count && ends[ei] <= c) { active--; ei++; }
+                if (active < bestCross || (active == bestCross && c > best))
                 {
-                    bestCross = cross;
+                    bestCross = active;
                     best = c;
                 }
             }

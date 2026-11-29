@@ -4,67 +4,6 @@ using Xunit;
 
 namespace Nib.Core.Tests;
 
-public class PaneLayoutTests
-{
-    [Theory]
-    [InlineData(1920, 1080, RailMode.Expanded, PagePaneMode.Inline)]
-    [InlineData(1440, 900, RailMode.Expanded, PagePaneMode.Inline)]
-    [InlineData(1100, 800, RailMode.Compact, PagePaneMode.Inline)]
-    [InlineData(900, 700, RailMode.Compact, PagePaneMode.Overlay)]
-    [InlineData(700, 500, RailMode.Hidden, PagePaneMode.Overlay)]
-    [InlineData(420, 800, RailMode.Hidden, PagePaneMode.Overlay)]
-    public void NarrowerWindowsGiveUpPanesInOrder(double w, double h, RailMode rail, PagePaneMode pages)
-    {
-        var l = PaneLayoutRules.Decide(w, h, DockSide.Top);
-        Assert.Equal(rail, l.Rail);
-        Assert.Equal(pages, l.Pages);
-    }
-
-    [Theory]
-    [InlineData(2560)] [InlineData(1920)] [InlineData(1366)] [InlineData(1100)] [InlineData(980)] [InlineData(800)] [InlineData(600)] [InlineData(400)]
-    public void ThePageAlwaysKeepsItsWidthWhenPanesAreInline(double w)
-    {
-        var l = PaneLayoutRules.Decide(w, 900, DockSide.Top);
-        if (l.Pages == PagePaneMode.Inline) Assert.True(l.PageWidthLeft >= PaneLayoutRules.MinPageWidth, $"{w}: {l.PageWidthLeft}");
-        Assert.Equal(w - l.RailWidth - (l.Pages == PagePaneMode.Inline ? l.PageWidth : 0), l.PageWidthLeft, 3);
-    }
-
-    [Fact]
-    public void PortraitTabletsKeepThePageListAsADrawer()
-    {
-        // 1000 DIPs wide but taller than wide: not enough room for a second column.
-        Assert.Equal(PagePaneMode.Overlay, PaneLayoutRules.Decide(1000, 1400, DockSide.Top).Pages);
-        Assert.Equal(PagePaneMode.Inline, PaneLayoutRules.Decide(1000, 700, DockSide.Top).Pages);
-    }
-
-    [Fact]
-    public void UserPreferencesShrinkButNeverForceTooMuch()
-    {
-        Assert.Equal(RailMode.Compact, PaneLayoutRules.Decide(1920, 1080, DockSide.Top, railWantsCompact: true).Rail);
-        Assert.Equal(PagePaneMode.Overlay, PaneLayoutRules.Decide(1920, 1080, DockSide.Top, pagesHidden: true).Pages);
-        // A narrow window stays Hidden/Overlay whatever was preferred; "compact" is not forced on it.
-        Assert.Equal(RailMode.Hidden, PaneLayoutRules.Decide(500, 800, DockSide.Top, railWantsCompact: true).Rail);
-    }
-
-    [Fact]
-    public void TabsAndToolbarGoCompactOnNarrowOrShortWindows()
-    {
-        Assert.False(PaneLayoutRules.Decide(900, 700, DockSide.Top).CompactTabs);
-        Assert.True(PaneLayoutRules.Decide(650, 700, DockSide.Top).CompactTabs);
-        Assert.True(PaneLayoutRules.Decide(500, 800, DockSide.Top).CompactToolbar);
-        Assert.False(PaneLayoutRules.Decide(1200, 500, DockSide.Top).CompactToolbar);   // wide: a top toolbar fits
-        Assert.True(PaneLayoutRules.Decide(1200, 500, DockSide.Left).CompactToolbar);   // short: a side toolbar does not
-    }
-
-    [Fact]
-    public void ZeroOrNegativeSizesDoNotThrow()
-    {
-        var l = PaneLayoutRules.Decide(0, 0, DockSide.Top);
-        Assert.Equal(RailMode.Hidden, l.Rail);
-        Assert.Equal(PagePaneMode.Overlay, l.Pages);
-    }
-}
-
 public class WorkAreaFollowTests
 {
     private static readonly RectI Monitor = new(0, 0, 2560, 1440);

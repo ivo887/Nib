@@ -1,4 +1,5 @@
 using System;
+using System.Diagnostics;
 using Microsoft.UI.Dispatching;
 using Microsoft.UI.Xaml;
 using DispatcherQueue = Microsoft.UI.Dispatching.DispatcherQueue;
@@ -24,6 +25,7 @@ internal sealed class TextEditorOverlay
     private readonly Canvas _host;
     private readonly InkEngine _engine;
     private readonly DispatcherQueueTimer _draftTimer;
+    private readonly CompositeTransform _transform = new();
     private RichEditBox? _box;
     private TextContainer? _container;
     private RichText _model = RichText.Empty;
@@ -31,6 +33,7 @@ internal sealed class TextEditorOverlay
 
     public bool IsEditing => _box is not null;
     public bool DarkPages { get; set; }
+    public event Action? EditingEnded;
 
     public TextEditorOverlay(Canvas host, InkEngine engine, DispatcherQueue ui)
     {
@@ -55,6 +58,8 @@ internal sealed class TextEditorOverlay
             BorderThickness = new Thickness(0),
             TextWrapping = TextWrapping.Wrap,
             IsSpellCheckEnabled = true,
+            RequestedTheme = ElementTheme.Light,
+            Foreground = new SolidColorBrush(Colors2D.From(TextStyle.Default.Color)),
             FontFamily = new FontFamily(TextVisual.DefaultFont),
             FontSize = TextStyle.Default.SizeUnits,
             RenderTransformOrigin = new Windows.Foundation.Point(0, 0),
@@ -70,14 +75,15 @@ internal sealed class TextEditorOverlay
         box.Resources["TextControlThemePadding"] = new Thickness(0);
         AutomationProperties_SetName(box, "Note text");
 
-        box.TextChanged += (_, _) => { _draftTimer.Stop(); _draftTimer.Start(); };
-        box.LostFocus += (_, _) => Commit();
-        box.PreviewKeyDown += OnPreviewKeyDown;
-
         _box = box;
+        box.RenderTransform = _transform;
+        _lastDraftTicks = Stopwatch.GetTimestamp();
         _host.Children.Add(box);
         UpdateView(view);
         RichTextBridge.Load(box, container.Text, caretParagraph);
+        box.TextChanged += (_, _) => OnTextChanged();
+        box.LostFocus += (_, _) => Commit();
+        box.PreviewKeyDown += OnPreviewKeyDown;
         box.Focus(FocusState.Programmatic);
     }
 
@@ -87,13 +93,10 @@ internal sealed class TextEditorOverlay
     public void UpdateView(ViewState v)
     {
         if (_box is null || _container is null) return;
-        _box.RenderTransform = new CompositeTransform
-        {
-            ScaleX = v.Zoom,
-            ScaleY = v.Zoom,
-            TranslateX = _container.X * v.Zoom + v.OffsetX,
-            TranslateY = _container.Y * v.Zoom + v.OffsetY,
-        };
+        _transform.ScaleX = v.Zoom;
+        _transform.ScaleY = v.Zoom;
+        _transform.TranslateX = _container.X * v.Zoom + v.OffsetX;
+        _transform.TranslateY = _container.Y * v.Zoom + v.OffsetY;
     }
 
     private void OnPreviewKeyDown(object sender, KeyRoutedEventArgs e)
@@ -122,6 +125,7 @@ internal sealed class TextEditorOverlay
     {
         if (_box is null) return;
         _model = RichTextBridge.Read(_box, _model);
+        if (_model.Paragraphs.Length == 0) return;
         int para = Math.Clamp(RichTextBridge.CaretParagraph(_box), 0, _model.Paragraphs.Length - 1);
         var p = _model.Paragraphs[para];
         _model = _model.ReplaceParagraph(para, p.WithTag(tagId, !p.TagIds.Contains(tagId)));
@@ -132,6 +136,7 @@ internal sealed class TextEditorOverlay
     {
         if (_box is null) return;
         _model = RichTextBridge.Read(_box, _model);
+        if (_model.Paragraphs.Length == 0) return;
         int para = Math.Clamp(RichTextBridge.CaretParagraph(_box), 0, _model.Paragraphs.Length - 1);
         var p = _model.Paragraphs[para];
         _model = _model.ReplaceParagraph(para, p with { TagIds = p.TagIds.Clear(), Checked = false });
@@ -144,6 +149,7 @@ internal sealed class TextEditorOverlay
         if (_box is null) return;
         var doc = _box.Document;
         var range = doc.Selection;
+        int savedStart = range.StartPosition, savedEnd = range.EndPosition;
         range.Expand(Microsoft.UI.Text.TextRangeUnit.Paragraph);
         range.ParagraphFormat.ListType = kind switch
         {
@@ -154,12 +160,28 @@ internal sealed class TextEditorOverlay
         bool heading = kind is ParagraphKind.Heading1 or ParagraphKind.Heading2 or ParagraphKind.Heading3;
         range.CharacterFormat.Bold = heading ? Microsoft.UI.Text.FormatEffect.On : Microsoft.UI.Text.FormatEffect.Off;
         range.CharacterFormat.Size = RichTextBridge.HeadingPt(kind);
+        range.SetRange(savedStart, savedEnd);
         PushDraft();
+    }
+
+    private static readonly TimeSpan MaxDraftDelay = TimeSpan.FromSeconds(2);
+    private long _lastDraftTicks;
+
+    /// <summary>
+    /// The draft goes to the page 150 ms after typing pauses, and at least every <see cref="MaxDraftDelay"/> while it does not:
+    /// the engine keeps it on the page and autosave writes it from there.
+    /// </summary>
+    private void OnTextChanged()
+    {
+        if (Stopwatch.GetElapsedTime(_lastDraftTicks) >= MaxDraftDelay) { PushDraft(); return; }
+        _draftTimer.Stop();
+        _draftTimer.Start();
     }
 
     private void PushDraft()
     {
         if (_box is null || _container is null) return;
+        _lastDraftTicks = Stopwatch.GetTimestamp();
         _model = RichTextBridge.Read(_box, _model);
         _engine.UpdateTextDraft(_container.Id, _model);
     }
@@ -184,10 +206,12 @@ internal sealed class TextEditorOverlay
     /// <summary>Closes without committing (the engine already ended the edit).</summary>
     public void Close()
     {
+        _draftTimer.Stop();
         if (_box is null) return;
         var box = _box;
         _box = null;
         _container = null;
         _host.Children.Remove(box);
+        EditingEnded?.Invoke();
     }
 }

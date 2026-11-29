@@ -15,6 +15,7 @@ that the tuning works.
 | GPU | Intel Arc 140V (Xe2) | D3D11 device with frame latency 1. The page swap chain is now **opaque**, so Windows can skip blending it and, where the GPU supports it, scan it out from a hardware overlay plane. |
 | Display | 14" 16:10 OLED touch screen: **WUXGA 1920×1200 at 60 Hz** or **2.8K 2880×1800 at 120 Hz**, depending on the configuration | **Automatic stroke prediction** from the live refresh rate: 15 ms at 60 Hz, 9 ms at 120 Hz. It is re-read at every pen-down, so it follows Dynamic refresh rate. **High refresh on hover:** when the pen comes near, Nib asks Windows for the panel's high refresh rate (`DCompositionBoostCompositorClock`), so the first stroke is already drawn at 120 Hz. **Pure black dark pages:** OLED pixels are switched off on dark pages. |
 | Pen | Lenovo Yoga Pen or Lenovo Digital Pen: Microsoft Pen Protocol 2.0, 4096 pressure levels (the Yoga Pen also reports tilt), two side buttons, no tail eraser | Nib reads the pen's **HID descriptor** at startup, so it knows the exact pressure resolution, whether tilt is reported, and which buttons exist, without guessing from samples. If the pen has an eraser button, the barrel button defaults to **lasso** (eraser on one button, lasso on the other). Windows' own pen ripples and press-and-hold ring are turned off for Nib's window; Nib shows its own nib-shaped hover cursor instead. |
+| Touchpad | I²C Precision Touchpad | Two-finger scroll and pinch over the page are run by **Windows itself** in an `InteractionTracker` (`Platform\TouchpadGestureBridge.cs`), as in Edge, then applied 1:1 once per display refresh. The page's own input source takes only pen and touch (a touchpad is a mouse-kind pointer, and with mouse on that source Windows turned the pan into a laggy stream of wheel messages, with beeps). Mouse input reaches the page through XAML instead. While the fingers move, the ink thread stays on the performance cores, and the scrollbars and minimap update when the gesture ends. |
 | Form factor | 360° convertible | **Tablet posture** (keyboard folded back) switches the toolbar to 48-pixel touch-sized buttons. Laptop posture returns it to 40 pixels. The touch keyboard and rotation were already handled. |
 
 You can see what Nib detected in **Settings → This device**. The debug overlay (Ctrl+Alt+Shift+F12)
@@ -46,7 +47,9 @@ off.
    pick a fixed 120 Hz.
 2. **Power mode** (Settings → System → Power & battery). *Best performance* when plugged in gives the
    most headroom. On battery, Nib stays smooth in *Best power efficiency* too, because it opts its ink
-   thread out of power throttling.
+   thread out of power throttling. With **Energy Saver** on, Nib no longer requests 120 Hz or pins the
+   ink thread to the P-cores while you write; prediction follows whatever refresh rate Windows chooses,
+   so ink still meets the target (14 ms estimate at 60 Hz, §2).
 3. **Pen buttons.** Leave the side buttons on their Windows defaults (right-click / eraser). If a Lenovo
    pen utility remaps them to keyboard shortcuts, Nib no longer sees them as pen buttons.
 4. **Ink offset.** If ink appears a little beside the nib at the screen edges, calibrate the pen in
@@ -90,8 +93,9 @@ Run the perf gate with the tuned build, once plugged in and once on battery save
 - [ ] Dark theme: pages are pure black, ink is light, and colored ink keeps its hue. Exports keep the
   real colors.
 - [ ] On battery saver, write for 10 minutes. The input→present p95 stays within target, and the
-  battery drain is close to the drain with **Performance while writing** off (Settings → Pen & touch).
-  If it isn't, turn that setting off and report what you see.
+  battery drain is close to the drain with **Performance while writing** off (Settings → Pen & touch):
+  the overlay should show *performance mode paused (energy saver)* while hovering. If the drain differs,
+  report what you see.
 - [ ] Camera measurement (`TEST-CHECKLIST.md` §2) on your panel, compared with OneNote on the same
   device.
 

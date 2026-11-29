@@ -12,6 +12,8 @@ internal readonly record struct TileKey(long PageId, int ZoomKey, int X, int Y);
 internal sealed class TileEntry
 {
     public required CanvasRenderTarget Target;
+    public required float Ppu;
+    public required float PageSize;
     public long LastUsedFrame;
     /// <summary>Content is stale and must be re-rasterized before it is shown again.</summary>
     public bool Dirty;
@@ -31,9 +33,12 @@ internal sealed class TileCache : IDisposable
     private readonly Dictionary<TileKey, TileEntry> _tiles = new();
     private readonly Stack<CanvasRenderTarget> _pool = new();
     private readonly List<TileKey> _scratch = new();
+    private readonly List<(TileKey Key, long Frame)> _evictScratch = new();
     private CanvasDevice _device;
 
     public int Budget { get; set; } = 96;
+    public int PoolCap { get; set; } = 48;
+    public int TrimAgeFrames { get; set; } = 30;
     public int Count => _tiles.Count;
     public long Frame { get; set; }
 
@@ -51,9 +56,11 @@ internal sealed class TileCache : IDisposable
 
     public TileEntry Add(TileKey key)
     {
+        if (_tiles.ContainsKey(key)) Release(key);
         if (_tiles.Count >= Budget) EvictOldest(Math.Max(1, _tiles.Count - Budget + 1));
         var rt = _pool.Count > 0 ? _pool.Pop() : new CanvasRenderTarget(_device, TileMath.TileSize, TileMath.TileSize, 96f);
-        var e = new TileEntry { Target = rt, LastUsedFrame = Frame };
+        float ppu = TileMath.PixelsPerUnit(key.ZoomKey);
+        var e = new TileEntry { Target = rt, Ppu = ppu, PageSize = TileMath.TileSize / ppu, LastUsedFrame = Frame };
         _tiles[key] = e;
         return e;
     }
@@ -61,12 +68,22 @@ internal sealed class TileCache : IDisposable
     /// <summary>Marks tiles touching <paramref name="pageRect"/> on a page stale (all zoom levels).</summary>
     public void Invalidate(long pageId, RectF pageRect)
     {
-        if (pageRect.IsEmpty) return;
+        if (_tiles.Count == 0 || pageRect.IsEmpty) return;
         foreach (var (key, entry) in _tiles)
         {
             if (key.PageId != pageId || (entry.Dirty && entry.DirtyRect is null)) continue;
-            var tr = TileMath.TileRect(key.X, key.Y, TileMath.PixelsPerUnit(key.ZoomKey));
-            if (!tr.Intersects(pageRect)) continue;
+            float size = entry.PageSize;
+            float left = key.X * size, top = key.Y * size;
+            if (left > pageRect.Right || top > pageRect.Bottom || left + size < pageRect.Left || top + size < pageRect.Top) continue;
+            var tr = new RectF(left, top, left + size, top + size);
+            if (entry.PendingAdds is { Count: > 0 })
+            {
+                // Pending strokes could lie outside pageRect; repaint the full tile so none are dropped.
+                entry.DirtyRect = null;
+                entry.PendingAdds = null;
+                entry.Dirty = true;
+                continue;
+            }
             var part = pageRect.Intersect(tr);
             entry.DirtyRect = entry.Dirty && entry.DirtyRect is { } old ? old.Union(part) : part;
             entry.Dirty = true;
@@ -76,11 +93,14 @@ internal sealed class TileCache : IDisposable
     /// <summary>Queues a newly added stroke onto the tiles it touches (no re-rasterization needed).</summary>
     public void AppendStroke(long pageId, Stroke s)
     {
+        if (_tiles.Count == 0) return;
         var b = s.Bounds;
         foreach (var (key, entry) in _tiles)
         {
             if (key.PageId != pageId || (entry.Dirty && entry.DirtyRect is null)) continue;
-            if (!TileMath.TileRect(key.X, key.Y, TileMath.PixelsPerUnit(key.ZoomKey)).Intersects(b)) continue;
+            float size = entry.PageSize;
+            float left = key.X * size, top = key.Y * size;
+            if (left > b.Right || top > b.Bottom || left + size < b.Left || top + size < b.Top) continue;
             if (entry.Dirty) { entry.DirtyRect = null; continue; } // a partial patch plus a new stroke: repaint the tile fully
             (entry.PendingAdds ??= new List<Stroke>(4)).Add(s);
             if (entry.PendingAdds.Count > 64) { entry.Dirty = true; entry.DirtyRect = null; entry.PendingAdds = null; }
@@ -98,28 +118,51 @@ internal sealed class TileCache : IDisposable
     public void TrimZoomLevels(long pageId, int keepKey, int keepCoarseKey)
     {
         _scratch.Clear();
+        int age = TrimAgeFrames;
         foreach (var (key, e) in _tiles)
-            if (key.PageId == pageId && key.ZoomKey != keepKey && key.ZoomKey != keepCoarseKey && Frame - e.LastUsedFrame > 30)
+            if (key.PageId == pageId && key.ZoomKey != keepKey && key.ZoomKey != keepCoarseKey && Frame - e.LastUsedFrame > age)
                 _scratch.Add(key);
         foreach (var k in _scratch) Release(k);
     }
 
+    /// <summary>Enforces current <see cref="Budget"/> and <see cref="PoolCap"/> immediately (called on performance-mode switch).</summary>
+    public void TrimToBudget()
+    {
+        if (_tiles.Count > Budget) EvictOldest(_tiles.Count - Budget);
+        while (_pool.Count > PoolCap) _pool.Pop().Dispose();
+    }
+
+    /// <summary>Releases all idle pooled render targets (e.g. when the window is minimized).</summary>
+    public void TrimPool()
+    {
+        while (_pool.Count > 0) _pool.Pop().Dispose();
+    }
+
     private void EvictOldest(int count)
     {
-        for (int n = 0; n < count && _tiles.Count > 0; n++)
+        if (count <= 0 || _tiles.Count == 0) return;
+        if (count == 1)
         {
             TileKey oldest = default;
             long best = long.MaxValue;
             foreach (var (k, e) in _tiles)
                 if (e.LastUsedFrame < best) { best = e.LastUsedFrame; oldest = k; }
             Release(oldest);
+            return;
         }
+        _evictScratch.Clear();
+        _evictScratch.EnsureCapacity(_tiles.Count);
+        foreach (var (k, e) in _tiles) _evictScratch.Add((k, e.LastUsedFrame));
+        _evictScratch.Sort(static (a, b) => a.Frame.CompareTo(b.Frame));
+        int limit = Math.Min(count, _evictScratch.Count);
+        for (int i = 0; i < limit; i++) Release(_evictScratch[i].Key);
+        _evictScratch.Clear();
     }
 
     private void Release(TileKey key)
     {
         if (!_tiles.Remove(key, out var e)) return;
-        if (_pool.Count < 16) _pool.Push(e.Target); else e.Target.Dispose();
+        if (_pool.Count < PoolCap) _pool.Push(e.Target); else e.Target.Dispose();
     }
 
     public void Clear()

@@ -12,16 +12,22 @@ public interface IUndoCommand
     void Undo(Page page);
 }
 
-/// <summary>Unlimited per-page undo/redo with grouping (an eraser drag is one step).</summary>
+/// <summary>Per-page undo/redo with grouping (an eraser drag is one step), up to <see cref="Limit"/> steps.</summary>
 public sealed class UndoStack
 {
+    /// <summary>Default number of undo steps kept per page: far more than anyone steps back, but bounded memory in long sessions.</summary>
+    public const int DefaultLimit = 1000;
+
     private readonly List<IUndoCommand> _undo = new();
     private readonly List<IUndoCommand> _redo = new();
     private CompositeCommand? _group;
     private int _groupDepth;
 
-    public bool CanUndo => _undo.Count > 0;
-    public bool CanRedo => _redo.Count > 0;
+    /// <summary>Most undo steps kept; the oldest are dropped beyond it (each step holds the strokes it removed and added).</summary>
+    public int Limit { get; set; } = DefaultLimit;
+
+    public bool CanUndo => _groupDepth == 0 && _undo.Count > 0;
+    public bool CanRedo => _groupDepth == 0 && _redo.Count > 0;
     public int UndoCount => _undo.Count;
     public string? NextUndoName => _undo.Count > 0 ? _undo[^1].Name : null;
 
@@ -32,8 +38,15 @@ public sealed class UndoStack
     {
         if (_group is not null) { _group.Add(cmd); return; }
         _undo.Add(cmd);
+        TrimOldest();
         _redo.Clear();
         Changed?.Invoke();
+    }
+
+    private void TrimOldest()
+    {
+        int excess = _undo.Count - Math.Max(1, Limit);
+        if (excess > 0) _undo.RemoveRange(0, excess);
     }
 
     public void BeginGroup(string name)
@@ -47,7 +60,7 @@ public sealed class UndoStack
         if (--_groupDepth > 0) return;
         var g = _group!;
         _group = null;
-        if (g.Count > 0) Push(g.Count == 1 ? g.Single : g);
+        if (g.Count > 0) Push(g.Count == 1 && g.Single.Name == g.Name ? g.Single : g);
     }
 
     public bool Undo(Page page)
@@ -68,6 +81,7 @@ public sealed class UndoStack
         _redo.RemoveAt(_redo.Count - 1);
         cmd.Do(page);
         _undo.Add(cmd);
+        TrimOldest();
         Changed?.Invoke();
         return true;
     }

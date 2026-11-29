@@ -101,6 +101,7 @@ public sealed class SqliteException : Exception
 public sealed unsafe class SqliteDb : IDisposable
 {
     private IntPtr _db;
+    private int _txDepth;
     private readonly Dictionary<string, SqliteStatement> _cache = new();
 
     public SqliteDb(string path, bool readOnly = false)
@@ -123,8 +124,14 @@ public sealed unsafe class SqliteDb : IDisposable
 
     internal IntPtr Handle => _db;
 
+    private void ThrowIfDisposed()
+    {
+        if (_db == IntPtr.Zero) throw new ObjectDisposedException(nameof(SqliteDb));
+    }
+
     public void Execute(string sql)
     {
+        ThrowIfDisposed();
         var bytes = Utf8Z(sql);
         fixed (byte* p = bytes)
         {
@@ -138,9 +145,25 @@ public sealed unsafe class SqliteDb : IDisposable
         }
     }
 
+    internal void Execute(ReadOnlySpan<byte> utf8NullTerminated)
+    {
+        ThrowIfDisposed();
+        fixed (byte* p = utf8NullTerminated)
+        {
+            int rc = SqliteNative.exec(_db, p, IntPtr.Zero, IntPtr.Zero, out var err);
+            if (rc != SqliteNative.SQLITE_OK)
+            {
+                string msg = err != IntPtr.Zero ? Marshal.PtrToStringUTF8(err) ?? "" : ErrorMessage();
+                if (err != IntPtr.Zero) SqliteNative.free(err);
+                throw new SqliteException(rc, msg);
+            }
+        }
+    }
+
     /// <summary>Returns a cached, reset statement for the SQL.</summary>
     public SqliteStatement Prepare(string sql)
     {
+        ThrowIfDisposed();
         if (_cache.TryGetValue(sql, out var st))
         {
             st.Reset();
@@ -161,30 +184,63 @@ public sealed unsafe class SqliteDb : IDisposable
     public long ScalarInt64(string sql)
     {
         var st = Prepare(sql);
-        long v = st.Step() ? st.GetInt64(0) : 0;
-        // Always reset: an un-reset statement keeps its read transaction (and its old WAL snapshot) open.
-        st.Reset();
-        return v;
+        try { return st.Step() ? st.GetInt64(0) : 0; }
+        finally { st.Reset(); }
     }
 
-    public int Changes => SqliteNative.changes(_db);
+    public int Changes
+    {
+        get
+        {
+            ThrowIfDisposed();
+            return SqliteNative.changes(_db);
+        }
+    }
 
     public void InTransaction(Action body)
     {
-        Execute("BEGIN IMMEDIATE");
+        ThrowIfDisposed();
+        if (_txDepth == 0)
+        {
+            Execute("BEGIN IMMEDIATE\0"u8);
+            _txDepth = 1;
+            try
+            {
+                body();
+                Execute("COMMIT\0"u8);
+            }
+            catch
+            {
+                try { Execute("ROLLBACK\0"u8); } catch { /* keep original exception */ }
+                throw;
+            }
+            finally
+            {
+                _txDepth = 0;
+            }
+            return;
+        }
+
+        int depth = ++_txDepth;
+        string sp = $"nib_sp_{depth}";
+        Execute($"SAVEPOINT {sp}");
         try
         {
             body();
-            Execute("COMMIT");
+            Execute($"RELEASE SAVEPOINT {sp}");
         }
         catch
         {
-            try { Execute("ROLLBACK"); } catch { /* keep original exception */ }
+            try { Execute($"ROLLBACK TO SAVEPOINT {sp}; RELEASE SAVEPOINT {sp}"); } catch { /* keep original exception */ }
             throw;
+        }
+        finally
+        {
+            _txDepth--;
         }
     }
 
-    internal string ErrorMessage() => Marshal.PtrToStringUTF8(SqliteNative.errmsg(_db)) ?? "unknown error";
+    internal string ErrorMessage() => _db == IntPtr.Zero ? "connection closed" : Marshal.PtrToStringUTF8(SqliteNative.errmsg(_db)) ?? "unknown error";
 
     internal static byte[] Utf8Z(string s)
     {
@@ -259,8 +315,15 @@ public sealed unsafe class SqliteStatement
     /// <summary>Runs a statement that returns no rows.</summary>
     public void Run()
     {
-        while (Step()) { }
-        Reset();
+        try { while (Step()) { } }
+        finally { Reset(); }
+    }
+
+    /// <summary>Runs a statement repeatedly inside a batch without clearing invariant bindings (caller calls <see cref="Reset"/> afterward).</summary>
+    public void RunKeepBindings()
+    {
+        try { while (Step()) { } }
+        finally { SqliteNative.reset(_st); }
     }
 
     public long GetInt64(int col) => SqliteNative.column_int64(_st, col);

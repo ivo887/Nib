@@ -1,6 +1,9 @@
 using System;
 using System.Collections.Generic;
 using System.Collections.Immutable;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
+using Nib.Core.Geometry;
 using Nib.Core.Ink;
 using Nib.Core.Model;
 
@@ -18,10 +21,16 @@ public static class InkCodec
     private const float PosScale = 64f;
     private const float PressureScale = 65535f;
     private const float AngleScale = 10f;
+    private const float InvPosScale = 1f / PosScale;
+    private const float InvPressureScale = 1f / PressureScale;
+    private const float InvAngleScale = 1f / AngleScale;
 
     [ThreadStatic] private static VarintWriter? t_writer;
 
-    public static byte[] Encode(Stroke s)
+    public static byte[] Encode(Stroke s) => EncodeToSpan(s).ToArray();
+
+    /// <summary>Encodes into a reusable thread-local buffer without allocating; valid until the next <see cref="EncodeToSpan"/> on this thread.</summary>
+    public static ReadOnlySpan<byte> EncodeToSpan(Stroke s)
     {
         var w = t_writer ??= new VarintWriter(4096);
         w.Reset();
@@ -37,30 +46,68 @@ public static class InkCodec
         bool tilt = (s.Flags & StrokeFlags.HasTilt) != 0;
         bool twist = (s.Flags & StrokeFlags.HasTwist) != 0;
         long px = 0, py = 0, pp = 0, ptx = 0, pty = 0, ptw = 0, pt = 0;
+        w.EnsureSpace(Math.Min(pts.Length * 16 + 64, 1_000_000));
+        byte[] buf = w.RawBuffer;
+        int pos = w.RawLength;
+        ref byte bRef = ref MemoryMarshal.GetArrayDataReference(buf);
         for (int i = 0; i < pts.Length; i++)
         {
+            if (pos + 64 > buf.Length)
+            {
+                w.RawLength = pos;
+                w.EnsureSpace(Math.Max(64, Math.Min((pts.Length - i) * 16, 262_144)));
+                buf = w.RawBuffer;
+                bRef = ref MemoryMarshal.GetArrayDataReference(buf);
+            }
             ref readonly var p = ref pts[i];
             long x = Q(p.X, PosScale), y = Q(p.Y, PosScale);
             long pr = Q(Math.Clamp(p.Pressure, 0f, 1f), PressureScale);
-            w.SVar(x - px); w.SVar(y - py); w.SVar(pr - pp);
+            WriteSVarFast(ref bRef, ref pos, x - px);
+            WriteSVarFast(ref bRef, ref pos, y - py);
+            WriteSVarFast(ref bRef, ref pos, pr - pp);
             px = x; py = y; pp = pr;
             if (tilt)
             {
                 long tx = Q(p.TiltX, AngleScale), ty = Q(p.TiltY, AngleScale);
-                w.SVar(tx - ptx); w.SVar(ty - pty);
+                WriteSVarFast(ref bRef, ref pos, tx - ptx);
+                WriteSVarFast(ref bRef, ref pos, ty - pty);
                 ptx = tx; pty = ty;
             }
             if (twist)
             {
                 long tw = p.Twist < 0 ? -1 : Q(p.Twist, AngleScale);
-                w.SVar(tw - ptw);
+                WriteSVarFast(ref bRef, ref pos, tw - ptw);
                 ptw = tw;
             }
             long t = Math.Max(p.TimeMs, pt);
-            w.UVar((ulong)(t - pt));
+            WriteUVarFast(ref bRef, ref pos, (ulong)(t - pt));
             pt = t;
         }
-        return w.ToArray();
+        w.RawLength = pos;
+        return w.WrittenSpan;
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteSVarFast(ref byte buf, ref int pos, long v) =>
+        WriteUVarFast(ref buf, ref pos, (ulong)((v << 1) ^ (v >> 63)));
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static void WriteUVarFast(ref byte buf, ref int pos, ulong v)
+    {
+        if (v < 0x80)
+        {
+            Unsafe.Add(ref buf, pos++) = (byte)v;
+            return;
+        }
+        if (v < 0x4000)
+        {
+            Unsafe.Add(ref buf, pos) = (byte)(v | 0x80);
+            Unsafe.Add(ref buf, pos + 1) = (byte)(v >> 7);
+            pos += 2;
+            return;
+        }
+        while (v >= 0x80) { Unsafe.Add(ref buf, pos++) = (byte)(v | 0x80); v >>= 7; }
+        Unsafe.Add(ref buf, pos++) = (byte)v;
     }
 
     public static Stroke Decode(long id, long z, ReadOnlySpan<byte> data)
@@ -72,27 +119,98 @@ public static class InkCodec
         var flags = (StrokeFlags)r.Byte();
         uint color = r.UInt32();
         float width = r.Single();
+        if (!float.IsFinite(width) || width < 0) throw new FormatException("Invalid stroke width.");
         var dyn = ReadDynamics(ref r);
 
-        int n = checked((int)r.UVar());
+        int n = r.Count();
         if (n <= 0 || n > 1_000_000) throw new FormatException("Invalid point count.");
         bool tilt = (flags & StrokeFlags.HasTilt) != 0;
         bool twist = (flags & StrokeFlags.HasTwist) != 0;
         var pts = new InkPoint[n];
         long px = 0, py = 0, pp = 0, ptx = 0, pty = 0, ptw = 0, pt = 0;
-        for (int i = 0; i < n; i++)
+        long minPx = long.MaxValue, maxPx = long.MinValue, minPy = long.MaxValue, maxPy = long.MinValue;
+
+        ref byte src = ref MemoryMarshal.GetReference(data);
+        ref InkPoint dstRef = ref MemoryMarshal.GetArrayDataReference(pts);
+        int pos = r.PositionRw;
+        int end = data.Length;
+        int i = 0;
+        while (i < n && end - pos >= 64)
+        {
+            px += ReadSVarFast(ref src, ref pos);
+            py += ReadSVarFast(ref src, ref pos);
+            pp += ReadSVarFast(ref src, ref pos);
+            if (px < minPx) minPx = px;
+            if (px > maxPx) maxPx = px;
+            if (py < minPy) minPy = py;
+            if (py > maxPy) maxPy = py;
+            if (tilt) { ptx += ReadSVarFast(ref src, ref pos); pty += ReadSVarFast(ref src, ref pos); }
+            if (twist) ptw += ReadSVarFast(ref src, ref pos);
+            ulong dt = ReadUVarFast(ref src, ref pos);
+            pt = dt > (ulong)(int.MaxValue - pt) ? int.MaxValue : pt + (long)dt;
+            ref var d = ref Unsafe.Add(ref dstRef, i);
+            d = new InkPoint(
+                px * InvPosScale, py * InvPosScale, pp * InvPressureScale,
+                tilt ? ptx * InvAngleScale : 0f, tilt ? pty * InvAngleScale : 0f,
+                twist ? (ptw < 0 ? -1f : ptw * InvAngleScale) : -1f,
+                (int)pt);
+            i++;
+        }
+        r.PositionRw = pos;
+        for (; i < n; i++)
         {
             px += r.SVar(); py += r.SVar(); pp += r.SVar();
+            if (px < minPx) minPx = px;
+            if (px > maxPx) maxPx = px;
+            if (py < minPy) minPy = py;
+            if (py > maxPy) maxPy = py;
             if (tilt) { ptx += r.SVar(); pty += r.SVar(); }
             if (twist) ptw += r.SVar();
-            pt += (long)r.UVar();
-            pts[i] = new InkPoint(
-                px / PosScale, py / PosScale, pp / PressureScale,
-                tilt ? ptx / AngleScale : 0f, tilt ? pty / AngleScale : 0f,
-                twist ? (ptw < 0 ? -1f : ptw / AngleScale) : -1f,
+            ulong dt = r.UVar();
+            pt = dt > (ulong)(int.MaxValue - pt) ? int.MaxValue : pt + (long)dt;
+            Unsafe.Add(ref dstRef, i) = new InkPoint(
+                px * InvPosScale, py * InvPosScale, pp * InvPressureScale,
+                tilt ? ptx * InvAngleScale : 0f, tilt ? pty * InvAngleScale : 0f,
+                twist ? (ptw < 0 ? -1f : ptw * InvAngleScale) : -1f,
                 (int)pt);
         }
-        return new Stroke(id, z, kind, color, width, dyn, flags, pts);
+        float ext = NibModel.MaxExtent(kind, width);
+        var bounds = new RectF(minPx * InvPosScale - ext, minPy * InvPosScale - ext, maxPx * InvPosScale + ext, maxPy * InvPosScale + ext);
+        return new Stroke(id, z, kind, color, width, dyn, flags, pts, bounds);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static long ReadSVarFast(ref byte src, ref int pos)
+    {
+        ulong v = ReadUVarFast(ref src, ref pos);
+        return (long)(v >> 1) ^ -(long)(v & 1);
+    }
+
+    [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    private static ulong ReadUVarFast(ref byte src, ref int pos)
+    {
+        byte b0 = Unsafe.Add(ref src, pos);
+        if (b0 < 0x80) { pos++; return b0; }
+        byte b1 = Unsafe.Add(ref src, pos + 1);
+        if (b1 < 0x80) { pos += 2; return (uint)(b0 & 0x7F) | ((ulong)b1 << 7); }
+        return ReadUVarSlow(ref src, ref pos, b0, b1);
+    }
+
+    [MethodImpl(MethodImplOptions.NoInlining)]
+    private static ulong ReadUVarSlow(ref byte src, ref int pos, byte b0, byte b1)
+    {
+        ulong result = (uint)(b0 & 0x7F) | ((ulong)(b1 & 0x7F) << 7);
+        pos += 2;
+        int shift = 14;
+        while (true)
+        {
+            byte b = Unsafe.Add(ref src, pos++);
+            if (shift == 63 && b > 1) throw new FormatException("Varint overflow.");
+            result |= (ulong)(b & 0x7F) << shift;
+            if ((b & 0x80) == 0) return result;
+            shift += 7;
+            if (shift > 63) throw new FormatException("Varint too long.");
+        }
     }
 
     private static long Q(float v, float scale) => (long)MathF.Round(v * scale);
@@ -103,8 +221,27 @@ public static class InkCodec
         w.Byte((byte)c.Kind);
         if (c.Kind == PressureCurveKind.Custom)
         {
-            w.Byte((byte)c.Points.Count);
-            foreach (var (x, y) in c.Points) { w.UInt16(U16(x)); w.UInt16(U16(y)); }
+            // Deduplicate any control points whose X values collide under 16-bit quantization so Decode never fails on its own output.
+            var qpts = new List<(ushort X, ushort Y)>(Math.Min(c.Points.Count, 255));
+            for (int i = 0; i < c.Points.Count && qpts.Count < 255; i++)
+            {
+                ushort qx = U16(c.Points[i].X), qy = U16(c.Points[i].Y);
+                if (qpts.Count > 0 && qx <= qpts[^1].X)
+                {
+                    // Keep the endpoint's Y if we are at the last point; otherwise update the colliding slot.
+                    qpts[^1] = (qpts[^1].X, qy);
+                    continue;
+                }
+                qpts.Add((qx, qy));
+            }
+            if (qpts.Count < 2)
+            {
+                qpts.Clear();
+                qpts.Add((0, U16(c.Points[0].Y)));
+                qpts.Add((65535, U16(c.Points[^1].Y)));
+            }
+            w.Byte((byte)qpts.Count);
+            foreach (var (x, y) in qpts) { w.UInt16(x); w.UInt16(y); }
         }
         w.UInt16(U16(c.InputMin));
         w.UInt16(U16(c.InputMax));
@@ -117,35 +254,70 @@ public static class InkCodec
     internal static PenDynamics ReadDynamics(ref VarintReader r)
     {
         var kind = (PressureCurveKind)r.Byte();
-        PressureCurve curve;
         if (kind == PressureCurveKind.Custom)
         {
             int n = r.Byte();
-            var pts = new (float, float)[n];
-            for (int i = 0; i < n; i++) pts[i] = (F16(r.UInt16()), F16(r.UInt16()));
+            if (n < 2) throw new FormatException("Custom pressure curve needs at least two points.");
+            var pts = new (float X, float Y)[n];
+            for (int i = 0; i < n; i++)
+            {
+                pts[i] = (F16(r.UInt16()), F16(r.UInt16()));
+                if (i > 0 && pts[i].X <= pts[i - 1].X) throw new FormatException("Custom pressure curve x values must be strictly increasing.");
+            }
             float inMin = F16(r.UInt16()), inMax = F16(r.UInt16());
-            curve = new PressureCurve(PressureCurveKind.Custom, pts, inMin, inMax);
+            var customCurve = new PressureCurve(PressureCurveKind.Custom, pts, inMin, inMax);
+            bool cEnabled = r.Byte() != 0;
+            float cMinW = F16(r.UInt16()), cTiltS = F16(r.UInt16()), cSpeedS = F16(r.UInt16());
+            return DynamicsCache.Intern(new PenDynamics
+            {
+                Curve = customCurve, PressureEnabled = cEnabled, MinWidthRatio = cMinW, TiltSensitivity = cTiltS, SpeedSensitivity = cSpeedS,
+            });
         }
-        else
-        {
-            float inMin = F16(r.UInt16()), inMax = F16(r.UInt16());
-            curve = PressureCurve.FromKind(kind);
-            if (inMin != 0f || inMax != 1f) curve = curve.WithCalibration(inMin, inMax);
-        }
+
+        ushort inMinU = r.UInt16(), inMaxU = r.UInt16();
         bool enabled = r.Byte() != 0;
-        float minW = F16(r.UInt16()), tiltS = F16(r.UInt16()), speedS = F16(r.UInt16());
-        // Share the default instance where possible: thousands of strokes, one object.
-        var d = new PenDynamics { Curve = curve, PressureEnabled = enabled, MinWidthRatio = minW, TiltSensitivity = tiltS, SpeedSensitivity = speedS };
-        return DynamicsCache.Intern(d);
+        ushort minWU = r.UInt16(), tiltSU = r.UInt16(), speedSU = r.UInt16();
+        var stdKey = new StandardDynamicsKey(kind, inMinU, inMaxU, enabled, minWU, tiltSU, speedSU);
+        if (DynamicsCache.TryGetStandard(stdKey, out var cached)) return cached;
+
+        float sInMin = F16(inMinU), sInMax = F16(inMaxU);
+        var curve = PressureCurve.FromKind(kind);
+        if (sInMin != 0f || sInMax != 1f) curve = curve.WithCalibration(sInMin, sInMax);
+        var d = new PenDynamics
+        {
+            Curve = curve, PressureEnabled = enabled, MinWidthRatio = F16(minWU), TiltSensitivity = F16(tiltSU), SpeedSensitivity = F16(speedSU),
+        };
+        return DynamicsCache.InternStandard(stdKey, d);
     }
 
     private static ushort U16(float v) => (ushort)MathF.Round(Math.Clamp(v, 0f, 1f) * 65535f);
     private static float F16(ushort v) => v / 65535f;
 
-    /// <summary>Interns identical dynamics so a 10,000-stroke page holds a handful of objects.</summary>
+    private readonly record struct StandardDynamicsKey(
+        PressureCurveKind Kind, ushort InMin, ushort InMax, bool Enabled, ushort MinW, ushort TiltS, ushort SpeedS);
+
+    /// <summary>Interns identical dynamics so a 10,000-stroke page holds a handful of objects with zero allocation on cache hits.</summary>
     private static class DynamicsCache
     {
         [ThreadStatic] private static Dictionary<PenDynamics, PenDynamics>? t_cache;
+        [ThreadStatic] private static Dictionary<StandardDynamicsKey, PenDynamics>? t_stdCache;
+
+        public static bool TryGetStandard(StandardDynamicsKey key, out PenDynamics d)
+        {
+            var cache = t_stdCache;
+            if (cache is not null && cache.TryGetValue(key, out d!)) return true;
+            d = null!;
+            return false;
+        }
+
+        public static PenDynamics InternStandard(StandardDynamicsKey key, PenDynamics d)
+        {
+            var interned = Intern(d);
+            var cache = t_stdCache ??= new Dictionary<StandardDynamicsKey, PenDynamics>();
+            if (cache.Count > 256) cache.Clear();
+            cache[key] = interned;
+            return interned;
+        }
 
         public static PenDynamics Intern(PenDynamics d)
         {
@@ -165,7 +337,10 @@ public static class TextCodec
 
     [ThreadStatic] private static VarintWriter? t_writer;
 
-    public static byte[] Encode(TextContainer c)
+    public static byte[] Encode(TextContainer c) => EncodeToSpan(c).ToArray();
+
+    /// <summary>Encodes into a reusable thread-local buffer without allocating; valid until the next <see cref="EncodeToSpan"/> on this thread.</summary>
+    public static ReadOnlySpan<byte> EncodeToSpan(TextContainer c)
     {
         var w = t_writer ??= new VarintWriter(1024);
         w.Reset();
@@ -191,7 +366,7 @@ public static class TextCodec
                 w.String(run.Style.Font);
             }
         }
-        return w.ToArray();
+        return w.WrittenSpan;
     }
 
     public static TextContainer Decode(long id, long z, ReadOnlySpan<byte> data)
@@ -200,29 +375,54 @@ public static class TextCodec
         byte v = r.Byte();
         if (v != Version) throw new FormatException($"Unsupported text format version {v}.");
         float x = r.Single(), y = r.Single(), width = r.Single(), measured = r.Single();
-        int pc = checked((int)r.UVar());
-        var paras = ImmutableArray.CreateBuilder<Paragraph>(pc);
-        for (int i = 0; i < pc; i++)
+        // Damaged numbers here would break layout and the spatial index for the whole page.
+        if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(width) || width < 0) throw new FormatException("Invalid text box geometry.");
+        if (!float.IsFinite(measured) || measured < 0) measured = 0; // derived data: measured again when drawn
+        int pc = r.Count();
+        ImmutableArray<Paragraph> parasArr;
+        if (pc == 0)
         {
-            var kind = (ParagraphKind)r.Byte();
-            int indent = r.Byte();
-            bool isChecked = r.Byte() != 0;
-            int tc = checked((int)r.UVar());
-            var tags = ImmutableArray.CreateBuilder<int>(tc);
-            for (int k = 0; k < tc; k++) tags.Add((int)r.UVar());
-            int rc = checked((int)r.UVar());
-            var runs = ImmutableArray.CreateBuilder<TextRun>(rc);
-            for (int k = 0; k < rc; k++)
-            {
-                string text = r.String();
-                var flags = (TextStyleFlags)r.Byte();
-                float size = r.Single();
-                uint color = r.UInt32(), highlight = r.UInt32();
-                string font = r.String();
-                runs.Add(new TextRun(text, new TextStyle(flags, size, color, highlight, font.Length == 0 ? null : font)));
-            }
-            paras.Add(new Paragraph { Kind = kind, Indent = indent, Checked = isChecked, TagIds = tags.MoveToImmutable(), Runs = runs.MoveToImmutable() });
+            parasArr = ImmutableArray<Paragraph>.Empty;
         }
-        return new TextContainer(id, z, x, y, width, new RichText { Paragraphs = paras.MoveToImmutable() }, measured);
+        else
+        {
+            var paras = ImmutableArray.CreateBuilder<Paragraph>(pc);
+            for (int i = 0; i < pc; i++)
+            {
+                var kind = (ParagraphKind)r.Byte();
+                int indent = Math.Clamp((int)r.Byte(), 0, 8);
+                bool isChecked = r.Byte() != 0;
+                int tc = r.Count();
+                ImmutableArray<int> tagsArr;
+                if (tc == 0) tagsArr = ImmutableArray<int>.Empty;
+                else
+                {
+                    var tags = ImmutableArray.CreateBuilder<int>(tc);
+                    for (int k = 0; k < tc; k++) tags.Add((int)r.UVar());
+                    tagsArr = tags.MoveToImmutable();
+                }
+                int rc = r.Count();
+                ImmutableArray<TextRun> runsArr;
+                if (rc == 0) runsArr = ImmutableArray<TextRun>.Empty;
+                else
+                {
+                    var runs = ImmutableArray.CreateBuilder<TextRun>(rc);
+                    for (int k = 0; k < rc; k++)
+                    {
+                        string text = r.String();
+                        var flags = (TextStyleFlags)r.Byte();
+                        float size = r.Single();
+                        if (!float.IsFinite(size) || size <= 0 || size > 1000) size = TextStyle.Default.SizePt;
+                        uint color = r.UInt32(), highlight = r.UInt32();
+                        string font = r.FontString();
+                        runs.Add(new TextRun(text, new TextStyle(flags, size, color, highlight, font.Length == 0 ? null : font)));
+                    }
+                    runsArr = runs.MoveToImmutable();
+                }
+                paras.Add(new Paragraph { Kind = kind, Indent = indent, Checked = isChecked, TagIds = tagsArr, Runs = runsArr });
+            }
+            parasArr = paras.MoveToImmutable();
+        }
+        return new TextContainer(id, z, x, y, width, new RichText { Paragraphs = parasArr }, measured);
     }
 }

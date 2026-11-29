@@ -76,7 +76,7 @@ internal static unsafe class GraphicsDevice
 /// </summary>
 internal static class ThreadTuning
 {
-    private const int THREAD_PRIORITY_HIGHEST = 2;
+    private const int THREAD_PRIORITY_ABOVE_NORMAL = 1;
     private const int ThreadPowerThrottling = 3;
     private const uint THREAD_POWER_THROTTLING_CURRENT_VERSION = 1;
     private const uint THREAD_POWER_THROTTLING_EXECUTION_SPEED = 0x1;
@@ -101,7 +101,8 @@ internal static class ThreadTuning
         {
             var t = GetCurrentThread();
             SetThreadDescription(t, name);
-            SetThreadPriority(t, THREAD_PRIORITY_HIGHEST);
+            // Above normal only: MMCSS "Games" + HIGHEST put this thread at 17, above the HID/driver host threads.
+            SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
             var state = new THREAD_POWER_THROTTLING_STATE
             {
                 Version = THREAD_POWER_THROTTLING_CURRENT_VERSION,
@@ -109,8 +110,6 @@ internal static class ThreadTuning
                 StateMask = 0, // never throttle execution speed
             };
             SetThreadInformation(t, ThreadPowerThrottling, ref state, Marshal.SizeOf<THREAD_POWER_THROTTLING_STATE>());
-            uint index = 0;
-            AvSetMmThreadCharacteristicsW("Games", ref index);
         }
         catch (Exception)
         {

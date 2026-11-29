@@ -1,4 +1,5 @@
 using System.Collections.Generic;
+using System.Linq;
 
 namespace Nib.Core.Model;
 
@@ -48,10 +49,100 @@ public sealed record PointerSettings
 
     public PointerSettings Sanitized() => this with
     {
-        FixedSize = System.Math.Clamp(FixedSize, 4f, 80f),
-        Opacity = System.Math.Clamp(Opacity, 0.1f, 1f),
-        LineWidth = System.Math.Clamp(LineWidth, 0.5f, 4f),
+        FixedSize = System.Single.IsFinite(FixedSize) ? System.Math.Clamp(FixedSize, 4f, 80f) : 14f,
+        Opacity = System.Single.IsFinite(Opacity) ? System.Math.Clamp(Opacity, 0.1f, 1f) : 1f,
+        LineWidth = System.Single.IsFinite(LineWidth) ? System.Math.Clamp(LineWidth, 0.5f, 4f) : 1f,
     };
+}
+
+/// <summary>Overall speed and resource footprint target.</summary>
+public enum PerformanceProfile : byte
+{
+    /// <summary>Tuned automatically for the detected CPU and GPU (e.g. Lunar Lake 256V or Kaby Lake-R i5-8250U).</summary>
+    Auto = 0,
+    /// <summary>Smooth visual polish (window material, animations, full tile cache) with low-latency ink.</summary>
+    Balanced = 1,
+    /// <summary>Ultra-fast and ultra-light on CPU, GPU and RAM: solid chrome, animations off, lean caches, fast tessellation.</summary>
+    UltraFast = 2,
+    /// <summary>
+    /// Richest visuals: the Glass style by default, translucent chrome on every surface, pointer lighting and spring hover
+    /// motion. Ink latency, prediction and the frame pacer are the same as Balanced; only the shell spends more GPU.
+    /// </summary>
+    Immersive = 3,
+}
+
+/// <summary>Look of the window chrome (title bar, navigator, toolbar, menus). Pages and ink look the same in every style.</summary>
+public enum VisualStyle : byte
+{
+    /// <summary>Glass under the Immersive profile, Fluent under every other profile.</summary>
+    Auto = 0,
+    /// <summary>The Windows 11 Fluent look: Mica or Acrylic chrome tinted by the accent and wallpaper.</summary>
+    Fluent = 1,
+    /// <summary>Spatial glass: floating translucent panels over a deep backdrop, bright edges, depth shadows, pointer light.</summary>
+    Glass = 2,
+}
+
+/// <summary>Where Nib's accent color comes from, in every visual style.</summary>
+public enum AccentSource : byte
+{
+    /// <summary>The Windows accent color, leaning a little toward the wallpaper (the original behavior).</summary>
+    Windows = 0,
+    /// <summary>The wallpaper's own main and secondary colors.</summary>
+    Wallpaper = 1,
+    /// <summary><see cref="AppSettings.AccentColor"/>.</summary>
+    Custom = 2,
+}
+
+public static class VisualStyleRules
+{
+    /// <summary>
+    /// The style actually shown. Glass needs translucency and GPU blur, so Ultra Fast always gets Fluent (its solid chrome
+    /// is what keeps that profile light), even when Glass was picked by hand.
+    /// </summary>
+    public static VisualStyle Resolve(VisualStyle chosen, PerformanceProfile profile) =>
+        profile == PerformanceProfile.UltraFast ? VisualStyle.Fluent
+        : chosen == VisualStyle.Auto ? (profile == PerformanceProfile.Immersive ? VisualStyle.Glass : VisualStyle.Fluent)
+        : chosen;
+}
+
+/// <summary>Pace of UI and canvas transitions.</summary>
+public enum AnimationSpeed : byte
+{
+    Snappy = 0,
+    Normal = 1,
+    Relaxed = 2,
+}
+
+/// <summary>
+/// Lightweight GPU-composited animations across panes, overlays, canvas motion and micro-interactions.
+/// Automatically bypassed when <see cref="Enabled"/> is false or when <see cref="PerformanceProfile.UltraFast"/> is active.
+/// </summary>
+public sealed record AnimationSettings
+{
+    /// <summary>Master switch for all animations in Nib.</summary>
+    public bool Enabled { get; init; } = true;
+    /// <summary>Sidebar, page list, focus mode and settings section transitions.</summary>
+    public bool PaneTransitions { get; init; } = true;
+    /// <summary>Toast notifications, selection bar and floating dock fade/slide.</summary>
+    public bool OverlaysAndPopups { get; init; } = true;
+    /// <summary>Smooth easing for zoom buttons/shortcuts, keyboard scroll and fling inertia.</summary>
+    public bool CanvasMotion { get; init; } = true;
+    /// <summary>Subtle feedback on tool selection and active controls.</summary>
+    public bool MicroInteractions { get; init; } = true;
+    public AnimationSpeed Speed { get; init; } = AnimationSpeed.Normal;
+
+    /// <summary>Base transition duration in milliseconds for the chosen speed.</summary>
+    public int DurationMs => Speed switch
+    {
+        AnimationSpeed.Snappy => 120,
+        AnimationSpeed.Relaxed => 250,
+        _ => 175,
+    };
+
+    public bool AllowPanes(PerformanceProfile profile) => Enabled && PaneTransitions && profile != PerformanceProfile.UltraFast;
+    public bool AllowOverlays(PerformanceProfile profile) => Enabled && OverlaysAndPopups && profile != PerformanceProfile.UltraFast;
+    public bool AllowCanvas(PerformanceProfile profile) => Enabled && CanvasMotion && profile != PerformanceProfile.UltraFast;
+    public bool AllowMicro(PerformanceProfile profile) => Enabled && MicroInteractions && profile != PerformanceProfile.UltraFast;
 }
 
 /// <summary>How the pen's tilt reaches the brushes: on/off, a dead zone for an upright pen, and axis inversion for digitizers that report it flipped.</summary>
@@ -64,18 +155,24 @@ public sealed record TiltSettings
     public bool InvertY { get; init; }
 
     /// <summary>Applies the user's tilt preferences to the raw XTilt/YTilt a pen reports (degrees, -90..90).</summary>
+    [System.Runtime.CompilerServices.MethodImpl(System.Runtime.CompilerServices.MethodImplOptions.AggressiveInlining)]
     public (float X, float Y) Apply(float x, float y)
     {
-        if (!Enabled) return (0f, 0f);
+        if (!Enabled || (x == 0f && y == 0f) || !System.Single.IsFinite(x) || !System.Single.IsFinite(y)) return (0f, 0f);
+        // Guard against drivers that pass raw centidegrees (±9000) directly without applying the HID exponent.
+        if (System.MathF.Abs(x) > 95f || System.MathF.Abs(y) > 95f) { x *= 0.01f; y *= 0.01f; }
+        x = System.Math.Clamp(x, -90f, 90f);
+        y = System.Math.Clamp(y, -90f, 90f);
         if (InvertX) x = -x;
         if (InvertY) y = -y;
-        float dead = System.Math.Clamp(DeadZoneDeg, 0f, 30f);
-        float mag = System.MathF.Sqrt(x * x + y * y);
-        if (mag <= dead || mag < 1e-4f) return (0f, 0f);
-        // Remove the dead zone but keep the full 90 degree range reachable.
+        float dead = System.Single.IsFinite(DeadZoneDeg) ? System.Math.Clamp(DeadZoneDeg, 0f, 30f) : 4f;
+        float mag2 = x * x + y * y;
+        if (mag2 <= dead * dead || mag2 < 1e-8f) return (0f, 0f);
+        float mag = System.MathF.Sqrt(mag2);
+        // Remove the dead zone while keeping the full 90° range reachable, without overflowing past ±90° on diagonal leans.
         float scaled = (mag - dead) * (90f / (90f - dead));
         float k = scaled / mag;
-        return (x * k, y * k);
+        return (System.Math.Clamp(x * k, -90f, 90f), System.Math.Clamp(y * k, -90f, 90f));
     }
 }
 
@@ -87,14 +184,23 @@ public static class ToolbarLayout
     /// <summary>Every id the toolbar understands. "|" may appear any number of times, the rest at most once.</summary>
     public static readonly string[] AllIds =
     {
-        "pens", "add-pen", "highlighter", "eraser", "lasso", "text", "snap",
+        "pen", "pens", "add-pen", "highlighter", "eraser", "lasso", "text", "shapes", "fill",
         "undo", "redo",
         "zoom", "insert-space", "page-setup", "export", "focus", "sidebar", "settings",
         "nav", "exit-focus",
         "more",
     };
 
-    public static readonly string[] Default =
+    private static readonly string[] LegacyDefaultV1 =
+    {
+        "pens", "add-pen", Separator,
+        "highlighter", "eraser", "lasso", "text", "snap", Separator,
+        "undo", "redo", Separator,
+        "zoom", "insert-space", Separator,
+        "settings", "more",
+    };
+
+    private static readonly string[] LegacyDefaultV2 =
     {
         "pens", "add-pen", Separator,
         "highlighter", "eraser", "lasso", "text", "snap", Separator,
@@ -103,27 +209,70 @@ public static class ToolbarLayout
         "settings", "more",
     };
 
-    /// <summary>Bump when a new default button is added; older settings files get it once (see <see cref="Migrate"/>).</summary>
-    public const int CurrentVersion = 2;
+    private static readonly string[] LegacyDefaultV3 =
+    {
+        "undo", "redo", Separator,
+        "pens", "add-pen", "highlighter", Separator,
+        "eraser", "lasso", "insert-space", Separator,
+        "text", "snap", Separator,
+        "more",
+    };
+
+    private static readonly string[] LegacyDefaultV5 =
+    {
+        "pen", Separator,
+        "highlighter", Separator,
+        "eraser", Separator,
+        "lasso", Separator,
+        "text", Separator,
+        "shapes", Separator,
+        "undo", "redo", Separator,
+        "more",
+    };
+
+    public static readonly string[] Default =
+    {
+        "pen", "highlighter", "eraser", Separator,
+        "lasso", "text", "shapes", "fill", Separator,
+        "undo", "redo", Separator,
+        "more",
+    };
 
     /// <summary>
-    /// Brings an older toolbar up to date: version 2 added the full-screen focus button, which is placed just before the menu so
-    /// people who customized the toolbar get it too (and can still remove it).
+    /// Bump when a default layout revision is added; older settings files migrate cleanly once (see <see cref="Migrate"/>).
+    /// Version 2 added focus mode; version 3 separated window controls; version 4 unified pen presets and Shapes;
+    /// version 5 remaps legacy "snap" toggles to exclusive "shapes" so two tools never appear active at once;
+    /// version 6 groups the default dock into clean ink / structure / history clusters;
+    /// version 7 adds the fill bucket right after Shapes.
+    /// </summary>
+    public const int CurrentVersion = 7;
+
+    /// <summary>
+    /// Brings an older toolbar up to date: untouched legacy defaults adopt the current layout, while custom
+    /// toolbars preserve user customizations and remap retired "snap" toggles to exclusive "shapes".
     /// </summary>
     public static List<string> Migrate(IEnumerable<string>? items, int version)
     {
-        var list = Normalize(items);
+        var raw = items as IList<string> ?? items?.ToList();
+        if (raw is not null && (
+            (version < 6 && raw.SequenceEqual(LegacyDefaultV5)) ||
+            (version < 4 && (raw.SequenceEqual(LegacyDefaultV3) || raw.SequenceEqual(LegacyDefaultV2) || raw.SequenceEqual(LegacyDefaultV1)))))
+            return new List<string>(Default);
+
+        var list = Normalize(raw);
         if (version < 2 && !list.Contains("focus"))
         {
             int more = list.IndexOf("more");
             list.Insert(more < 0 ? list.Count : more, "focus");
         }
+        if (version < 7 && !list.Contains("fill") && list.IndexOf("shapes") is int shapes and >= 0)
+            list.Insert(shapes + 1, "fill");
         return Normalize(list);
     }
 
     /// <summary>
-    /// The toolbar as the full-screen dock shows it: the notebook/section/page navigator first, the user's own buttons, then
-    /// the sidebar and exit-focus buttons just before the menu. Nothing the user chose is dropped.
+    /// The toolbar as the full-screen dock shows it: the notebook/section/page navigator first, the user's own tools, then
+    /// zoom, sidebar and exit-focus buttons just before the menu (since the title bar is hidden). Nothing the user chose is dropped.
     /// </summary>
     public static List<string> ForFocus(IEnumerable<string> items)
     {
@@ -132,7 +281,10 @@ public static class ToolbarLayout
         // Collapse separators left doubled or dangling by the removals.
         list = Normalize(list);
         int more = list.IndexOf("more");
-        list.InsertRange(more, new[] { Separator, "sidebar", "exit-focus" });
+        if (!list.Contains("zoom"))
+            list.InsertRange(more, new[] { Separator, "zoom", "sidebar", "exit-focus" });
+        else
+            list.InsertRange(more, new[] { Separator, "sidebar", "exit-focus" });
         list.InsertRange(0, new[] { "nav", Separator });
         return Normalize(list);
     }
@@ -145,8 +297,9 @@ public static class ToolbarLayout
         var known = new HashSet<string>(AllIds);
         if (ids is not null)
         {
-            foreach (var id in ids)
+            foreach (var rawId in ids)
             {
+                string id = rawId == "snap" ? "shapes" : rawId;
                 if (id == Separator)
                 {
                     if (result.Count > 0 && result[^1] != Separator) result.Add(Separator);

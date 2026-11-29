@@ -163,4 +163,113 @@ public class DeviceTests
         Assert.Equal("Display: 2880×1800, 120 Hz, OLED", lines[1]);
         Assert.Equal("Stroke prediction: 9 ms (automatic)", lines[^1]);
     }
+
+    [Fact]
+    public void Core_Ultra_7_256V_gets_lunar_lake_tuning()
+    {
+        var cores = Enumerable.Range(0, 8)
+            .Select(i => new CpuCore((uint)(0x100 + i), (byte)(i < 4 ? 1 : 0), false, false))
+            .ToArray();
+        var snap = DeviceSnapshot.Unknown with
+        {
+            CpuName = "Intel(R) Core(TM) Ultra 7 256V",
+            Cores = cores,
+            RefreshHz = 120,
+        };
+        Assert.Equal(CpuArchitectureTier.LunarLake, snap.CpuTier);
+        var tuning = DeviceTuner.ComputeTuning(snap, new AppSettings { PerformanceProfile = PerformanceProfile.Auto });
+        Assert.True(tuning.PinToPerformanceCores);
+        Assert.True(tuning.AllowCompositorBoost);
+        Assert.Equal(4, tuning.WorkerParallelism);
+        Assert.Equal(6, tuning.PageCacheSize);
+        Assert.False(tuning.ForceSolidBackdrop);
+        Assert.False(tuning.SkipWallpaperSampling);
+        Assert.False(tuning.DisableSearchGlow);
+        Assert.False(tuning.SolidOverlays);
+        Assert.Equal(0, tuning.MinimapThrottleMs);
+
+        var saverTuning = DeviceTuner.ComputeTuning(snap with { BatterySaver = true }, new AppSettings { PerformanceProfile = PerformanceProfile.Auto });
+        Assert.True(saverTuning.SkipWallpaperSampling);
+        Assert.True(saverTuning.DisableSearchGlow);
+        Assert.True(saverTuning.SolidOverlays);
+        Assert.Equal(33, saverTuning.MinimapThrottleMs);
+    }
+
+    [Fact]
+    public void Core_i5_8250U_gets_kaby_lake_ulv_tuning_and_first_run_defaults()
+    {
+        var cores = Enumerable.Range(0, 8).Select(i => new CpuCore((uint)i, 0, false, false)).ToArray();
+        var snap = DeviceSnapshot.Unknown with
+        {
+            CpuName = "Intel(R) Core(TM) i5-8250U CPU @ 1.60GHz",
+            Cores = cores,
+            RefreshHz = 60,
+        };
+        Assert.Equal(CpuArchitectureTier.KabyLakeUlv, snap.CpuTier);
+        var tuning = DeviceTuner.ComputeTuning(snap, new AppSettings { PerformanceProfile = PerformanceProfile.Auto });
+        Assert.False(tuning.PinToPerformanceCores);
+        Assert.False(tuning.AllowCompositorBoost);
+        Assert.Equal(2, tuning.WorkerParallelism);
+        Assert.True(tuning.TileBudgetScale < 0.7f);
+        Assert.True(tuning.FlatteningTolerance > 0.06f);
+        Assert.Equal(4, tuning.PageCacheSize);
+        Assert.Equal(1, tuning.PreloadRadius);
+        Assert.True(tuning.MinimapThrottleMs > 0);
+        Assert.False(tuning.SkipWallpaperSampling);
+        Assert.False(tuning.DisableSearchGlow);
+
+        var batteryTuning = DeviceTuner.ComputeTuning(snap with { OnBattery = true }, new AppSettings { PerformanceProfile = PerformanceProfile.Auto });
+        Assert.True(batteryTuning.DisableSearchGlow);
+        Assert.True(batteryTuning.MinimapThrottleMs >= 50);
+
+        var saverTuning = DeviceTuner.ComputeTuning(snap with { OnBattery = true, BatterySaver = true }, new AppSettings { PerformanceProfile = PerformanceProfile.Auto });
+        Assert.True(saverTuning.SkipWallpaperSampling);
+        Assert.True(saverTuning.SolidOverlays);
+
+        var firstRun = new AppSettings();
+        DeviceTuner.ApplyFirstRunDefaults(firstRun, snap);
+        Assert.Equal(BackdropKind.None, firstRun.Backdrop);
+        Assert.Equal(AnimationSpeed.Snappy, firstRun.Animations.Speed);
+    }
+
+    [Fact]
+    public void Ultra_fast_performance_mode_minimizes_resources_on_any_cpu()
+    {
+        var snap = DeviceSnapshot.Unknown with { CpuName = "Intel(R) Core(TM) Ultra 7 256V" };
+        var s = new AppSettings { PerformanceProfile = PerformanceProfile.UltraFast };
+        var tuning = DeviceTuner.ComputeTuning(snap, s);
+        Assert.True(tuning.ForceSolidBackdrop);
+        Assert.True(tuning.SkipPaperShadow);
+        Assert.True(tuning.SimplePointerHalo);
+        Assert.True(tuning.SkipWallpaperSampling);
+        Assert.True(tuning.DisableSearchGlow);
+        Assert.True(tuning.SolidOverlays);
+        Assert.True(tuning.MinimapThrottleMs >= 50);
+        Assert.Equal(2, tuning.PageCacheSize);
+        Assert.Equal(16, tuning.TilePoolCap);
+        Assert.True(tuning.FlatteningTolerance >= 0.12f);
+        Assert.False(s.Animations.AllowPanes(s.PerformanceProfile));
+        Assert.False(s.Animations.AllowOverlays(s.PerformanceProfile));
+        Assert.False(s.Animations.AllowCanvas(s.PerformanceProfile));
+
+        var balanced = DeviceTuner.ComputeTuning(snap, new AppSettings { PerformanceProfile = PerformanceProfile.Balanced });
+        Assert.False(balanced.SkipWallpaperSampling);
+        Assert.False(balanced.DisableSearchGlow);
+        Assert.False(balanced.SolidOverlays);
+        Assert.Equal(0, balanced.MinimapThrottleMs);
+    }
+
+    [Fact]
+    public void Pen_capabilities_detect_azimuth_altitude_tilt()
+    {
+        var azAlt = new HidUsage[]
+        {
+            new(0x0D, 0x30, 0, 4095, 0, 0, 0, 0),
+            new(0x0D, 0x3F, 0, 36000, 0, 36000, 0x14, 0x0E),
+            new(0x0D, 0x40, 0, 9000, 0, 9000, 0x14, 0x0E),
+        };
+        var p = PenCapabilities.FromHidUsages("Wacom AES", azAlt);
+        Assert.True(p.HasTilt);
+        Assert.Equal(90f, p.MaxTiltDegrees, 1);
+    }
 }

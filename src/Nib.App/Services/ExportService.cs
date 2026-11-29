@@ -94,6 +94,7 @@ internal sealed class ExportService
 
         string ext = format == ExportFormat.Png ? ".png" : ".svg";
         int sheetCount = pages.Sum(p => PdfExporter.Paginate(p, new PdfExportOptions()).Count);
+        if (sheetCount == 0) return null;
         if (sheetCount == 1)
         {
             var path = await ChooseFile(baseName, ext, format == ExportFormat.Png ? "PNG image" : "SVG drawing");
@@ -123,7 +124,7 @@ internal sealed class ExportService
     }
 
     private Task WriteImages(IReadOnlyList<ExportPage> pages, ExportFormat format, AppSettings s, Func<(int Page, int Sheet, int Sheets), string> pathFor)
-        => format == ExportFormat.Png ? WritePngs(pages, s, pathFor) : Task.Run(() => WriteSvgs(pages, s, pathFor));
+        => format == ExportFormat.Png ? Task.Run(() => WritePngs(pages, s, pathFor)) : Task.Run(() => WriteSvgs(pages, s, pathFor));
 
     private async Task WritePngs(IReadOnlyList<ExportPage> pages, AppSettings s, Func<(int Page, int Sheet, int Sheets), string> pathFor)
     {
@@ -146,9 +147,17 @@ internal sealed class ExportService
             {
                 string path = pathFor((p, i, sheets.Count));
                 string tmp = path + ".tmp";
-                using (var w = new StreamWriter(tmp, false, new System.Text.UTF8Encoding(false)))
-                    SvgExporter.WriteSheet(pages[p], sheets[i], s.ExportBackground, outliner, w, pages[p].Title);
-                File.Move(tmp, path, overwrite: true);
+                try
+                {
+                    using (var w = new StreamWriter(tmp, false, new System.Text.UTF8Encoding(false)))
+                        SvgExporter.WriteSheet(pages[p], sheets[i], s.ExportBackground, outliner, w, pages[p].Title);
+                    File.Move(tmp, path, overwrite: true);
+                }
+                catch
+                {
+                    try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+                    throw;
+                }
             }
         }
     }
@@ -157,9 +166,17 @@ internal sealed class ExportService
     {
         var outliner = new GlyphOutliner(CanvasDevice.GetSharedDevice(), _tags());
         string tmp = path + ".tmp";
-        using (var f = File.Create(tmp))
-            PdfExporter.Export(pages, f, new PdfExportOptions { Title = title, IncludeBackground = includeBackground }, outliner);
-        File.Move(tmp, path, overwrite: true);
+        try
+        {
+            using (var f = File.Create(tmp))
+                PdfExporter.Export(pages, f, new PdfExportOptions { Title = title, IncludeBackground = includeBackground }, outliner);
+            File.Move(tmp, path, overwrite: true);
+        }
+        catch
+        {
+            try { if (File.Exists(tmp)) File.Delete(tmp); } catch { }
+            throw;
+        }
     }
 
     // ---------------------------------------------------------------- backup
@@ -229,10 +246,22 @@ internal sealed class ExportService
         return path;
     }
 
+    private static readonly HashSet<string> ReservedDeviceNames = new(StringComparer.OrdinalIgnoreCase)
+    {
+        "CON", "PRN", "AUX", "NUL",
+        "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8", "COM9",
+        "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9",
+    };
+
     private static string Safe(string name, string fallback)
     {
         if (string.IsNullOrWhiteSpace(name)) return fallback;
         foreach (char c in Path.GetInvalidFileNameChars()) name = name.Replace(c, '_');
-        return name.Length > 80 ? name[..80] : name;
+        name = name.Trim().TrimEnd('.', ' ');
+        if (name.Length > 80) name = name[..80].TrimEnd('.', ' ');
+        int dot = name.IndexOf('.');
+        string stem = (dot >= 0 ? name[..dot] : name).TrimEnd(' ');
+        if (name.Length == 0 || ReservedDeviceNames.Contains(stem)) return fallback;
+        return name;
     }
 }

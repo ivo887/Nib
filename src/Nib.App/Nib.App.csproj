@@ -34,14 +34,16 @@
   </PropertyGroup>
   <!--
     CPU-tuned Native AOT builds. By default AOT code runs on any x64 CPU. NibCpu lets the compiler use
-    newer instructions (AVX2, FMA, BMI2) for the geometry and PDF code:
+    newer instructions (AVX2, FMA, BMI2, AES-NI) for the geometry, ink and PDF code:
       -p:NibCpu=lunarlake   Intel Core Ultra 200V (Lunar Lake), e.g. the Core Ultra 7 256V
+      -p:NibCpu=kabylake    Intel 8th-Gen Kaby Lake-R (e.g. Core i5-8250U) — also x86-64-v3 + AES-NI
+      -p:NibCpu=avx2        shared optimal target for both Core Ultra 7 256V and Core i5-8250U
       -p:NibCpu=native      whatever the CPU you build on supports (build on the device itself)
     The resulting exe refuses to start on a CPU without those instructions, so keep the default build
     for sharing.
   -->
-  <PropertyGroup Condition="'$(NibCpu)' == 'lunarlake' and '$(RuntimeIdentifier)' == 'win-x64'">
-    <!-- x86-64-v3 = AVX2 + BMI1/2 + FMA + LZCNT + MOVBE. ILC 10 has no separate bmi2/fma/popcnt names. -->
+  <PropertyGroup Condition="('$(NibCpu)' == 'lunarlake' or '$(NibCpu)' == 'kabylake' or '$(NibCpu)' == 'avx2') and '$(RuntimeIdentifier)' == 'win-x64'">
+    <!-- x86-64-v3 = AVX2 + BMI1/2 + FMA + LZCNT + MOVBE. Both Ultra 7 256V and i5-8250U support x86-64-v3 + AES. -->
     <IlcInstructionSet>x86-64-v3,aes</IlcInstructionSet>
   </PropertyGroup>
   <PropertyGroup Condition="'$(NibCpu)' == 'native'">

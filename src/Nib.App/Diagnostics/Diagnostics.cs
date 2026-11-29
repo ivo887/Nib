@@ -19,38 +19,64 @@ namespace Nib.App.Diagnostics;
 internal sealed class UiStallWatchdog : IDisposable
 {
     private readonly DispatcherQueue _ui;
+    private readonly object _gate = new();
     private Thread? _thread;
+    private int _generation;
     private volatile bool _running;
 
     public UiStallWatchdog(DispatcherQueue ui) => _ui = ui;
 
     public void Start()
     {
-        if (_running) return;
-        _running = true;
-        _thread = new Thread(Loop) { IsBackground = true, Name = "Nib UI watchdog", Priority = ThreadPriority.AboveNormal };
-        _thread.Start();
+        lock (_gate)
+        {
+            if (_running) return;
+            _running = true;
+            int gen = ++_generation;
+            _thread = new Thread(() => Loop(gen)) { IsBackground = true, Name = "Nib UI watchdog", Priority = ThreadPriority.AboveNormal };
+            _thread.Start();
+        }
     }
 
-    public void Stop() => _running = false;
+    public void Stop()
+    {
+        lock (_gate)
+        {
+            _running = false;
+            _generation++;
+        }
+    }
 
-    private void Loop()
+    private void Loop(int gen)
     {
         using var done = new AutoResetEvent(false);
-        while (_running)
+        var alive = new int[] { 1 };
+        try
         {
-            long t0 = Stopwatch.GetTimestamp();
-            if (!_ui.TryEnqueue(DispatcherQueuePriority.High, () => done.Set())) break;
-            done.WaitOne(2000);
-            double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
-            var pc = PerfCounters.Instance;
-            pc.UiStall.Record(ms);
-            if (ms > 8)
+            while (_running && Volatile.Read(ref _generation) == gen)
             {
-                pc.LastUiStallMs = ms;
-                NibEventSource.Log.UiThreadStall(ms);
+                long t0 = Stopwatch.GetTimestamp();
+                if (!_ui.TryEnqueue(DispatcherQueuePriority.High, () =>
+                {
+                    if (Volatile.Read(ref alive[0]) == 0) return;
+                    try { done.Set(); } catch (ObjectDisposedException) { }
+                })) break;
+                done.WaitOne(2000);
+                if (!_running || Volatile.Read(ref _generation) != gen) break;
+                double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
+                var pc = PerfCounters.Instance;
+                pc.UiStall.Record(ms);
+                if (ms > 8)
+                {
+                    pc.LastUiStallMs = ms;
+                    NibEventSource.Log.UiThreadStall(ms);
+                }
+                Thread.Sleep(4);
             }
-            Thread.Sleep(4);
+        }
+        finally
+        {
+            Volatile.Write(ref alive[0], 0);
         }
     }
 
@@ -60,13 +86,15 @@ internal sealed class UiStallWatchdog : IDisposable
 /// <summary>Developer-only overlay (Ctrl+Alt+Shift+F12): frame time, ink latency, UI stalls, tile and device info.</summary>
 internal sealed class DebugOverlay
 {
+    private readonly FrameworkElement _container;
     private readonly TextBlock _text;
     private readonly DispatcherQueueTimer _timer;
     private readonly UiStallWatchdog _watchdog;
     private readonly Func<string> _extra;
 
-    public DebugOverlay(TextBlock text, DispatcherQueue ui, UiStallWatchdog watchdog, Func<string> extra)
+    public DebugOverlay(FrameworkElement container, TextBlock text, DispatcherQueue ui, UiStallWatchdog watchdog, Func<string> extra)
     {
+        _container = container;
         _text = text;
         _watchdog = watchdog;
         _extra = extra;
@@ -75,14 +103,24 @@ internal sealed class DebugOverlay
         _timer.Tick += (_, _) => Update();
     }
 
-    public bool IsVisible => _text.Visibility == Visibility.Visible;
+    public bool IsVisible => _container.Visibility == Visibility.Visible && !Nib.App.Shell.UiAnimator.IsHiding(_container);
 
     public void Toggle(bool? show = null)
     {
         bool on = show ?? !IsVisible;
-        _text.Visibility = on ? Visibility.Visible : Visibility.Collapsed;
-        if (on) { _watchdog.Start(); _timer.Start(); Update(); }
-        else { _watchdog.Stop(); _timer.Stop(); }
+        if (on)
+        {
+            Nib.App.Shell.UiAnimator.ShowOverlay(_container, slideY: -6f);
+            _watchdog.Start();
+            _timer.Start();
+            Update();
+        }
+        else
+        {
+            _watchdog.Stop();
+            _timer.Stop();
+            Nib.App.Shell.UiAnimator.HideOverlay(_container, slideY: -6f);
+        }
     }
 
     private void Update()

@@ -13,103 +13,235 @@
             <RowDefinition Height="*" />
         </Grid.RowDefinitions>
 
-        <!-- Title bar: notebook rail toggle, notebook / section navigator, page title, (tools when docked on top), drag area, caption buttons. -->
-        <Grid x:Name="TitleBar" Grid.Row="0" Background="Transparent">
-            <Grid.ColumnDefinitions>
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="Auto" />
-                <ColumnDefinition Width="*" />
-                <ColumnDefinition x:Name="CaptionColumn" Width="138" />
-            </Grid.ColumnDefinitions>
-            <Button x:Name="SidebarToggle" Grid.Column="0" Width="40" Height="40" Margin="4,0,0,0" Padding="0"
-                    Background="Transparent" BorderThickness="0" Click="SidebarToggle_Click"
-                    ToolTipService.ToolTip="Show or hide the notebook list (Ctrl+Shift+B)" AutomationProperties.Name="Show or hide notebooks">
-                <FontIcon Glyph="&#xE700;" FontSize="16" />
-            </Button>
-            <Button x:Name="NavButton" Grid.Column="1" Height="36" Margin="2,0,4,0" Padding="10,0" Background="Transparent" BorderThickness="0"
-                    VerticalAlignment="Center" Click="NavButton_Click"
-                    ToolTipService.ToolTip="Notebooks, sections and pages" AutomationProperties.Name="Notebooks, sections and pages">
-                <StackPanel Orientation="Horizontal" Spacing="8">
-                    <FontIcon Glyph="&#xE8F1;" FontSize="15" />
-                    <TextBlock x:Name="NavText" Text="Notebook" MaxWidth="240" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
-                    <FontIcon Glyph="&#xE70D;" FontSize="10" VerticalAlignment="Center" />
-                </StackPanel>
-            </Button>
-            <TextBox x:Name="TitleBox" Grid.Column="2" MinWidth="120" MaxWidth="320" Width="220" Margin="4,0,8,0"
-                     VerticalAlignment="Center" PlaceholderText="Untitled page" BorderThickness="0"
-                     Background="Transparent" FontSize="15" FontWeight="SemiBold"
-                     TextChanged="TitleBox_TextChanged" AutomationProperties.Name="Page title" />
-            <ContentControl x:Name="TitleToolbarHost" Grid.Column="3" VerticalAlignment="Center"
-                            HorizontalContentAlignment="Stretch" IsTabStop="False" />
-            <Border x:Name="DragRegion" Grid.Column="4" Background="Transparent" />
+        <!-- Glass style only: two soft color orbs over the deep backdrop (Root's background), for the glass panels to refract.
+             Behind everything and never hit-testable; collapsed under Fluent. -->
+        <Grid x:Name="GlassBackdropLayer" Grid.RowSpan="2" IsHitTestVisible="False" Visibility="Collapsed">
+            <Rectangle x:Name="GlassOrbPurple" />
+            <Rectangle x:Name="GlassOrbBlue" />
         </Grid>
 
-        <!-- Notebook rail (left; right when swapped for left-handed use): a strip of badges that widens to names. -->
-        <SplitView x:Name="RailSplit" Grid.Row="1" IsPaneOpen="True" DisplayMode="Inline" OpenPaneLength="220" CompactPaneLength="56"
-                   PaneBackground="Transparent" PanePlacement="Left">
-            <SplitView.Pane>
-                <shell:NotebookRail x:Name="RailControl" />
-            </SplitView.Pane>
+        <!--
+          Top bar (zero caption-button overlap at every width):
+            Col 0: Navigator toggle
+            Col 1 (1*): Left Notebook/Section/Page summary (inline-editable title + breadcrumb)
+            Col 2 (2*): Center Copilot-style Quick-Switch search pill with dynamic accent/notebook gradient curve
+            Col 3 (Auto): Auto-hiding Zoom indicator, Page/View menu, Settings gear
+          Right margin of TitleBarContent is kept in sync with AppWindow.TitleBar.RightInset.
+        -->
+        <Border x:Name="TitleBarBorder" Grid.Row="0" Background="Transparent"
+                BorderThickness="0,0,0,1">
+            <Grid x:Name="TitleBar" Background="Transparent">
+                <Grid x:Name="TitleBarContent" Margin="8,0,142,0" ColumnSpacing="6">
+                    <Grid.ColumnDefinitions>
+                        <ColumnDefinition Width="Auto" />
+                        <ColumnDefinition x:Name="SummaryColumn" Width="1*" MinWidth="0" MaxWidth="260" />
+                        <ColumnDefinition x:Name="SearchColumn" Width="2*" MinWidth="32" />
+                        <ColumnDefinition Width="Auto" />
+                    </Grid.ColumnDefinitions>
 
-            <Grid x:Name="ContentColumn">
+                    <!-- Col 0: Navigator toggle -->
+                    <ToggleButton x:Name="NavigatorToggle" Grid.Column="0" Width="34" Height="34" CornerRadius="6" Padding="0"
+                                  Background="Transparent" BorderThickness="0" VerticalAlignment="Center" Click="NavigatorToggle_Click"
+                                  ToolTipService.ToolTip="Show or hide navigator (Ctrl+Shift+B)" AutomationProperties.Name="Show or hide navigator">
+                        <FontIcon Glyph="&#xE700;" FontSize="14" />
+                    </ToggleButton>
+
+                    <!-- Col 1: Left notebook/section/page summary -->
+                    <Grid x:Name="DocumentHeader" Grid.Column="1" HorizontalAlignment="Stretch" VerticalAlignment="Center">
+                        <Grid.RowDefinitions>
+                            <RowDefinition Height="Auto" />
+                            <RowDefinition Height="Auto" />
+                        </Grid.RowDefinitions>
+                        <Button x:Name="BreadcrumbButton" Grid.Row="0" Height="18" Padding="5,0" Margin="0,-1,0,0" CornerRadius="4"
+                                Background="Transparent" BorderThickness="0" HorizontalAlignment="Left" Click="BreadcrumbButton_Click"
+                                ToolTipService.ToolTip="Open navigator" AutomationProperties.Name="Current notebook and section">
+                            <Grid ColumnSpacing="5">
+                                <Grid.ColumnDefinitions>
+                                    <ColumnDefinition Width="Auto" />
+                                    <ColumnDefinition Width="*" />
+                                </Grid.ColumnDefinitions>
+                                <Ellipse x:Name="BreadcrumbDot" Grid.Column="0" Width="6" Height="6" VerticalAlignment="Center" />
+                                <TextBlock x:Name="BreadcrumbText" Grid.Column="1" Text="Notebook › Section" FontSize="11" Opacity="0.62"
+                                           TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                            </Grid>
+                        </Button>
+                        <Border x:Name="TitleEditFrame" Grid.Row="1" CornerRadius="5" BorderThickness="1" BorderBrush="Transparent"
+                                Background="Transparent" HorizontalAlignment="Left" Height="24"
+                                PointerEntered="TitleEditFrame_PointerEntered" PointerExited="TitleEditFrame_PointerExited">
+                            <Grid>
+                                <!-- MinHeight 0: TextBox's style minimum is 32 px, which overrode Height and spilled the text out of the
+                                     24 px frame (the rename box looked cut off). -->
+                                <TextBox x:Name="TitleBox" MinWidth="24" Height="24" MinHeight="0"
+                                         Padding="6,2,20,2" VerticalAlignment="Center" VerticalContentAlignment="Center"
+                                         TextAlignment="Left" PlaceholderText="Untitled page" BorderThickness="0"
+                                         CornerRadius="5" Background="Transparent" FontSize="13" FontWeight="SemiBold"
+                                         ToolTipService.ToolTip="Click to rename page"
+                                         TextChanged="TitleBox_TextChanged" GotFocus="TitleBox_GotFocus" LostFocus="TitleBox_LostFocus"
+                                         KeyDown="TitleBox_KeyDown" AutomationProperties.Name="Page title" />
+                                <FontIcon x:Name="TitleEditCue" Glyph="&#xE70F;" FontSize="10"
+                                          HorizontalAlignment="Right" VerticalAlignment="Center" Margin="0,0,5,0" IsHitTestVisible="False" />
+                            </Grid>
+                        </Border>
+                    </Grid>
+
+                    <!-- Col 2: Center Quick-Switch search pill with calm Fluent surface and subtle hover accent -->
+                    <Button x:Name="QuickSwitchButton" Grid.Column="2" Height="32" CornerRadius="8" Padding="0"
+                            HorizontalAlignment="Center" VerticalAlignment="Center" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
+                            Background="Transparent" BorderThickness="0" Click="QuickSwitchButton_Click"
+                            PointerEntered="QuickSwitchButton_PointerEntered" PointerExited="QuickSwitchButton_PointerExited"
+                            ToolTipService.ToolTip="Search pages, tags, recent, favorites &amp; commands (Ctrl+K)" AutomationProperties.Name="Search and quick switch">
+                        <Grid Height="32">
+                            <Border x:Name="SearchPillSurface" CornerRadius="8" BorderThickness="1" Padding="10,0,7,0">
+                                <Grid x:Name="SearchPillInnerGrid" ColumnSpacing="7">
+                                    <Grid.ColumnDefinitions>
+                                        <ColumnDefinition Width="Auto" />
+                                        <ColumnDefinition Width="*" />
+                                        <ColumnDefinition Width="Auto" />
+                                    </Grid.ColumnDefinitions>
+                                    <FontIcon x:Name="SearchPillIcon" Grid.Column="0" Glyph="&#xE721;" FontSize="12.5" Opacity="0.62"
+                                              VerticalAlignment="Center" HorizontalAlignment="Center" />
+                                    <TextBlock x:Name="QuickSwitchLabel" Grid.Column="1" Text="Search pages, tags &amp; commands"
+                                               FontSize="12.5" Opacity="0.64" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
+                                    <Border x:Name="QuickSwitchHintBadge" Grid.Column="2" CornerRadius="4" BorderThickness="1,1,1,2" Padding="5,1,5,1.5"
+                                            VerticalAlignment="Center" Opacity="0.72" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
+                                        <TextBlock Text="Ctrl K" FontSize="10.5" />
+                                    </Border>
+                                </Grid>
+                            </Border>
+                            <Border x:Name="SearchPillGlow" Visibility="Collapsed" BorderThickness="0" IsHitTestVisible="False" />
+                            <Border x:Name="SearchPillAccentLine" CornerRadius="8" BorderThickness="0,0,0,1" IsHitTestVisible="False" />
+                        </Grid>
+                    </Button>
+
+                    <!-- Col 3: Auto-hiding Zoom indicator, View menu, Settings gear -->
+                    <StackPanel x:Name="TitleUtilityBar" Grid.Column="3" Orientation="Horizontal" Spacing="2" VerticalAlignment="Center">
+                        <Button x:Name="ZoomButton" Height="32" CornerRadius="6" Padding="8,0" Background="Transparent" BorderThickness="0"
+                                Visibility="Collapsed" VerticalAlignment="Center" Click="ZoomButton_Click"
+                                PointerEntered="ZoomButton_PointerEntered" PointerExited="ZoomButton_PointerExited"
+                                ToolTipService.ToolTip="Zoom (100%) · Ctrl+Alt+Plus / Ctrl+Alt+Minus / Ctrl+Alt+0" AutomationProperties.Name="Zoom">
+                            <StackPanel Orientation="Horizontal" Spacing="5">
+                                <FontIcon Glyph="&#xE71E;" FontSize="13" />
+                                <TextBlock x:Name="ZoomText" Text="100%" FontSize="12.5" VerticalAlignment="Center" />
+                                <FontIcon Glyph="&#xE70D;" FontSize="9" Opacity="0.68" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Button x:Name="ViewMenuButton" Height="32" CornerRadius="6" Padding="8,0" Background="Transparent" BorderThickness="0"
+                                VerticalAlignment="Center" Click="ViewMenuButton_Click"
+                                ToolTipService.ToolTip="Page background, zoom, focus mode (F11) &amp; view options" AutomationProperties.Name="Page and view menu">
+                            <StackPanel Orientation="Horizontal" Spacing="4">
+                                <FontIcon Glyph="&#xE8A9;" FontSize="13.5" />
+                                <FontIcon Glyph="&#xE70D;" FontSize="9" Opacity="0.68" VerticalAlignment="Center" />
+                            </StackPanel>
+                        </Button>
+                        <Rectangle x:Name="TitleDivider" Width="1" Height="16" Margin="2,0" Opacity="0.7" VerticalAlignment="Center"
+                                   Fill="{ThemeResource DividerStrokeColorDefaultBrush}" />
+                        <Button x:Name="SettingsButton" Width="32" Height="32" CornerRadius="6" Padding="0" Background="Transparent" BorderThickness="0"
+                                VerticalAlignment="Center" Click="SettingsButton_Click"
+                                ToolTipService.ToolTip="Settings" AutomationProperties.Name="Settings">
+                            <FontIcon Glyph="&#xE713;" FontSize="14" />
+                        </Button>
+                    </StackPanel>
+                </Grid>
+            </Grid>
+        </Border>
+
+        <!-- Zero-jitter GPU-composited Navigator drawer + Page workspace (replaces SplitView to eliminate resize jitter) -->
+        <Grid x:Name="WorkspaceHost" Grid.Row="1">
+            <Grid.ColumnDefinitions>
+                <ColumnDefinition x:Name="PinnedLeftCol" Width="0" />
+                <ColumnDefinition Width="*" />
+                <ColumnDefinition x:Name="PinnedRightCol" Width="0" />
+            </Grid.ColumnDefinitions>
+
+            <Grid x:Name="ContentColumn" Grid.Column="1">
                 <Grid.RowDefinitions>
-                    <RowDefinition x:Name="TabsRow" Height="Auto" />
+                    <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
-                <shell:SectionTabs x:Name="TabsControl" Grid.Row="0" />
+                <!-- Optional section tabs bar (hidden by default; toggleable in View menu / Settings). -->
+                <shell:SectionTabs x:Name="TabsControl" Grid.Row="0" Visibility="Collapsed" />
 
-                <!-- Page list on the other side of the page. -->
-                <SplitView x:Name="PageSplit" Grid.Row="1" IsPaneOpen="True" DisplayMode="Inline" OpenPaneLength="240"
-                           PaneBackground="Transparent" PanePlacement="Right">
-                    <SplitView.Pane>
-                        <shell:PagePane x:Name="PagesControl" />
-                    </SplitView.Pane>
-
-                    <Grid x:Name="WorkGrid">
-                        <Grid.RowDefinitions>
-                            <RowDefinition Height="Auto" />
-                            <RowDefinition Height="*" />
-                            <RowDefinition Height="Auto" />
-                        </Grid.RowDefinitions>
-                        <Grid.ColumnDefinitions>
-                            <ColumnDefinition Width="Auto" />
-                            <ColumnDefinition Width="*" />
-                            <ColumnDefinition Width="Auto" />
-                        </Grid.ColumnDefinitions>
-
-                        <!-- The page is a rounded card floating on the window material (Mica), like Windows 11 apps. -->
-                        <Border x:Name="PageCard" Grid.Row="1" Grid.Column="1" CornerRadius="8" BorderThickness="1" Margin="4,0,8,8"
-                                BorderBrush="{ThemeResource CardStrokeColorDefaultBrush}">
-                        <!-- The page: GPU ink surface plus a thin XAML overlay for the text editor and selection tools. -->
-                        <Grid x:Name="PageHost">
+                <!-- Page surface + floating overlays (flush edge-to-edge so DXGI SwapChainPanel never bleeds past rounded borders). -->
+                <Border x:Name="PageCard" Grid.Row="1" CornerRadius="0" BorderThickness="0" Margin="0">
+                    <Grid x:Name="PageHost">
+                        <!-- The page surface. SurfaceHost takes the page's mouse input in XAML and carries the composition visual Windows'
+                             touchpad tracker listens on (TouchpadGestureBridge); a transparent background keeps it hit-testable. -->
+                        <shell:CanvasSurfaceHost x:Name="SurfaceHost" Background="Transparent">
                             <canvas:CanvasSwapChainPanel x:Name="InkPanel" AutomationProperties.Name="Page" />
-                            <Canvas x:Name="Overlay" />
-                            <Border x:Name="SelectionBar" Visibility="Collapsed" CornerRadius="8" Padding="4"
-                                    Background="{ThemeResource AcrylicInAppFillColorDefaultBrush}"
-                                    BorderBrush="{ThemeResource SurfaceStrokeColorDefaultBrush}" BorderThickness="1"
-                                    HorizontalAlignment="Left" VerticalAlignment="Top">
-                                <StackPanel x:Name="SelectionBarItems" Orientation="Horizontal" Spacing="2" />
-                            </Border>
-                            <Border x:Name="Toast" Visibility="Collapsed" CornerRadius="8" Padding="12,6" Margin="0,0,0,24"
-                                    HorizontalAlignment="Center" VerticalAlignment="Bottom" IsHitTestVisible="False"
-                                    Background="{ThemeResource SystemControlBackgroundBaseHighBrush}">
-                                <TextBlock x:Name="ToastText" Foreground="{ThemeResource SystemControlForegroundAltHighBrush}" />
-                            </Border>
-                            <TextBlock x:Name="DebugText" Visibility="Collapsed" IsHitTestVisible="False" Margin="8"
-                                       HorizontalAlignment="Right" VerticalAlignment="Top" FontFamily="Consolas" FontSize="12"
-                                       Foreground="#FF00A000" />
-                        </Grid>
-                        </Border>
+                        </shell:CanvasSurfaceHost>
+                        <Canvas x:Name="Overlay" />
 
-                        <!-- Tool dock when it is not in the title bar: bottom, left, right, or (in focus mode) any edge. Floats over the page. -->
-                        <ContentControl x:Name="EdgeToolbarHost" Grid.Row="2" Grid.Column="1" HorizontalAlignment="Center"
-                                        VerticalAlignment="Center" IsTabStop="False" Margin="0,0,0,8" />
+                        <!-- Scrollbars stay hidden (Visual Opacity 0) until hovered with the mouse or actively scrolled. -->
+                        <ScrollBar x:Name="HorizontalCanvasScroll" Orientation="Horizontal" IndicatorMode="MouseIndicator"
+                                   HorizontalAlignment="Stretch" VerticalAlignment="Bottom" Margin="0,0,14,0" Visibility="Collapsed"
+                                   SmallChange="60" LargeChange="320" Scroll="CanvasScroll_Scroll"
+                                   PointerEntered="CanvasScroll_PointerEntered" PointerExited="CanvasScroll_PointerExited"
+                                   AutomationProperties.Name="Horizontal scroll" />
+                        <ScrollBar x:Name="VerticalCanvasScroll" Orientation="Vertical" IndicatorMode="MouseIndicator"
+                                   HorizontalAlignment="Right" VerticalAlignment="Stretch" Margin="0,0,0,14" Visibility="Collapsed"
+                                   SmallChange="60" LargeChange="320" Scroll="CanvasScroll_Scroll"
+                                   PointerEntered="CanvasScroll_PointerEntered" PointerExited="CanvasScroll_PointerExited"
+                                   AutomationProperties.Name="Vertical scroll" />
+
+                        <!-- Interactive minimap / page-boundary indicator for zoomed or large pages. -->
+                        <shell:PageMinimap x:Name="MinimapControl" HorizontalAlignment="Right" VerticalAlignment="Bottom"
+                                           Margin="16,16,18,20" Canvas.ZIndex="15" />
+
+                        <!-- Translucent edge snap guide shown while dragging the floating toolbar. -->
+                        <Border x:Name="DockSnapPreview" Visibility="Collapsed" IsHitTestVisible="False"
+                                CornerRadius="12" BorderThickness="2" Margin="12" Canvas.ZIndex="18"
+                                Background="#262B6CB0" BorderBrush="#992B6CB0" />
+
+                        <!-- Floating, edge-draggable toolbar dock over the canvas (zero canvas reflow). -->
+                        <ContentControl x:Name="EdgeToolbarHost" HorizontalAlignment="Center" VerticalAlignment="Top"
+                                        IsTabStop="False" Margin="14" Canvas.ZIndex="20" />
+
+                        <Border x:Name="SelectionBar" Visibility="Collapsed" CornerRadius="10" Padding="6,4"
+                                BorderThickness="1"
+                                HorizontalAlignment="Left" VerticalAlignment="Top" Canvas.ZIndex="25">
+                            <StackPanel x:Name="SelectionBarItems" Orientation="Horizontal" Spacing="2" />
+                        </Border>
+                        <Border x:Name="Toast" Visibility="Collapsed" CornerRadius="8" Padding="14,8" Margin="0,0,0,26"
+                                HorizontalAlignment="Center" VerticalAlignment="Bottom" IsHitTestVisible="False"
+                                BorderThickness="1" Canvas.ZIndex="30">
+                            <!-- Long messages (export paths, storage warnings) wrap at a readable measure instead of running off a
+                                 narrow window; short ones still size to their text. -->
+                            <TextBlock x:Name="ToastText" FontSize="13" MaxWidth="440" TextWrapping="WrapWholeWords"
+                                       TextAlignment="Center" MaxLines="3" TextTrimming="CharacterEllipsis" />
+                        </Border>
+                        <!-- Bottom-left: the only corner no other floating chrome claims. Top-right sat on top of the toolbar's
+                             right end (export/search buttons slid under it); insets mirror the minimap in the opposite corner. -->
+                        <Border x:Name="DebugBadge" Visibility="Collapsed" IsHitTestVisible="False" Margin="18,16,16,20"
+                                CornerRadius="8" Padding="8,5" Background="#B8161618" BorderBrush="#26FFFFFF" BorderThickness="1"
+                                HorizontalAlignment="Left" VerticalAlignment="Bottom" Canvas.ZIndex="35">
+                            <TextBlock x:Name="DebugText" FontFamily="Consolas" FontSize="11.5" Foreground="#FF6CE889" />
+                        </Border>
                     </Grid>
-                </SplitView>
+                </Border>
             </Grid>
-        </SplitView>
+
+            <!-- Light-dismiss catcher when the navigator is open in overlay mode. Clear, not a dimming scrim: the floating
+                 navigator is a non-blocking side panel (like Windows' own overlay panes), so the page keeps its brightness and
+                 opening, closing or pinning the pane never changes it. The pane separates from the page with an edge shadow. -->
+            <Border x:Name="NavScrim" Grid.Column="0" Grid.ColumnSpan="3" Visibility="Collapsed"
+                    Background="Transparent" Canvas.ZIndex="40" Tapped="NavScrim_Tapped" />
+
+            <!-- Navigator drawer: GPU-composited overlay by default (zero canvas resize/jitter); sits in col 0 or col 2 when pinned -->
+            <Border x:Name="NavDrawerHost" Grid.Column="0" Grid.ColumnSpan="3" Width="320"
+                    HorizontalAlignment="Left" VerticalAlignment="Stretch" Visibility="Collapsed" Canvas.ZIndex="45">
+                <Grid>
+                    <shell:NavigatorPanel x:Name="NavigatorControl" />
+                    <!-- Soft shadow just outside the floating pane's page-side edge. A Canvas doesn't clip, so the shade can sit
+                         beyond the pane and still slide and fade with it. Collapsed while pinned. -->
+                    <Canvas x:Name="NavEdgeShadeHost" IsHitTestVisible="False" Visibility="Collapsed">
+                        <Rectangle x:Name="NavEdgeShade" Width="18" />
+                    </Canvas>
+                </Grid>
+            </Border>
+        </Grid>
+
+        <!-- Quick-switch command palette (Ctrl+K) modal overlay -->
+        <shell:CommandPalette x:Name="PaletteControl" Grid.Row="0" Grid.RowSpan="2" Canvas.ZIndex="100" />
     </Grid>
 </Window>

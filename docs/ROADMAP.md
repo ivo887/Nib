@@ -19,7 +19,7 @@ budget doesn't ship until it fits the budget.
   button is configurable (eraser, lasso, or none).
 - Lasso: move, scale, rotate, recolor, copy/cut/paste, delete, plus undo for each of these.
 - Insert space: drag down/right to push ink and text away, or up/left to pull it back.
-- Unlimited per-page undo/redo.
+- Per-page undo/redo (1,000 steps per page, kept for the 32 most recently left pages).
 - Hover cursor shaped and sized like the nib.
 
 **Touch and input**

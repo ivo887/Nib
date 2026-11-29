@@ -23,7 +23,7 @@ using Nib.Storage;
 
 namespace Nib.App.Ink;
 
-public enum ToolKind { Pen, Highlighter, Eraser, Lasso, Text, InsertSpace }
+public enum ToolKind { Pen, Highlighter, Eraser, Lasso, Text, InsertSpace, Shapes, Fill }
 
 /// <summary>Immutable tool configuration. The UI swaps the whole object; the ink thread reads it at pointer-down, so a change applies to the very next stroke.</summary>
 public sealed record ToolState(
@@ -44,7 +44,10 @@ public sealed record ToolState(
     bool ShapeSnap = true,
     int ShapeHoldMs = 600,
     bool SnapLineAngles = true,
-    TiltSettings? Tilt = null);
+    TiltSettings? Tilt = null,
+    uint FillColor = 0xFFFFE08A,
+    float FillGapDips = 4f,
+    bool FillShapes = false);
 
 /// <summary>Callbacks from the ink thread. The engine always invokes them on the UI thread.</summary>
 public interface IInkEngineHost
@@ -53,14 +56,17 @@ public interface IInkEngineHost
     /// <summary>Selection bounds in surface DIPs, or null when nothing is selected.</summary>
     void OnSelectionChanged(Windows.Foundation.Rect? bounds);
     void OnTextEditRequested(TextContainer container, ViewState view, bool isNew, int caretParagraph);
+    /// <summary>Asks the UI thread to commit the active text box (e.g., when switching tools or drawing on the canvas).</summary>
+    void OnTextCommitRequested();
     /// <summary>The engine ended editing on its own (page switch); the editor should close without committing.</summary>
     void OnTextEditEnded();
     void OnViewChanged(ViewState view);
+    void OnLayoutChanged(PageLayout layout);
     void OnContextMenuRequested(Windows.Foundation.Point position, bool hasSelection, bool canPaste);
     void OnPageShown(long pageId, string title, PageLayout layout);
     void OnStatus(string message);
-    /// <summary>The mouse or pen entered or left the page (used to hide the Windows cursor when Nib draws its own).</summary>
-    void OnPageHoverChanged(bool over);
+    /// <summary>Updated canvas scrollbar ranges and thumb positions (coalesced on the UI thread).</summary>
+    void OnScrollStateChanged(ScrollState scroll);
 }
 
 /// <summary>
@@ -71,8 +77,6 @@ public interface IInkEngineHost
 /// </summary>
 internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
 {
-    private const int PageCacheSize = 6;
-
     private readonly DispatcherQueue _ui;
     private readonly DispatcherQueueController _controller;
     private readonly DispatcherQueue _ink;
@@ -87,35 +91,86 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     private InputPointerSource? _input;
     private PointerPredictor? _predictor;
     private PerformanceMode? _perf;
+    private FramePacer? _pacer;
+    private DispatcherQueueHandler? _pacedFrame;
+    private bool _penDownHousekeeping;
+    private bool _recoveringDevice;
     private bool _perfEnabled;
+    private bool _allowCompositorBoost = true;
+    private bool _trimOnMinimize = true;
+    private bool _canvasMotionEnabled = true;
+    private double _canvasAnimMs = 175.0;
+    private int _pageCacheSize = 6;
+    private int _maxPreloadStrokes = 30_000;
+    private int _workerParallelism = 4;
+    private HardwareTuning? _pendingTuning;
     private uint[] _perfCores = Array.Empty<uint>();
     private float _predictionMs;
     private double _lastRefreshHz;
+    private bool _viewAnimActive;
+    private ViewState _viewAnimFrom, _viewAnimTo;
+    private float _viewAnimAnchorX, _viewAnimAnchorY;
+    private long _viewAnimStartTicks;
+    private double _viewAnimDurationMs;
+    /// <summary>The running view animation is a scrollbar/minimap glide whose target follows the pointer instead of being cancelled by it.</summary>
+    private bool _viewAnimRetargetable;
+    /// <summary>A scrollbar thumb or minimap drag is held: the infinite-canvas scroll extent stays locked so the thumb tracks 1:1.</summary>
+    private bool _scrubbing;
+    private float _tiltRawX, _tiltRawY, _tiltAppX, _tiltAppY;
+    private string? _tiltSource;
     private readonly ViewController _view = new();
     private readonly TouchGestureEngine _gestures;
     private readonly PalmRejection _palm = new();
     private readonly InertiaAnimator _inertia = new();
+    private readonly WheelScrollAnimator _wheel = new();
+    private Vector2 _lastZoomAnchor;
+    private bool _hasZoomAnchor;
     private readonly InkProcessor _processor = new();
     private readonly StrokeEraser _eraser = new();
     private readonly Selection _selection = new();
     private readonly Dictionary<long, Page> _cache = new();
     /// <summary>Undo history of pages evicted from the cache. Commands address strokes and text by id, so they
-    /// apply unchanged to the reloaded page: undo stays unlimited per page for the whole session.</summary>
-    private readonly Dictionary<long, UndoStack> _evictedUndo = new();
+    /// apply unchanged to the reloaded page. Kept for the most recently evicted pages only, so memory stays bounded.</summary>
+    private readonly Dictionary<long, (UndoStack Undo, long Order)> _evictedUndo = new();
+    private const int EvictedUndoPages = 32;
+    private long _evictions;
     private readonly LinkedList<long> _lru = new();
     private readonly Dictionary<long, ViewState> _viewMemory = new();
     private readonly Dictionary<int, TagDefinition> _tags = new();
     private Page? _page;
+    private long _forgottenActivePageId;
     private AutosaveTracker? _tracker;
     private DispatcherQueueTimer? _saveTimer;
     private DispatcherQueueTimer? _settleTimer;
+    private DispatcherQueueTimer? _scrollFlushTimer;
     private DispatcherQueueTimer? _holdTimer; // watches for the pen resting at the end of a stroke (shape snapping)
     private long _requestedPageId;
     private bool _renderQueued;
+    private bool _pacedRenderPending;
+    private long _lastPresentTicks;
     private long _pendingInputTicks;
     private long _lastAnimTicks;
     private bool _dark, _trueBlack;
+    private bool _hasPendingColors;
+    private uint _deskLight, _deskDark, _accentLight, _accentDark, _paperDark = 0xFF1C1C21u;
     private float _w = 1, _h = 1, _scale = 1;
+    private readonly object _resizeGate = new();
+    private bool _hasPendingResize;
+    private float _pendingW, _pendingH, _pendingScale;
+    private RectF _infiniteScrollExtent = RectF.Empty;
+    private RectF _cachedContentBounds = RectF.Empty;
+    private long _cachedContentPageId;
+    private int _cachedContentVersion = -1;
+    private ScrollState _lastPostedScroll;
+    private bool _hasPostedScroll;
+    private int _scrollPostPending;
+    private long _lastScrollDispatchTicks;
+    private long _lastTouchpadScrollTicks; // ink thread: last scroll-state post during a tracker gesture
+    private ScrollState _latestScroll;
+    private int _selectionPostPending;
+    private readonly object _selectionGate = new();
+    private Windows.Foundation.Rect? _latestSelectionRect;
+    private PointerPoint? _latestPenPoint;
     private bool _penPressureKnown;
     private long _editingId;
     private TextContainer? _editingOriginal;
@@ -126,14 +181,25 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     private static List<Stroke> s_clipStrokes = new();
     private static List<TextContainer> s_clipTexts = new();
 
-    public bool IsReady => _renderer is not null;
     /// <summary>Width (DIPs) of the most recently presented frame; read by the perf harness.</summary>
     public float LastFrameWidth { get; private set; }
     public string DeviceDescription { get; private set; } = "";
     /// <summary>For the debug overlay only (read from the UI thread; a stale value is harmless).</summary>
     public int StrokeCount => _page?.Strokes.Count ?? 0;
-    /// <summary>Debug overlay: prediction horizon in use and the performance-mode state.</summary>
-    public string InputDescription => $"prediction {_predictionMs:0} ms · {_perf?.Describe() ?? "starting"}";
+    /// <summary>Debug overlay: prediction horizon, performance mode and live pen tilt telemetry.</summary>
+    public string InputDescription
+    {
+        get
+        {
+            string baseText = $"prediction {_predictionMs:0} ms · {_perf?.Describe() ?? "starting"} · touchpad gestures via Windows tracker: {TouchpadGestureCount}";
+            if (Volatile.Read(ref _tiltSource) is { } src)
+            {
+                var (lean, az) = TiltMath.ToLeanAndAzimuth(_tiltAppX, _tiltAppY);
+                return $"{baseText}\ntilt ({src}): raw=({_tiltRawX:0.0}°, {_tiltRawY:0.0}°) → ({_tiltAppX:0.0}°, {_tiltAppY:0.0}°) lean={lean:0.0}° az={az:0.0}°";
+            }
+            return baseText;
+        }
+    }
 
     /// <summary>Raised on the ink thread after a frame is presented (perf harness).</summary>
     public event Action<double>? FramePresented;
@@ -176,35 +242,55 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     /// <summary>Call on the UI thread once the panel has a size.</summary>
     public void Start(float width, float height, float scale, Action? onFirstFrame = null)
     {
+        // Precision Touchpad pan/pinch over the page comes from Windows' own touchpad handling (InteractionTracker, started
+        // by the window: TouchpadGestureBridge) through TouchpadBegin/Values/End.
         _ink.TryEnqueue(DispatcherQueuePriority.High, () =>
         {
             ThreadTuning.BoostCurrentThread("Nib ink");
             _device = GraphicsDevice.Create(out var desc);
             DeviceDescription = desc;
-            _device.DeviceLost += (_, _) => _ink.TryEnqueue(RecreateDevice);
+            _device.DeviceLost += OnDeviceLost;
             _renderer = new PageRenderer(_device) { Tags = _tags, WetPoints = () => _processor.PointSpan };
             _renderer.PostToInk = a => _ink.TryEnqueue(() => a());
-            _renderer.NeedFrame = RequestRender;
+            _renderer.NeedFrame = RequestPacedRender;
             _renderer.SetDarkMode(_dark, _trueBlack);
+            if (_hasPendingColors) _renderer.ApplyThemeColors(_deskLight, _deskDark, _accentLight, _accentDark, _paperDark);
+            if (_pendingTuning is { } tuning) _renderer.ApplyTuning(tuning);
             CreateSwapChain(width, height, scale);
 
             // Pen, touch and mouse for the page arrive on this thread, never on the UI thread.
+            // No Mouse here: a Precision Touchpad is a mouse-kind pointer, so with Mouse this source would take two-finger pans
+            // before Windows can hand them to the InteractionTracker (TouchpadGestureBridge). The window forwards the mouse from
+            // XAML instead (MousePressed and the other Mouse* methods).
             _input = _panel.CreateCoreIndependentInputSource(
-                InputPointerSourceDeviceKinds.Pen | InputPointerSourceDeviceKinds.Touch | InputPointerSourceDeviceKinds.Mouse);
+                InputPointerSourceDeviceKinds.Pen | InputPointerSourceDeviceKinds.Touch);
             _input.PointerPressed += OnPointerPressed;
             _input.PointerMoved += OnPointerMoved;
             _input.PointerReleased += OnPointerReleased;
             _input.PointerExited += OnPointerExited;
             _input.PointerEntered += OnPointerEntered;
             _input.PointerCaptureLost += OnPointerCaptureLost;
+            _input.PointerRoutedAway += OnPointerCaptureLost;     // routed to another source: its release never comes here
+            _input.PointerRoutedReleased += OnPointerCaptureLost;
             _input.PointerWheelChanged += OnPointerWheelChanged;
             ApplyCursorShape(Tool);
+            _lastCursorScreen = new Vector2(width * 0.5f, height * 0.5f);
             _predictor = PointerPredictor.CreateForInputPointerSource(_input);
             _lastRefreshHz = PerfCounters.Instance.RefreshHz;
             ApplyPrediction(Tool);
             ApplyUserTuning(Tool);
             _perf = new PerformanceMode(_ink);
-            _perf.Configure(_perfEnabled, _perfCores);
+            _perf.Configure(_perfEnabled, _perfCores, _allowCompositorBoost);
+            _pacedFrame = () =>
+            {
+                bool paced = _pacedRenderPending;
+                _pacedRenderPending = false;
+                if (paced || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || HasTouchpadPending) RenderNow();
+                else if (_touchpadActive) RequestAnimationFrame(); // tracker gesture: keep ticking every refresh, even between steps
+            };
+            // Low priority guarantees ALL pending Normal-priority InputPointerSource hardware events drain & coalesce first
+            // before RenderFrame executes — preventing win32k mouse/touchpad input buffer overflow or lag during fast flicks.
+            _pacer = new FramePacer(() => _ink.TryEnqueue(DispatcherQueuePriority.Low, _pacedFrame));
 
             _saveTimer = _ink.CreateTimer();
             _saveTimer.Interval = TimeSpan.FromMilliseconds(300);
@@ -212,9 +298,14 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
             _saveTimer.Tick += (_, _) => FlushAutosave();
 
             _settleTimer = _ink.CreateTimer();
-            _settleTimer.Interval = TimeSpan.FromMilliseconds(120);
+            _settleTimer.Interval = TimeSpan.FromMilliseconds(140);
             _settleTimer.IsRepeating = false;
             _settleTimer.Tick += (_, _) => SettleZoom();
+
+            _scrollFlushTimer = _ink.CreateTimer();
+            _scrollFlushTimer.Interval = TimeSpan.FromMilliseconds(28);
+            _scrollFlushTimer.IsRepeating = false;
+            _scrollFlushTimer.Tick += (_, _) => DispatchLatestScrollState();
 
             _holdTimer = _ink.CreateTimer();
             _holdTimer.Interval = TimeSpan.FromMilliseconds(80);
@@ -244,38 +335,119 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         // Opaque (alpha "ignore"): the page always covers the panel, and an opaque swap chain lets the
         // compositor skip blending it and, on GPUs that support it (Intel Xe2 does), scan it out from a
         // hardware overlay plane instead of copying it into the desktop image.
+        // 3 buffers with MaximumFrameLatency=1 prevents CreateDrawingSession from kernel-blocking on the ink thread when a
+        // frame finishes ahead of VBlank, while MaximumFrameLatency=1 still caps presentation latency to 1 frame.
         var swap = new CanvasSwapChain(_device!, _w, _h, 96f * scale,
-            Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 2, CanvasAlphaMode.Ignore);
+            Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, CanvasAlphaMode.Ignore);
         _renderer!.AttachSwapChain(swap, _w, _h, scale);
         _view.SetViewport(_w, _h);
         // The XAML property must be set on the UI thread; rendering into it from here is fine.
         _ui.TryEnqueue(() => _panel.SwapChain = swap);
     }
 
+    /// <summary>
+    /// The GPU device was lost (graphics driver updated or reset, GPU removed): rebuild everything that belongs to it.
+    /// Stroke geometry, text layouts, tiles, the wet layer and the swap chain are all tied to the device that made them.
+    /// </summary>
     private void RecreateDevice()
     {
+        _recoveringDevice = false;
         if (_renderer is null) return;
+        if (_device is not null) _device.DeviceLost -= OnDeviceLost;
         _device = GraphicsDevice.Create(out var desc);
         DeviceDescription = desc;
-        foreach (var p in _cache.Values)
-            foreach (var s in p.Strokes) { (s.RenderCache as IDisposable)?.Dispose(); s.RenderCache = null; }
+        _device.DeviceLost += OnDeviceLost;
+        foreach (var p in _cache.Values) ReleaseRenderCaches(p);
         _renderer.ResetDevice(_device);
         CreateSwapChain(_w, _h, _scale);
+        _renderer.ResetWet(); // a stroke being written is redrawn into a new wet layer
         RequestRender();
+    }
+
+    private void OnDeviceLost(CanvasDevice sender, object args) => _ink.TryEnqueue(ScheduleDeviceRecovery);
+
+    /// <summary>
+    /// Exception filter for GPU work on the ink thread. With a plain swap chain Win2D leaves noticing a lost device to the app:
+    /// the next draw or present throws. True (and recovery is queued) when <paramref name="e"/> is that; any other exception
+    /// propagates as before.
+    /// </summary>
+    private bool DeviceLost(Exception e)
+    {
+        var device = _device;
+        if (device is null) return false;
+        bool lost;
+        try { lost = device.IsDeviceLost(e.HResult); }
+        catch (Exception) { lost = false; }
+        if (lost) ScheduleDeviceRecovery();
+        return lost;
+    }
+
+    private void ScheduleDeviceRecovery()
+    {
+        if (_recoveringDevice) return;
+        _recoveringDevice = true;
+        _ink.TryEnqueue(DispatcherQueuePriority.High, RecreateDevice);
+    }
+
+    /// <summary>Drops the GPU objects cached on a page's strokes and text boxes; they are rebuilt when next drawn.</summary>
+    private static void ReleaseRenderCaches(Page p)
+    {
+        foreach (var s in p.Strokes) { (s.RenderCache as IDisposable)?.Dispose(); s.RenderCache = null; }
+        foreach (var t in p.Texts) { (t.RenderCache as IDisposable)?.Dispose(); t.RenderCache = null; }
+    }
+
+    /// <summary>Background thread: builds a loaded page's stroke geometry ahead of time. Best effort: what fails is built when drawn.</summary>
+    private static void TryPrepare(CanvasDevice device, Page p, int maxParallelism)
+    {
+        try { PageRenderer.Prepare(device, p, new StrokeGeometryBuilder(), maxParallelism); }
+        catch (Exception) { ReleaseRenderCaches(p); }
+    }
+
+    /// <summary>A page prepared on a device that has since been replaced must not keep that device's geometry.</summary>
+    private void DropStaleCaches(Page p, CanvasDevice? preparedOn)
+    {
+        if (preparedOn is not null && !ReferenceEquals(preparedOn, _device)) ReleaseRenderCaches(p);
     }
 
     /// <summary>Panel size or DPI changed (window resize, rotation, taskbar move, monitor change).</summary>
     public void Resize(float width, float height, float scale)
     {
+        float nw = MathF.Max(width, 1), nh = MathF.Max(height, 1);
+        lock (_resizeGate)
+        {
+            _pendingW = nw; _pendingH = nh; _pendingScale = scale;
+            _hasPendingResize = true;
+        }
         _ink.TryEnqueue(DispatcherQueuePriority.High, () =>
         {
             if (_renderer is null) return;
-            _w = MathF.Max(width, 1); _h = MathF.Max(height, 1); _scale = scale;
-            _renderer.Resize(_w, _h, scale);
-            _view.SetViewport(_w, _h);
+            if (!ApplyPendingResize()) return;
             RenderNow(); // reflow in the same frame: no stretched or blank content
             PostViewIfEditing();
+            NotifyScrollState();
         });
+    }
+
+    /// <summary>Applies any resize queued from the UI thread before rendering, so resize reflow completes in 1 frame.</summary>
+    private bool ApplyPendingResize()
+    {
+        float nw, nh, ns;
+        lock (_resizeGate)
+        {
+            if (!_hasPendingResize) return false;
+            _hasPendingResize = false;
+            nw = _pendingW; nh = _pendingH; ns = _pendingScale;
+        }
+        if (MathF.Abs(nw - _w) < 0.01f && MathF.Abs(nh - _h) < 0.01f && MathF.Abs(ns - _scale) < 0.0001f)
+            return false;
+        _w = nw; _h = nh; _scale = ns;
+        try
+        {
+            _renderer!.Resize(_w, _h, _scale);
+            _view.SetViewport(_w, _h);
+        }
+        catch (Exception e) when (DeviceLost(e)) { _view.SetViewport(_w, _h); }
+        return true;
     }
 
     public void SetDarkMode(bool dark, bool trueBlack = false) => _ink.TryEnqueue(() =>
@@ -284,6 +456,18 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _trueBlack = trueBlack;
         _renderer?.SetDarkMode(dark, trueBlack);
         RequestRender();
+    });
+
+    public void SetThemeColors(uint deskLight, uint deskDark, uint accentLight, uint accentDark, uint paperDark = 0xFF1C1C21u) => _ink.TryEnqueue(() =>
+    {
+        _hasPendingColors = true;
+        _deskLight = deskLight;
+        _deskDark = deskDark;
+        _accentLight = accentLight;
+        _accentDark = accentDark;
+        _paperDark = paperDark;
+        if (_renderer?.ApplyThemeColors(deskLight, deskDark, accentLight, accentDark, paperDark) == true)
+            RequestRender();
     });
 
     public void SetTags(IEnumerable<TagDefinition> tags)
@@ -303,12 +487,52 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _ink.TryEnqueue(() => { _lastRefreshHz = hz; ApplyPrediction(Tool); });
     }
 
-    /// <summary>Hardware tuning from the device probe: performance mode and the CPU's fast cores.</summary>
-    public void ConfigureDevice(bool performanceMode, uint[] performanceCores) => _ink.TryEnqueue(() =>
+    public void SetWheelScrollScale(float scale) =>
+        _ink.TryEnqueue(() => _wheel.ScrollScale = Math.Clamp(scale, 0.25f, 4f));
+
+    /// <summary>Hardware tuning from the device probe and Performance Mode: CPU workers, VRAM tile budgets, cache depth and P-core pinning.</summary>
+    public void ConfigureDevice(bool performanceMode, uint[] performanceCores, HardwareTuning? tuning = null) => _ink.TryEnqueue(() =>
     {
         _perfEnabled = performanceMode;
-        _perfCores = performanceCores;
-        _perf?.Configure(performanceMode, performanceCores);
+        _perfCores = tuning is { PinToPerformanceCores: false } ? Array.Empty<uint>() : performanceCores;
+        if (tuning is not null)
+        {
+            _pendingTuning = tuning;
+            _pageCacheSize = Math.Clamp(tuning.PageCacheSize, 1, 8);
+            _maxPreloadStrokes = Math.Max(0, tuning.MaxPreloadStrokes);
+            _workerParallelism = Math.Clamp(tuning.WorkerParallelism, 1, 8);
+            _allowCompositorBoost = tuning.AllowCompositorBoost;
+            _trimOnMinimize = tuning.TrimOnMinimize;
+            _renderer?.ApplyTuning(tuning);
+            EnforcePageCacheSize();
+        }
+        _perf?.Configure(_perfEnabled, _perfCores, _allowCompositorBoost);
+        RequestRender();
+    });
+
+    /// <summary>Controls smooth zoom/scroll easing and fling inertia on the ink thread.</summary>
+    public void SetCanvasMotion(bool enabled, int durationMs) => _ink.TryEnqueue(() =>
+    {
+        _canvasMotionEnabled = enabled;
+        _canvasAnimMs = Math.Clamp(durationMs, 80, 320);
+        if (!enabled)
+        {
+            _inertia.Stop();
+            _wheel.Stop();
+            StopViewAnimation(snapToTarget: true);
+        }
+    });
+
+    /// <summary>Briefly boosts the DWM compositor clock on Dynamic-Refresh-Rate panels during shell drawer/modal transitions.</summary>
+    public void NotifyShellMotion() => _ink.TryEnqueue(() => _perf?.MotionActive());
+
+    /// <summary>Releases idle GPU tile pool targets and off-page caches when minimized to cut idle RAM/VRAM.</summary>
+    public void TrimIdleMemory() => _ink.TryEnqueue(() =>
+    {
+        if (!_trimOnMinimize) return;
+        _renderer?.TrimIdleMemory();
+        foreach (var (id, p) in _cache)
+            if (id != _page?.Id) ReleaseRenderCaches(p);
     });
 
     /// <summary>Pointer look and palm rejection come from user settings; applied on the ink thread.</summary>
@@ -360,10 +584,11 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
             return;
         }
         var device = _device;
+        int workers = _workerParallelism;
         _storage.Read(s => s.LoadPage(pageId)).ContinueWith(t =>
         {
             var p = t.IsCompletedSuccessfully ? t.Result : null;
-            if (p is not null && device is not null) PageRenderer.Prepare(device, p, new StrokeGeometryBuilder());
+            if (p is not null && device is not null) TryPrepare(device, p, workers);
             _ink.TryEnqueue(DispatcherQueuePriority.High, () =>
             {
                 if (p is null)
@@ -371,6 +596,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
                     _host.Post(_ui, h => h.OnStatus("That page could not be opened."));
                     return;
                 }
+                DropStaleCaches(p, device);
                 AddToCache(p);
                 if (_requestedPageId == pageId) Activate(p, sw);
             });
@@ -384,6 +610,8 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _ink.TryEnqueue(DispatcherQueuePriority.Low, () =>
         {
             var device = _device;
+            int workers = _workerParallelism;
+            int maxStrokes = _maxPreloadStrokes;
             foreach (long id in ids)
             {
                 if (_cache.ContainsKey(id)) { Touch(id); continue; }
@@ -392,8 +620,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
                 {
                     var p = t.IsCompletedSuccessfully ? t.Result : null;
                     if (p is null) return;
-                    if (device is not null && p.Strokes.Count <= 30_000) PageRenderer.Prepare(device, p, new StrokeGeometryBuilder());
-                    _ink.TryEnqueue(DispatcherQueuePriority.Low, () => { if (!_cache.ContainsKey(pid)) AddToCache(p); });
+                    if (device is not null && p.Strokes.Count <= maxStrokes) TryPrepare(device, p, workers);
+                    _ink.TryEnqueue(DispatcherQueuePriority.Low, () =>
+                    {
+                        DropStaleCaches(p, device);
+                        if (!_cache.ContainsKey(pid)) AddToCache(p); else ReleaseRenderCaches(p);
+                    });
                 }, TaskScheduler.Default);
             }
         });
@@ -401,20 +633,38 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
 
     private void AddToCache(Page p)
     {
-        if (_evictedUndo.Remove(p.Id, out var history)) p.Undo = history;
+        if (_evictedUndo.Remove(p.Id, out var history)) p.Undo = history.Undo;
         _cache[p.Id] = p;
         Touch(p.Id);
-        while (_lru.Count > PageCacheSize)
+        EnforcePageCacheSize();
+    }
+
+    private void EnforcePageCacheSize()
+    {
+        int limit = Math.Max(1, _pageCacheSize);
+        int guard = _lru.Count + 1;
+        while (_lru.Count > limit && guard-- > 0)
         {
             long victim = _lru.Last!.Value;
             if (victim == _page?.Id) { _lru.RemoveLast(); _lru.AddFirst(victim); continue; }
             _lru.RemoveLast();
             if (_cache.Remove(victim, out var old))
             {
-                foreach (var s in old.Strokes) { (s.RenderCache as IDisposable)?.Dispose(); s.RenderCache = null; }
-                if (old.Undo.CanUndo || old.Undo.CanRedo) _evictedUndo[victim] = old.Undo;
+                ReleaseRenderCaches(old); // stroke geometry and text layouts alike: GPU and DirectWrite memory
+                if (old.Undo.CanUndo || old.Undo.CanRedo) KeepEvictedUndo(victim, old.Undo);
             }
         }
+    }
+
+    /// <summary>Keeps an evicted page's undo history for when it is reopened, for the most recent <see cref="EvictedUndoPages"/> pages.</summary>
+    private void KeepEvictedUndo(long pageId, UndoStack undo)
+    {
+        _evictedUndo[pageId] = (undo, ++_evictions);
+        if (_evictedUndo.Count <= EvictedUndoPages) return;
+        long oldest = 0, order = long.MaxValue;
+        foreach (var (id, e) in _evictedUndo)
+            if (e.Order < order) { order = e.Order; oldest = id; }
+        _evictedUndo.Remove(oldest);
     }
 
     private void Touch(long id)
@@ -428,23 +678,44 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         if (_renderer is null) return;
         if (_page is not null)
         {
-            EndTextEditImmediately();
-            FlushAutosave();
-            _viewMemory[_page.Id] = _view.State;
-            if (_tracker is not null) _page.RemoveObserver(_tracker);
+            bool oldDeleted = _page.Id == _forgottenActivePageId;
+            if (oldDeleted) _forgottenActivePageId = 0;
+            if (!oldDeleted)
+            {
+                // First, while the old page still has its autosave attached: a stroke being written is committed and an eraser
+                // sweep in progress applied, so both are saved (they used to be dropped or left unsaved by a page switch).
+                FinishActiveInput();
+                EndTextEditImmediately();
+                FlushAutosave();
+                _viewMemory[_page.Id] = _view.State;
+            }
+            if (_tracker is not null)
+            {
+                _page.RemoveObserver(_tracker);
+                _tracker = null;
+            }
             _page.Undo.Changed -= OnUndoChanged;
             ClearSelection();
+            if (oldDeleted) ReleaseRenderCaches(_page);
         }
         CancelActiveInput();
+        _inertia.Stop();
+        _wheel.Stop();
+        _hasZoomAnchor = false;
+        StopViewAnimation();
         _page = page;
         Touch(page.Id);
         _tracker = new AutosaveTracker(page.Id);
-        _tracker.Changed += _ => { _saveTimer?.Stop(); _saveTimer?.Start(); };
+        _tracker.Changed += _ => ScheduleSave();
         page.AddObserver(_tracker);
         page.Undo.Changed += OnUndoChanged;
         _renderer.SetPage(page);
+        _infiniteScrollExtent = RectF.Empty;
+        _cachedContentPageId = 0;
+        _cachedContentVersion = -1;
         _view.SetPage(page.Layout, _viewMemory.TryGetValue(page.Id, out var v) ? v : null);
         RenderNow();
+        NotifyScrollState(force: true);
         double ms = sw.Elapsed.TotalMilliseconds;
         PerfCounters.Instance.PageSwitch.Record(ms);
         NibEventSource.Log.PageSwitch(page.Id, ms);
@@ -455,24 +726,46 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         OnUndoChanged();
     }
 
-    public void ForgetPage(long pageId) => _ink.TryEnqueue(() =>
+    public void ForgetPage(long pageId, bool deleted = false) => _ink.TryEnqueue(() =>
     {
-        if (_page?.Id == pageId) return;
-        _cache.Remove(pageId);
+        if (_page?.Id == pageId)
+        {
+            if (!deleted) return;
+            _forgottenActivePageId = pageId;
+            _saveTimer?.Stop();
+            _unsavedSince = 0;
+            if (_tracker is not null)
+            {
+                _page.RemoveObserver(_tracker);
+                _tracker = null;
+            }
+            CancelActiveInput();
+            EndTextEditImmediately();
+            _cache.Remove(pageId);
+            _lru.Remove(pageId);
+            _evictedUndo.Remove(pageId);
+            _viewMemory.Remove(pageId);
+            return;
+        }
+        if (_cache.Remove(pageId, out var gone)) ReleaseRenderCaches(gone);
         _lru.Remove(pageId);
         _evictedUndo.Remove(pageId);
+        if (deleted) _viewMemory.Remove(pageId);
     });
 
     /// <summary>Immutable snapshot of the current page for export (taken on the ink thread).</summary>
     public Task<ExportPage?> SnapshotCurrentPage()
     {
         var tcs = new TaskCompletionSource<ExportPage?>(TaskCreationOptions.RunContinuationsAsynchronously);
-        _ink.TryEnqueue(() =>
+        if (!_ink.TryEnqueue(() =>
         {
-            if (_page is null) { tcs.SetResult(null); return; }
+            if (_page is null) { tcs.TrySetResult(null); return; }
             FlushAutosave();
-            tcs.SetResult(new ExportPage(_page.Title, _page.Layout, _page.Strokes.ToArray(), _page.Texts.ToArray()));
-        });
+            tcs.TrySetResult(new ExportPage(_page.Title, _page.Layout, _page.Strokes.ToArray(), _page.Texts.ToArray()));
+        }))
+        {
+            tcs.TrySetResult(null);
+        }
         return tcs.Task;
     }
 
@@ -483,9 +776,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         if (_page is null) return;
         var merged = layout with { SheetCount = Math.Max(layout.SheetCount, _page.Layout.SheetCount) };
         if (merged == _page.Layout) return;
+        bool modeChanged = merged.Mode != _page.Layout.Mode;
         _page.Execute(new LayoutCommand(_page.Layout, merged));
+        if (modeChanged) _infiniteScrollExtent = RectF.Empty;
         _view.UpdateLayout(_page.Layout);
         RequestRender();
+        NotifyScrollState(force: true);
     });
 
     // =====================================================================================
@@ -497,8 +793,33 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     {
         DrainCommits();
         _saveTimer?.Stop();
+        _unsavedSince = 0;
         if (_tracker is null || !_tracker.HasChanges) return Task.CompletedTask;
         return _storage.Save(_tracker.TakeChanges());
+    }
+
+    private static readonly TimeSpan MaxSaveDelay = TimeSpan.FromSeconds(3);
+    private long _unsavedSince;
+    private bool _saveQueued;
+
+    /// <summary>
+    /// Autosave 300 ms after the last edit, but at least every <see cref="MaxSaveDelay"/> while edits keep coming (steady
+    /// typing or a long drawing session never paused long enough, so nothing reached the disk until it did).
+    /// Called from inside page change notifications, so a due save is queued rather than run here.
+    /// </summary>
+    private void ScheduleSave()
+    {
+        long now = Stopwatch.GetTimestamp();
+        if (_unsavedSince == 0) _unsavedSince = now;
+        if (Stopwatch.GetElapsedTime(_unsavedSince, now) >= MaxSaveDelay)
+        {
+            if (_saveQueued) return;
+            _saveQueued = true;
+            _ink.TryEnqueue(DispatcherQueuePriority.Low, () => { _saveQueued = false; FlushAutosave(); });
+            return;
+        }
+        _saveTimer?.Stop();
+        _saveTimer?.Start();
     }
 
     /// <summary>Flushes and waits (window closing). Safe to call from the UI thread.</summary>
@@ -514,21 +835,29 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     // Commands from the UI
     // =====================================================================================
 
-    public void Undo() => _ink.TryEnqueue(() =>
+    private bool ApplyUndoRedo(bool redo)
     {
-        if (_page is null) return;
+        if (_page is null) return false;
         DrainCommits();
         ClearSelection();
-        if (_page.UndoLast()) RequestRender();
-    });
+        var prevLayout = _page.Layout;
+        bool changed = redo ? _page.RedoLast() : _page.UndoLast();
+        if (!changed) return false;
+        if (_page.Layout != prevLayout)
+        {
+            if (_page.Layout.Mode != prevLayout.Mode) _infiniteScrollExtent = RectF.Empty;
+            _view.UpdateLayout(_page.Layout);
+            var updated = _page.Layout;
+            _host.Post(_ui, h => h.OnLayoutChanged(updated));
+        }
+        RequestRender();
+        NotifyScrollState(force: true);
+        return true;
+    }
 
-    public void Redo() => _ink.TryEnqueue(() =>
-    {
-        if (_page is null) return;
-        DrainCommits();
-        ClearSelection();
-        if (_page.RedoLast()) RequestRender();
-    });
+    public void Undo() => _ink.TryEnqueue(() => ApplyUndoRedo(redo: false));
+
+    public void Redo() => _ink.TryEnqueue(() => ApplyUndoRedo(redo: true));
 
     private void OnUndoChanged()
     {
@@ -539,25 +868,178 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
 
     public void ZoomPreset(ZoomPreset preset) => _ink.TryEnqueue(() =>
     {
+        var from = _view.State;
+        _inertia.Stop();
+        _wheel.Stop();
+        StopViewAnimation();
         _view.ApplyPreset(preset);
         SnapZoomAround(_w / 2, _h / 2);
-        RequestRender();
-        PostViewIfEditing();
+        _perf?.MotionActive();
+        BeginOrApplyViewTransition(from, _view.State, _canvasAnimMs);
     });
 
     public void ZoomBy(float factor) => _ink.TryEnqueue(() =>
     {
+        var from = _view.State;
+        _inertia.Stop();
+        _wheel.Stop();
+        if (_viewAnimActive)
+        {
+            // Chain consecutive Ctrl++ / Ctrl+- presses smoothly from the in-flight target.
+            _view.State = _viewAnimTo;
+            _view.Clamp();
+        }
         _view.ZoomAt(factor, _w / 2, _h / 2);
         SnapZoomAround(_w / 2, _h / 2);
-        RequestRender();
-        PostViewIfEditing();
+        _perf?.MotionActive();
+        BeginOrApplyViewTransition(from, _view.State, _canvasAnimMs * 0.85);
     });
 
-    public void ScrollBy(float dx, float dy) => _ink.TryEnqueue(() =>
+    public void ScrollBy(float dx, float dy) => _ink.TryEnqueue(() => ScrollByOnInk(dx, dy));
+
+    /// <summary>
+    /// Scrolls by a distance in page units (scrollbar arrow / track clicks). Chains from the in-flight target, so five quick
+    /// clicks travel five steps instead of restarting from wherever the glide happened to be.
+    /// </summary>
+    public void ScrollByPage(float pageDx, float pageDy) => _ink.TryEnqueue(() =>
     {
+        if (_page is null) return;
+        float z = _view.State.Zoom;
+        ScrollByOnInk(-pageDx * z, -pageDy * z);
+    });
+
+    private void ScrollByOnInk(float dx, float dy)
+    {
+        var from = _view.State;
+        _inertia.Stop();
+        _wheel.Stop();
+        if (_viewAnimActive)
+        {
+            _view.State = _viewAnimTo;
+            _view.Clamp();
+        }
         _view.Pan(dx, dy);
+        _perf?.MotionActive();
+        BeginOrApplyViewTransition(from, _view.State, _canvasAnimMs * 0.7);
+    }
+
+    private void BeginOrApplyViewTransition(ViewState from, ViewState to, double durationMs, float? anchorX = null, float? anchorY = null)
+    {
+        if (!_canvasMotionEnabled || from.Equals(to))
+        {
+            _viewAnimActive = false;
+            _view.State = to;
+            _view.Clamp();
+            RequestRender();
+            PostViewIfEditing();
+            NotifyScrollState(force: true);
+            return;
+        }
+        _viewAnimRetargetable = false;
+        _viewAnimFrom = from;
+        _viewAnimTo = to;
+        _viewAnimAnchorX = anchorX ?? _w * 0.5f;
+        _viewAnimAnchorY = anchorY ?? _h * 0.5f;
+        _viewAnimStartTicks = Stopwatch.GetTimestamp();
+        _viewAnimDurationMs = Math.Clamp(durationMs, 60.0, 280.0);
+        _viewAnimActive = true;
+        _view.State = from;
         RequestRender();
+    }
+
+    private void StopViewAnimation(bool snapToTarget = false)
+    {
+        if (!_viewAnimActive) return;
+        _viewAnimActive = false;
+        _viewAnimRetargetable = false;
+        if (snapToTarget)
+        {
+            _view.State = _viewAnimTo;
+            _view.Clamp();
+            RequestRender();
+            PostViewIfEditing();
+            NotifyScrollState(force: true);
+        }
+    }
+
+    /// <summary>
+    /// Moves the horizontal scroll position from the UI scrollbar (page coordinates). <paramref name="glide"/> is for discrete
+    /// jumps (track click, arrow button, keyboard on the bar): the page eases there instead of teleporting a screen away.
+    /// </summary>
+    public void ScrollToPageX(float pageX, bool dragging, bool glide = false) => _ink.TryEnqueue(() =>
+    {
+        if (_page is null) return;
+        ScrollViewTo(-pageX * _view.State.Zoom, null, dragging, glide);
+    });
+
+    /// <summary>Moves the vertical scroll position from the UI scrollbar (page coordinates). See <see cref="ScrollToPageX"/>.</summary>
+    public void ScrollToPageY(float pageY, bool dragging, bool glide = false) => _ink.TryEnqueue(() =>
+    {
+        if (_page is null) return;
+        ScrollViewTo(null, -pageY * _view.State.Zoom, dragging, glide);
+    });
+
+    /// <summary>Moves both scroll positions atomically (the canvas minimap). A press glides; the drag that follows retargets it.</summary>
+    public void ScrollToPage(float pageX, float pageY, bool dragging, bool glide = false) => _ink.TryEnqueue(() =>
+    {
+        if (_page is null) return;
+        float zoom = _view.State.Zoom;
+        ScrollViewTo(-pageX * zoom, -pageY * zoom, dragging, glide);
+    });
+
+    /// <summary>
+    /// Shared scroll path for the scrollbars and minimap. Three cases:
+    /// <list type="bullet">
+    /// <item>a glide is still landing and the pointer moves: the glide's target follows the pointer (no jump, no restart);</item>
+    /// <item><paramref name="glide"/>: ease from the live position to the target (interrupting any glide mid-flight);</item>
+    /// <item>otherwise (thumb drag): track 1:1 on the next display frame.</item>
+    /// </list>
+    /// </summary>
+    private void ScrollViewTo(float? offsetX, float? offsetY, bool dragging, bool glide)
+    {
+        _inertia.Stop();
+        _wheel.Stop();
+        _scrubbing = dragging;
+        if (_viewAnimActive && _viewAnimRetargetable && !glide)
+        {
+            var cur = _view.State;
+            _view.State = _viewAnimTo;
+            _view.SetOffset(offsetX ?? _viewAnimTo.OffsetX, offsetY ?? _viewAnimTo.OffsetY);
+            _viewAnimTo = _view.State;
+            _view.State = cur;
+            _perf?.MotionActive();
+            RequestPacedRender();
+            return;
+        }
+        if (glide && _canvasMotionEnabled)
+        {
+            var from = _view.State;
+            StopViewAnimation();
+            _view.SetOffset(offsetX ?? from.OffsetX, offsetY ?? from.OffsetY);
+            var to = _view.State;
+            _perf?.MotionActive();
+            BeginOrApplyViewTransition(from, to, _canvasAnimMs * 0.9);
+            _viewAnimRetargetable = _viewAnimActive;
+            return;
+        }
+        StopViewAnimation();
+        _view.SetOffset(offsetX ?? _view.State.OffsetX, offsetY ?? _view.State.OffsetY);
+        if (dragging) { _perf?.MotionActive(); RequestPacedRender(); } else RequestRender();
         PostViewIfEditing();
+        NotifyScrollState(lockExtent: dragging, force: !dragging);
+    }
+
+    /// <summary>Holds Spacebar-to-pan mode so mouse/pen drag pans freely in any direction.</summary>
+    public void SetPanModifier(bool active) => _ink.TryEnqueue(() =>
+    {
+        if (_panModifierHeld == active) return;
+        _panModifierHeld = active;
+        if (active && _renderer is not null && _mode == Mode.None && _renderer.Hover is not null)
+        {
+            _renderer.Hover = null;
+            RequestRender();
+        }
+        ApplyCursorShape(Tool);
     });
 
     public void DeleteSelection() => _ink.TryEnqueue(() =>
@@ -566,6 +1048,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _page.Execute(SelectionOps.Delete(_selection));
         ClearSelection();
         RequestRender();
+        NotifyScrollState();
     });
 
     public void CopySelection(Action<string>? copyText = null) => _ink.TryEnqueue(() =>
@@ -595,6 +1078,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _page.Execute(cmd);
         ClearSelection();
         RequestRender();
+        NotifyScrollState();
     });
 
     public bool HasClipboard => s_clipStrokes.Count > 0 || s_clipTexts.Count > 0;
@@ -606,8 +1090,6 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _selection.Refresh(_page);
         RequestRender();
     });
-
-    public void ClearSelectionAsync() => _ink.TryEnqueue(() => { ClearSelection(); RequestRender(); });
 
     /// <summary>Ctrl+1..9 when no text is being edited: starts a new tagged paragraph where the user last wrote or tapped.</summary>
     public void TagAtCursor(int tagId) => _ink.TryEnqueue(() =>
@@ -654,12 +1136,23 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         if (_editingId != id || _renderer is null || _page?.FindText(id) is not { } c) return;
         _renderer.EditingDraft = draft;
         _renderer.InvalidateText(c);
-        _renderer.InvalidateText(c.WithText(draft));
+        if (RichTextEquals(c.Text, draft) && TagsEqual(c.Text, draft))
+        {
+            _renderer.InvalidateText(c.WithText(draft));
+            RequestRender();
+            return;
+        }
+        // The draft also goes onto the page, without an undo step (the whole edit becomes one step when it is committed), so
+        // autosave writes it: a crash, power cut or forced restart while typing loses seconds, not everything in the box.
+        _page.PutText(c.WithText(draft, c.MeasuredHeight)); // observers repaint the old and new area and queue the save
         RequestRender();
     });
 
-    /// <summary>Editing finished: one undo step for the whole edit; empty new boxes disappear.</summary>
-    public void CommitTextEdit(long id, RichText final, float x, float y, float width) => _ink.TryEnqueue(() =>
+    /// <summary>
+    /// Editing finished: one undo step for the whole edit; empty new boxes disappear. High priority, like page switches and the
+    /// flush on exit, so neither can overtake a commit that was queued before it and drop the edit.
+    /// </summary>
+    public void CommitTextEdit(long id, RichText final, float x, float y, float width) => _ink.TryEnqueue(DispatcherQueuePriority.High, () =>
     {
         if (_editingId != id || _page is null || _renderer is null) return;
         var current = _page.FindText(id);
@@ -684,9 +1177,11 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
                 _page.PutText(updated);
                 _page.Undo.Push(new TextCommand(_editingIsNew ? "Text" : "Edit text", orig, updated));
             }
+            else if (orig is not null && !ReferenceEquals(current, orig)) _page.PutText(orig); // typed, then put back as it was: undo the saved drafts
         }
         _editingOriginal = null;
         RequestRender();
+        NotifyScrollState();
     });
 
     private static bool TagsEqual(RichText a, RichText b)
@@ -714,8 +1209,20 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     private void EndTextEditImmediately()
     {
         if (_editingId == 0) return;
-        // The UI commits through CommitTextEdit; if the page changes first, keep what is on the page.
-        if (_editingIsNew && _page?.FindText(_editingId) is { } c && c.Text.IsBlank) _page.RemoveText(_editingId);
+        // The UI normally commits through CommitTextEdit. When the engine ends the edit itself (page switch), the latest draft is
+        // already on the page: keep it and give it its undo step. A new box that is still empty goes away.
+        if (_page?.FindText(_editingId) is { } current)
+        {
+            if (current.Text.IsBlank)
+            {
+                _page.RemoveText(_editingId);
+                if (!_editingIsNew && _editingOriginal is { } origBlank)
+                    _page.Undo.Push(new TextCommand("Delete text", origBlank, null));
+            }
+            else if (_editingIsNew) _page.Undo.Push(new TextCommand("Text", null, current));
+            else if (_editingOriginal is { } orig && !ReferenceEquals(orig, current)) _page.Undo.Push(new TextCommand("Edit text", orig, current));
+        }
+        _editingOriginal = null;
         _editingId = 0;
         if (_renderer is not null)
         {
@@ -727,11 +1234,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
 
     private void PostViewIfEditing()
     {
-        if (_editingId == 0 && _selection.IsEmpty) return;
         var v = _view.State;
+        bool zoomChanged = MathF.Abs(v.Zoom - _lastPostedView.Zoom) >= 0.002f;
+        if (_editingId == 0 && _selection.IsEmpty && !zoomChanged) return;
         if (v.Equals(_lastPostedView)) return;
         _lastPostedView = v;
-        if (_editingId != 0) _host.Post(_ui, h => h.OnViewChanged(v));
+        if (_editingId != 0 || zoomChanged) _host.Post(_ui, h => h.OnViewChanged(v));
         if (!_selection.IsEmpty) PostSelection();
     }
 
@@ -747,32 +1255,217 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _ink.TryEnqueue(DispatcherQueuePriority.Low, RenderFrame);
     }
 
+    /// <summary>
+    /// Display-paced render for continuous writing, hovering, erasing, pan/zoom and async tile completions:
+    /// renders immediately when a refresh slot is open (0 ms first-frame latency), or coalesces 133–240 Hz
+    /// bursts onto the next compositor VBlank — preventing DXGI flip-queue stalls and cutting GPU battery draw 3–4×.
+    /// </summary>
+    private void RequestPacedRender()
+    {
+        if (_renderQueued || _pacedRenderPending) return;
+        if (_pacer is not null && _lastPresentTicks != 0)
+        {
+            double sinceMs = (Stopwatch.GetTimestamp() - _lastPresentTicks) * 1000.0 / Stopwatch.Frequency;
+            double frameMs = 1000.0 / Math.Max(_lastRefreshHz, 30.0);
+            if (sinceMs < frameMs * 0.72)
+            {
+                _pacedRenderPending = true;
+                RequestAnimationFrame();
+                return;
+            }
+        }
+        RequestRender();
+    }
+
+    /// <summary>
+    /// Continuous view motion (touchpad and wheel scrolling, touch pan and pinch, middle-button drag): at most one frame per
+    /// display refresh, timed by the compositor clock. Drawing a frame per input event let a fast touchpad stream (up to
+    /// ~250 events a second) render ~1.4 frames per refresh. Present does not block on the composition swap chain, so the
+    /// surplus queued up behind the display: the page fell further behind the fingers the longer the scroll went on, and
+    /// the GPU and the high-priority ink thread ran flat out. Deltas keep accumulating between frames, so nothing is lost.
+    /// </summary>
+    private void RequestMotionFrame()
+    {
+        if (_renderQueued || _pacedRenderPending) return;
+        if (_pacer is not null && _lastPresentTicks != 0)
+        {
+            double sinceMs = (Stopwatch.GetTimestamp() - _lastPresentTicks) * 1000.0 / Stopwatch.Frequency;
+            double frameMs = 1000.0 / Math.Max(_lastRefreshHz, 30.0);
+            // Draw at once when a display frame has passed since the last one (lowest latency); a faster stream waits for the
+            // next compositor frame, so frames never outnumber refreshes.
+            if (sinceMs < frameMs * 0.9)
+            {
+                _pacedRenderPending = true;
+                RequestAnimationFrame();
+                return;
+            }
+        }
+        RequestRender();
+    }
+
     private void RenderNow()
     {
         _renderQueued = false;
         RenderFrame();
     }
 
+    private RectF CurrentContentBounds()
+    {
+        if (_page is null) return RectF.Empty;
+        if (_cachedContentPageId == _page.Id && _cachedContentVersion == _page.Version)
+            return _cachedContentBounds;
+        _cachedContentPageId = _page.Id;
+        _cachedContentVersion = _page.Version;
+        _cachedContentBounds = _page.ContentBounds;
+        return _cachedContentBounds;
+    }
+
+    private readonly object _scrollGate = new();
+
+    private void NotifyScrollState(bool lockExtent = false, bool force = false)
+    {
+        if (_page is null) return;
+        var next = CanvasScrollMath.Compute(_page.Layout, CurrentContentBounds(), _view.State, _w, _h, _view.Margin, ref _infiniteScrollExtent, lockExtent)
+            with { PageId = _page.Id };
+        if (!force && _hasPostedScroll && ScrollStateNearlyEqual(_lastPostedScroll, next)) return;
+        _hasPostedScroll = true;
+        _lastPostedScroll = next;
+        lock (_scrollGate) _latestScroll = next;
+
+        // Throttle UI-thread ScrollBar/Minimap XAML updates during 60–240 Hz continuous scrolling to ~42 Hz (24 ms)
+        // so XAML layout never contends with UI-thread DirectManipulation touchpad callbacks; flush final resting state cleanly.
+        long now = Stopwatch.GetTimestamp();
+        if (!force && _lastScrollDispatchTicks != 0 && (now - _lastScrollDispatchTicks) * 1000.0 / Stopwatch.Frequency < 24.0)
+        {
+            if (_scrollFlushTimer is not null && !_scrollFlushTimer.IsRunning)
+                _scrollFlushTimer.Start();
+            return;
+        }
+        _scrollFlushTimer?.Stop();
+        DispatchLatestScrollState();
+    }
+
+    private void DispatchLatestScrollState()
+    {
+        _lastScrollDispatchTicks = Stopwatch.GetTimestamp();
+        if (Interlocked.Exchange(ref _scrollPostPending, 1) == 0)
+        {
+            _ui.TryEnqueue(() =>
+            {
+                Volatile.Write(ref _scrollPostPending, 0);
+                ScrollState snap;
+                lock (_scrollGate) snap = _latestScroll;
+                _host.OnScrollStateChanged(snap);
+            });
+        }
+    }
+
+    private static bool ScrollStateNearlyEqual(in ScrollState a, in ScrollState b) =>
+        AxisNearlyEqual(a.Horizontal, b.Horizontal)
+        && AxisNearlyEqual(a.Vertical, b.Vertical)
+        && a.SheetCount == b.SheetCount
+        && a.IsInfinite == b.IsInfinite
+        && a.PageBounds == b.PageBounds
+        && MathF.Abs(a.Zoom - b.Zoom) < 0.001f
+        && a.PageId == b.PageId
+        && MathF.Abs(a.ContentBounds.Width - b.ContentBounds.Width) < 2f
+        && MathF.Abs(a.ContentBounds.Height - b.ContentBounds.Height) < 2f;
+
+    private static bool AxisNearlyEqual(in ScrollAxisState a, in ScrollAxisState b) =>
+        a.Visible == b.Visible
+        && Math.Abs(a.Minimum - b.Minimum) < 1.0
+        && Math.Abs(a.Maximum - b.Maximum) < 1.0
+        && Math.Abs(a.ViewportSize - b.ViewportSize) < 1.0
+        && Math.Abs(a.Value - b.Value) < 0.5;
+
     private void RenderFrame()
     {
         _renderQueued = false;
+        _pacedRenderPending = false;
         if (_renderer is null || _page is null) return;
+        ApplyPendingResize();
         if (_eraseQueue.Count > 0) FlushErase(); // the eraser sweep gathered since the last frame, applied as one edit
         long now = Stopwatch.GetTimestamp();
-        if (_inertia.IsActive)
+        float dt = _lastAnimTicks == 0
+            ? 1f / (float)Math.Max(_lastRefreshHz, 30.0)
+            : (float)((now - _lastAnimTicks) / (double)Stopwatch.Frequency);
+        bool wheelWasActive = _wheel.IsActive;
+        if (_viewAnimActive)
         {
-            float dt = _lastAnimTicks == 0 ? 1f / 60 : (float)((now - _lastAnimTicks) / (double)Stopwatch.Frequency);
+            double elapsedMs = (now - _viewAnimStartTicks) * 1000.0 / Stopwatch.Frequency;
+            double u = Math.Clamp(elapsedMs / _viewAnimDurationMs, 0.0, 1.0);
+            // Same strong ease-out as the shell's Composition animations (UiAnimator "Out"), so canvas and chrome decelerate alike.
+            float ease = MotionCurve.Out.Evaluate((float)u);
+            _view.State = ViewState.Interpolate(_viewAnimFrom, _viewAnimTo, _viewAnimAnchorX, _viewAnimAnchorY, ease);
+            _view.Clamp();
+            if (u >= 1.0)
+            {
+                _viewAnimActive = false;
+                _viewAnimRetargetable = false;
+                _view.State = _viewAnimTo;
+                _view.Clamp();
+                ScheduleSettle();
+            }
+            PostViewIfEditing();
+            NotifyScrollState(lockExtent: _scrubbing, force: !_viewAnimActive);
+        }
+        else if (_wheel.IsActive)
+        {
+            if (_wheel.Step(dt, out float wdx, out float wdy, out float wzf, out float wax, out float way))
+            {
+                if (wdx != 0f || wdy != 0f) _view.Pan(wdx, wdy);
+                if (MathF.Abs(wzf - 1f) > 1e-6f)
+                {
+                    _view.ZoomAt(wzf, wax, way);
+                    _lastZoomAnchor = new Vector2(wax, way);
+                    _hasZoomAnchor = true;
+                }
+            }
+            if (_wheel.IsZooming) ScheduleSettle();
+            PostViewIfEditing();
+            NotifyScrollState(force: !_wheel.IsActive && !_wheel.IsTouchpadStream);
+        }
+        else if (_inertia.IsActive)
+        {
             if (_inertia.Step(dt, out float dx, out float dy)) _view.Pan(dx, dy);
             if (!_inertia.IsActive) ScheduleSettle();
             PostViewIfEditing();
+            NotifyScrollState();
+        }
+        bool touchpadWasPending = HasTouchpadPending;
+        if (StepTouchpadPending())
+        {
+            PostViewIfEditing();
+            // While the tracker runs, the scrollbars and minimap (UI-thread XAML) update only every 100 ms: the UI thread also
+            // delivers the tracker's values, so it must stay mostly free. TouchpadEnd posts the final state.
+            if (!_touchpadActive) NotifyScrollState(force: true);
+            else if (Stopwatch.GetElapsedTime(_lastTouchpadScrollTicks).TotalMilliseconds >= 100)
+            {
+                _lastTouchpadScrollTicks = Stopwatch.GetTimestamp();
+                NotifyScrollState(force: true);
+            }
         }
         _lastAnimTicks = now;
+        if (_mode == Mode.Ink && _latestPenPoint is { } lp)
+        {
+            if (!_snapped) UpdatePrediction(lp);
+            _latestPenPoint = null;
+        }
         _renderer.View = _view.State;
-        _renderer.ZoomGestureActive = _gestures.IsManipulating;
-        bool more = _renderer.Render();
+        _renderer.ZoomGestureActive = _gestures.IsManipulating
+            || _wheel.IsZooming
+            || _touchpadZooming
+            || (_viewAnimActive && MathF.Abs(_viewAnimFrom.Zoom - _viewAnimTo.Zoom) > 1e-4f);
+        _renderer.PanGestureActive = _gestures.IsManipulating || wheelWasActive || _inertia.IsActive || _mode == Mode.MousePan || _touchpadActive;
+        bool continuous = _inertia.IsActive || _viewAnimActive || _wheel.IsActive || touchpadWasPending || _touchpadActive;
+        double inputAgeMs = _pendingInputTicks != 0 ? (now - _pendingInputTicks) * 1000.0 / Stopwatch.Frequency : 0;
+        bool more;
+        try { more = _renderer.Render(continuous, inputAgeMs); }
+        catch (Exception e) when (DeviceLost(e)) { return; } // recovery is queued; it draws the next frame
         LastFrameWidth = _renderer.Width;
 
         long presented = Stopwatch.GetTimestamp();
+        _lastPresentTicks = presented;
         if (_pendingInputTicks != 0)
         {
             double ms = (presented - _pendingInputTicks) * 1000.0 / Stopwatch.Frequency;
@@ -781,11 +1474,30 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
             NibEventSource.Log.InkInputToPresent(ms * 1000);
             _pendingInputTicks = 0;
         }
-        bool animating = _inertia.IsActive || _gestures.IsManipulating;
+        if (_penDownHousekeeping)
+        {
+            // Both call into DWM, so they wait until the stroke's first frame is on its way (see OnPointerPressed).
+            _penDownHousekeeping = false;
+            _perf?.PenDown();
+            RefreshPredictionFromDisplay();
+        }
+        bool animating = _inertia.IsActive || _viewAnimActive || wheelWasActive || _gestures.IsManipulating || touchpadWasPending;
         if (animating) PerfCounters.Instance.PanFrameInterval.Record(PerfCounters.Instance.LastFrameMs);
         FramePresented?.Invoke((presented - now) * 1000.0 / Stopwatch.Frequency);
-        if (more || _inertia.IsActive) RequestRender();
+        // Pace progressive background tiles and animations strictly to VSync so we never pile up back-to-back presents in one VBlank.
+        if (more || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || HasTouchpadPending || _touchpadActive)
+        {
+            if (more) _pacedRenderPending = true;
+            RequestAnimationFrame();
+        }
         else if (!animating && _mode == Mode.None) _renderer.MarkIdle();
+    }
+
+    /// <summary>The next step of an animation (a fling), drawn at the next display frame rather than as soon as possible.</summary>
+    private void RequestAnimationFrame()
+    {
+        if (_pacer is not null) _pacer.Request(_lastRefreshHz);
+        else RequestRender();
     }
 
     private void MarkInput()
@@ -799,11 +1511,18 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _settleTimer?.Start();
     }
 
-    /// <summary>After a zoom gesture, snap to a tile zoom level so tiles are pixel-exact and crisp.</summary>
+    /// <summary>After a zoom gesture, snap to a tile zoom level around the focal point so tiles are pixel-exact without jumping.</summary>
     private void SettleZoom()
     {
-        if (_gestures.IsManipulating || _inertia.IsActive) return;
-        SnapZoomAround(_w / 2, _h / 2);
+        if (_gestures.IsManipulating || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || _touchpadActive) return;
+        bool wasWheelZoom = _wheel.IsZooming;
+        _wheel.EndZoomGesture();
+        float ax = _hasZoomAnchor ? _lastZoomAnchor.X : _w * 0.5f;
+        float ay = _hasZoomAnchor ? _lastZoomAnchor.Y : _h * 0.5f;
+        _hasZoomAnchor = false;
+        SnapZoomAround(ax, ay);
+        PostViewIfEditing();
+        NotifyScrollState(force: wasWheelZoom);
         RequestRender();
     }
 
@@ -818,7 +1537,15 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         try { FlushAndWait(TimeSpan.FromSeconds(3)); } catch { }
         _ink.TryEnqueue(() =>
         {
+            _saveTimer?.Stop();
+            _settleTimer?.Stop();
+            _scrollFlushTimer?.Stop();
+            _holdTimer?.Stop();
+            foreach (var p in _cache.Values) ReleaseRenderCaches(p);
+            _cache.Clear();
             _perf?.Configure(false, Array.Empty<uint>()); // drop the refresh-rate request
+            DisposeCursors();
+            _pacer?.Dispose();
             _predictor?.Dispose();
             _renderer?.Dispose();
         });

@@ -1,77 +1,111 @@
 using System;
 using System.IO;
 using System.Runtime.InteropServices;
-using System.Threading.Tasks;
+using Microsoft.UI.Input;
 
 namespace Nib.App.Platform;
 
 /// <summary>
-/// Hides the Windows cursor over the page. WinUI picks the cursor through the input stack in a way that cannot be
-/// intercepted per window, and there is no blank <c>InputSystemCursorShape</c>, so while the pointer is over the page
-/// (and the user wants no Windows cursor) the system's "cross" cursor, the shape the page uses in those modes, is
-/// swapped for a fully transparent one. It is put back as soon as the pointer leaves, the window loses focus or Nib
-/// closes. A marker file makes the next start restore it too, so a crash can never leave the cross invisible.
+/// Creates a transparent WinUI 3 <see cref="InputCursor"/> for the page's <see cref="InputPointerSource"/> when the user
+/// wants no Windows cursor over the page (or Nib draws its own pointer). Because the blank cursor belongs solely to the
+/// page's <see cref="InputPointerSource"/>, the toolbar, menus, dialogs and other apps always keep their normal cursor
+/// immediately, with no global cursor mutation and no <c>ShowCursor</c> counter issues.
+/// Versions up to 0.6.4 swapped the system-wide "cross" cursor for a blank one instead; <see cref="RecoverAfterCrash"/>
+/// still undoes a swap that one of them left behind.
 /// </summary>
-internal static class CursorHider
+internal static unsafe class CursorHider
 {
-    private const uint OCR_CROSS = 32515;
     private const uint SPI_SETCURSORS = 0x0057;
-    private static bool _blank;
-    private static string? _marker;
+    private const int SM_CXCURSOR = 13;
+    private const int SM_CYCURSOR = 14;
+    // IInputCursorStaticsInterop from Microsoft.UI.Input.InputCursor.Interop.h (Windows App SDK)
+    private static readonly Guid IID_IInputCursorStaticsInterop = new("ac6f5065-90c4-46ce-beb7-05e138e54117");
 
-    [DllImport("user32.dll")] private static extern IntPtr CreateCursor(IntPtr hInstance, int xHotSpot, int yHotSpot, int width, int height, byte[] andPlane, byte[] xorPlane);
-    [DllImport("user32.dll")] private static extern bool SetSystemCursor(IntPtr cursor, uint id);
+    [DllImport("kernel32.dll")] private static extern IntPtr GetModuleHandleW(IntPtr moduleName);
+    [DllImport("user32.dll")] private static extern int GetSystemMetrics(int index);
+    [DllImport("user32.dll", SetLastError = true)] private static extern IntPtr CreateCursor(IntPtr hInstance, int xHotSpot, int yHotSpot, int width, int height, byte[] andPlane, byte[] xorPlane);
     [DllImport("user32.dll")] private static extern bool SystemParametersInfoW(uint action, uint param, IntPtr pv, uint winIni);
 
-    /// <summary>Call once at startup: undoes a blank cross left behind by an earlier crash.</summary>
+    private static readonly object s_gate = new();
+    private static IntPtr s_blankHcursor;
+
+    /// <summary>Call once at startup: reloads the system cursors if an older Nib crashed while the cross was blank.</summary>
     public static void RecoverAfterCrash(string dataFolder)
     {
-        _marker = Path.Combine(dataFolder, "cursor-blanked");
-        if (File.Exists(_marker)) Restore();
-    }
-
-    public static bool IsBlank => _blank;
-
-    // The system calls take ~20 ms (reloading every cursor), so the UI thread hands them to a worker, in order.
-    private static readonly object s_gate = new();
-    private static Task s_chain = Task.CompletedTask;
-    private static void Enqueue(Action op) { lock (s_gate) s_chain = s_chain.ContinueWith(_ => op(), TaskScheduler.Default); }
-    public static void BlankAsync() => Enqueue(Blank);
-    public static void RestoreAsync() => Enqueue(Restore);
-
-    /// <summary>For shutdown: waits for queued work, then puts the cursor back before returning.</summary>
-    public static void RestoreNow()
-    {
-        Task pending;
-        lock (s_gate) pending = s_chain;
-        try { pending.Wait(1000); } catch (Exception) { }
-        if (_blank) Restore();
-    }
-
-    public static void Blank()
-    {
-        if (_blank) return;
         try
         {
-            var andPlane = new byte[32 * 32 / 8];
-            Array.Fill(andPlane, (byte)0xFF);           // AND = 1, XOR = 0: the screen shows through
-            var xorPlane = new byte[32 * 32 / 8];
-            var cursor = CreateCursor(IntPtr.Zero, 0, 0, 32, 32, andPlane, xorPlane);
-            if (cursor == IntPtr.Zero) return;
-            if (_marker is not null) File.WriteAllText(_marker, "The Windows cross cursor is temporarily blank while Nib hides it. Nib restores it on exit.");
-            _blank = SetSystemCursor(cursor, OCR_CROSS); // the system takes ownership of the handle
+            string marker = Path.Combine(dataFolder, "cursor-blanked");
+            if (!File.Exists(marker)) return;
+            SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0); // every system cursor from the user's scheme
+            File.Delete(marker);
         }
         catch (Exception) { /* cosmetic only */ }
     }
 
-    public static void Restore()
+    /// <summary>
+    /// Creates a fully transparent <see cref="InputCursor"/> backed by a blank monochrome Win32 cursor, safe under Native AOT.
+    /// Returns null if the platform cannot create it (caller falls back to a system cursor).
+    /// </summary>
+    public static InputCursor? CreateBlankCursor()
     {
         try
         {
-            SystemParametersInfoW(SPI_SETCURSORS, 0, IntPtr.Zero, 0); // reload every system cursor from the user's scheme
-            if (_marker is not null && File.Exists(_marker)) File.Delete(_marker);
+            IntPtr hCursor = EnsureBlankHCursor();
+            if (hCursor == IntPtr.Zero)
+            {
+                Services.CrashLog.Write(new InvalidOperationException($"CreateBlankCursor: CreateCursor failed (err {Marshal.GetLastWin32Error()})."));
+                return null;
+            }
+
+            using var factory = WinRT.ActivationFactory.Get("Microsoft.UI.Input.InputCursor");
+            var iid = IID_IInputCursorStaticsInterop;
+            int qi = Marshal.QueryInterface(factory.ThisPtr, in iid, out IntPtr interop);
+            if (qi != 0 || interop == IntPtr.Zero)
+            {
+                Services.CrashLog.Write(new InvalidOperationException($"CreateBlankCursor: QueryInterface(IInputCursorStaticsInterop) failed (0x{qi:X8})."));
+                return null;
+            }
+            try
+            {
+                // IUnknown (0..2), IInspectable (3..5), IInputCursorStaticsInterop::CreateFromHCursor (slot 6).
+                var vtbl = *(IntPtr**)interop;
+                var createFromHCursor = (delegate* unmanaged[Stdcall]<IntPtr, IntPtr, out IntPtr, int>)vtbl[6];
+                int hr = createFromHCursor(interop, hCursor, out IntPtr cursorAbi);
+                if (hr < 0 || cursorAbi == IntPtr.Zero)
+                {
+                    Services.CrashLog.Write(new InvalidOperationException($"CreateBlankCursor: CreateFromHCursor failed (0x{hr:X8})."));
+                    return null;
+                }
+                try { return InputCursor.FromAbi(cursorAbi); }
+                finally { Marshal.Release(cursorAbi); }
+            }
+            finally
+            {
+                Marshal.Release(interop);
+            }
         }
-        catch (Exception) { /* nothing more to do */ }
-        _blank = false;
+        catch (Exception e)
+        {
+            Services.CrashLog.Write(e);
+            return null;
+        }
+    }
+
+    private static IntPtr EnsureBlankHCursor()
+    {
+        lock (s_gate)
+        {
+            if (s_blankHcursor != IntPtr.Zero) return s_blankHcursor;
+            int w = GetSystemMetrics(SM_CXCURSOR);
+            int h = GetSystemMetrics(SM_CYCURSOR);
+            if (w <= 0) w = 32;
+            if (h <= 0) h = 32;
+            int rowBytes = ((w + 15) >> 4) << 1; // WORD-aligned scanline
+            var andPlane = new byte[rowBytes * h];
+            Array.Fill(andPlane, (byte)0xFF);    // AND = 1, XOR = 0 => 100% transparent
+            var xorPlane = new byte[rowBytes * h];
+            s_blankHcursor = CreateCursor(GetModuleHandleW(IntPtr.Zero), 0, 0, w, h, andPlane, xorPlane);
+            return s_blankHcursor;
+        }
     }
 }

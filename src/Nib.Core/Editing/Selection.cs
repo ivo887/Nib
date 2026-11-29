@@ -1,6 +1,8 @@
 using System;
 using System.Collections.Generic;
 using System.Numerics;
+using System.Runtime.CompilerServices;
+using System.Runtime.InteropServices;
 using Nib.Core.Geometry;
 using Nib.Core.Ink;
 using Nib.Core.Model;
@@ -49,49 +51,200 @@ public static class SelectionOps
     /// <summary>A stroke is selected when at least this share of its points lies inside the lasso (OneNote-like).</summary>
     public const float InsideShare = 0.5f;
 
+    private const int LassoBands = 32;
+
+    private struct LassoEdge
+    {
+        public float Ax, Ay, By, Dx, Dy, MinX, MaxX;
+    }
+
+    [ThreadStatic] private static List<Stroke>? t_strokeScratch;
+    [ThreadStatic] private static List<TextContainer>? t_textScratch;
+    [ThreadStatic] private static LassoEdge[]? t_rawEdges;
+    [ThreadStatic] private static LassoEdge[]? t_bandEdges;
+    [ThreadStatic] private static int[]? t_bandOffsets;
+    [ThreadStatic] private static int[]? t_bandCounts;
+
     public static void Select(Page page, ReadOnlySpan<Vector2> lasso, Selection into)
     {
         into.Clear();
         if (lasso.Length < 3) return;
-        var bounds = RectF.Empty;
-        foreach (var v in lasso) bounds = bounds.Union(v.X, v.Y);
-
-        var strokes = new List<Stroke>();
-        page.StrokeIndex.Query(bounds, strokes);
-        foreach (var s in strokes)
+        float bLeft = float.PositiveInfinity, bTop = float.PositiveInfinity, bRight = float.NegativeInfinity, bBottom = float.NegativeInfinity;
+        for (int i = 0; i < lasso.Length; i++)
         {
-            if (!bounds.Contains(s.Bounds) && !bounds.Intersects(s.Bounds)) continue;
-            var pts = s.Points;
-            int inside = 0;
-            int step = Math.Max(1, pts.Length / 64); // sample long strokes
-            int tested = 0;
-            for (int i = 0; i < pts.Length; i += step)
-            {
-                tested++;
-                if (PointInPolygon(lasso, pts[i].X, pts[i].Y)) inside++;
-            }
-            if (tested > 0 && inside >= tested * InsideShare) into.Strokes.Add(s);
+            float vx = lasso[i].X, vy = lasso[i].Y;
+            if (vx < bLeft) bLeft = vx;
+            if (vx > bRight) bRight = vx;
+            if (vy < bTop) bTop = vy;
+            if (vy > bBottom) bBottom = vy;
         }
-        var texts = new List<TextContainer>();
-        page.TextIndex.Query(bounds, texts);
-        foreach (var t in texts)
+        var bounds = new RectF(bLeft, bTop, bRight, bBottom);
+        if (bounds.IsEmpty) return;
+
+        bool useBands = lasso.Length >= 16 && (bBottom - bTop) > 1e-3f;
+        float invBandH = 0f;
+        LassoEdge[] bandEdges = Array.Empty<LassoEdge>();
+        int[] bandOffsets = Array.Empty<int>();
+        int[] bandCounts = Array.Empty<int>();
+        if (useBands)
         {
-            var b = t.Bounds;
-            if (PointInPolygon(lasso, b.CenterX, b.CenterY)) into.Texts.Add(t);
+            invBandH = LassoBands / (bBottom - bTop);
+            BuildLassoBands(lasso, bTop, invBandH, out bandEdges, out bandOffsets, out bandCounts);
+        }
+
+        var strokes = t_strokeScratch ??= new List<Stroke>(128);
+        var texts = t_textScratch ??= new List<TextContainer>(16);
+        try
+        {
+            page.StrokeIndex.Query(bounds, strokes);
+            for (int si = 0; si < strokes.Count; si++)
+            {
+                var s = strokes[si];
+                var pts = s.Points;
+                int step = Math.Max(1, pts.Length / 64); // sample long strokes
+                int totalTests = (pts.Length - 1) / step + 1;
+                int needed = (int)MathF.Ceiling(totalTests * InsideShare);
+                int inside = 0;
+                for (int k = 0; k < totalTests; k++)
+                {
+                    ref readonly var pt = ref pts[k * step];
+                    if (pt.X >= bLeft && pt.X <= bRight && pt.Y >= bTop && pt.Y <= bBottom)
+                    {
+                        bool hit = useBands
+                            ? PointInBands(bandEdges, bandOffsets, bandCounts, bTop, invBandH, pt.X, pt.Y)
+                            : PointInPolygon(lasso, pt.X, pt.Y);
+                        if (hit)
+                        {
+                            inside++;
+                            if (inside >= needed) { into.Strokes.Add(s); break; }
+                        }
+                    }
+                    if (inside + (totalTests - 1 - k) < needed) break;
+                }
+            }
+            page.TextIndex.Query(bounds, texts);
+            for (int ti = 0; ti < texts.Count; ti++)
+            {
+                var t = texts[ti];
+                var b = t.Bounds;
+                float cx = b.CenterX, cy = b.CenterY;
+                if (cx >= bLeft && cx <= bRight && cy >= bTop && cy <= bBottom)
+                {
+                    bool hit = useBands
+                        ? PointInBands(bandEdges, bandOffsets, bandCounts, bTop, invBandH, cx, cy)
+                        : PointInPolygon(lasso, cx, cy);
+                    if (hit) into.Texts.Add(t);
+                }
+            }
+        }
+        finally
+        {
+            strokes.Clear();
+            texts.Clear();
         }
         // Keep paint order stable for copy/paste.
         into.Strokes.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        into.Texts.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+    }
+
+    private static void BuildLassoBands(
+        ReadOnlySpan<Vector2> lasso, float bTop, float invBandH,
+        out LassoEdge[] bandEdges, out int[] bandOffsets, out int[] bandCounts)
+    {
+        int n = lasso.Length;
+        if (t_rawEdges is null || t_rawEdges.Length < n) t_rawEdges = new LassoEdge[Math.Max(n, 256)];
+        var raw = t_rawEdges;
+        bandOffsets = t_bandOffsets ??= new int[LassoBands];
+        bandCounts = t_bandCounts ??= new int[LassoBands];
+        Array.Clear(bandCounts, 0, LassoBands);
+
+        int edgeCount = 0;
+        for (int i = 0, j = n - 1; i < n; j = i++)
+        {
+            var a = lasso[i];
+            var b = lasso[j];
+            if (a.Y == b.Y) continue;
+            LassoEdge e;
+            if (a.Y < b.Y)
+            {
+                e.Ax = a.X; e.Ay = a.Y; e.By = b.Y;
+                e.Dx = b.X - a.X; e.Dy = b.Y - a.Y;
+            }
+            else
+            {
+                e.Ax = b.X; e.Ay = b.Y; e.By = a.Y;
+                e.Dx = a.X - b.X; e.Dy = a.Y - b.Y;
+            }
+            if (a.X < b.X) { e.MinX = a.X; e.MaxX = b.X; }
+            else { e.MinX = b.X; e.MaxX = a.X; }
+            raw[edgeCount++] = e;
+
+            int b0 = Math.Clamp((int)((e.Ay - bTop) * invBandH), 0, LassoBands - 1);
+            int b1 = Math.Clamp((int)((e.By - bTop) * invBandH), 0, LassoBands - 1);
+            for (int k = b0; k <= b1; k++) bandCounts[k]++;
+        }
+
+        int total = 0;
+        for (int k = 0; k < LassoBands; k++)
+        {
+            bandOffsets[k] = total;
+            total += bandCounts[k];
+            bandCounts[k] = 0;
+        }
+
+        if (t_bandEdges is null || t_bandEdges.Length < total) t_bandEdges = new LassoEdge[Math.Max(total, 1024)];
+        bandEdges = t_bandEdges;
+
+        for (int i = 0; i < edgeCount; i++)
+        {
+            ref readonly var e = ref raw[i];
+            int b0 = Math.Clamp((int)((e.Ay - bTop) * invBandH), 0, LassoBands - 1);
+            int b1 = Math.Clamp((int)((e.By - bTop) * invBandH), 0, LassoBands - 1);
+            for (int k = b0; k <= b1; k++)
+            {
+                bandEdges[bandOffsets[k] + bandCounts[k]++] = e;
+            }
+        }
+    }
+
+    private static bool PointInBands(
+        LassoEdge[] bandEdges, int[] bandOffsets, int[] bandCounts,
+        float bTop, float invBandH, float x, float y)
+    {
+        int band = (int)((y - bTop) * invBandH);
+        if ((uint)band >= LassoBands) band = band < 0 ? 0 : LassoBands - 1;
+        int start = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bandOffsets), band);
+        int count = Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bandCounts), band);
+        ref LassoEdge edgeRef = ref Unsafe.Add(ref MemoryMarshal.GetArrayDataReference(bandEdges), start);
+        bool inside = false;
+        for (int i = 0; i < count; i++)
+        {
+            ref readonly var e = ref Unsafe.Add(ref edgeRef, i);
+            if (y < e.Ay || y >= e.By) continue;
+            if (x >= e.MaxX) continue;
+            if (x < e.MinX) { inside = !inside; continue; }
+            if ((x - e.Ax) * e.Dy < e.Dx * (y - e.Ay)) inside = !inside;
+        }
+        return inside;
     }
 
     /// <summary>Even-odd point-in-polygon test.</summary>
     public static bool PointInPolygon(ReadOnlySpan<Vector2> poly, float x, float y)
     {
         bool inside = false;
-        for (int i = 0, j = poly.Length - 1; i < poly.Length; j = i++)
+        int len = poly.Length;
+        for (int i = 0, j = len - 1; i < len; j = i++)
         {
             var a = poly[i];
             var b = poly[j];
-            if ((a.Y > y) != (b.Y > y) && x < (b.X - a.X) * (y - a.Y) / (b.Y - a.Y) + a.X) inside = !inside;
+            bool ay = a.Y > y;
+            if (ay == (b.Y > y)) continue;
+            if (a.X <= x && b.X <= x) continue;
+            if (a.X > x && b.X > x) { inside = !inside; continue; }
+            float dy = b.Y - a.Y;
+            float lhs = (x - a.X) * dy;
+            float rhs = (b.X - a.X) * (y - a.Y);
+            if (dy > 0f ? lhs < rhs : lhs > rhs) inside = !inside;
         }
         return inside;
     }
@@ -107,11 +260,12 @@ public static class SelectionOps
             cmd.Add(new StrokesCommand(name, sel.Strokes.ToArray(), moved));
         }
         float scale = MathF.Sqrt(MathF.Abs(m.M11 * m.M22 - m.M12 * m.M21));
+        bool preserveHeight = MathF.Abs(scale - 1f) < 1e-4f;
         foreach (var t in sel.Texts)
         {
             // Text containers move with the selection; resize scales their wrap width. Text is not rotated.
             var corner = Vector2.Transform(new Vector2(t.X, t.Y), m);
-            var moved = new TextContainer(t.Id, t.Z, corner.X, corner.Y, t.Width * scale, t.Text, 0);
+            var moved = new TextContainer(t.Id, t.Z, corner.X, corner.Y, t.Width * scale, t.Text, preserveHeight ? t.MeasuredHeight : 0);
             cmd.Add(new TextCommand(name, t, moved));
         }
         return cmd;
@@ -141,7 +295,7 @@ public static class SelectionOps
         {
             var copies = new Stroke[strokes.Count];
             for (int i = 0; i < copies.Length; i++)
-                copies[i] = strokes[i].Transformed(m).WithZ(page.NextZ(), IdGenerator.Next());
+                copies[i] = strokes[i].Transformed(m, IdGenerator.Next(), page.NextZ());
             cmd.Add(new StrokesCommand("Paste", null, copies));
         }
         foreach (var t in texts)
@@ -155,9 +309,28 @@ public static class SelectionOps
     /// </summary>
     public static IUndoCommand? InsertSpace(Page page, float at, float delta, bool vertical)
     {
-        if (MathF.Abs(delta) < 0.5f) return null;
-        var movedOld = new List<Stroke>();
-        var movedNew = new List<Stroke>();
+        if (!float.IsFinite(at) || !float.IsFinite(delta) || MathF.Abs(delta) < 0.5f) return null;
+        if (delta < 0f)
+        {
+            // Pulling content back must never cross the insertion line `at`.
+            float earliest = float.PositiveInfinity;
+            foreach (var s in page.Strokes)
+            {
+                float start = vertical ? s.Bounds.Top : s.Bounds.Left;
+                if (start >= at && start < earliest) earliest = start;
+            }
+            foreach (var t in page.Texts)
+            {
+                float start = vertical ? t.Y : t.X;
+                if (start >= at && start < earliest) earliest = start;
+            }
+            if (!float.IsFinite(earliest)) return null;
+            delta = MathF.Max(delta, at - earliest);
+            if (MathF.Abs(delta) < 0.5f) return null;
+        }
+        int estCap = Math.Min(page.Strokes.Count, Math.Max(16, page.Strokes.Count / 2));
+        var movedOld = new List<Stroke>(estCap);
+        var movedNew = new List<Stroke>(estCap);
         var m = vertical ? Matrix3x2.CreateTranslation(0, delta) : Matrix3x2.CreateTranslation(delta, 0);
         foreach (var s in page.Strokes)
         {

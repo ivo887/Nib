@@ -28,6 +28,25 @@ public sealed record PageInfo(
     public string DisplayTitle => string.IsNullOrWhiteSpace(Title) ? "Untitled page" : Title;
 }
 
+/// <summary>Flattened page entry with notebook & section context for the quick-switch palette and search.</summary>
+public sealed record PageSummary(
+    long PageId,
+    long SectionId,
+    long NotebookId,
+    string NotebookName,
+    uint NotebookColor,
+    string SectionName,
+    uint SectionColor,
+    string PageTitle,
+    int Level,
+    bool Favorite,
+    DateTimeOffset Modified,
+    DateTimeOffset? Opened)
+{
+    public string DisplayTitle => string.IsNullOrWhiteSpace(PageTitle) ? "Untitled page" : PageTitle;
+    public string Breadcrumb => $"{NotebookName} › {SectionName}";
+}
+
 /// <summary>Section colors offered in the UI (OneNote-like palette).</summary>
 public static class SectionColors
 {

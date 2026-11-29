@@ -55,6 +55,12 @@ public class CustomizationTests
             PalmRejectionMs = 800,
             PalmSizeDips = 50,
             TwoFingerTapUndo = false,
+            NavigatorOpen = true,
+            NavigatorPinned = true,
+            ShowSectionTabs = true,
+            ShowMinimap = false,
+            CollapsedNotebooks = new() { 11, 22 },
+            CollapsedSections = new() { 33 },
         };
         s.KeyMap["NewPage"] = "Ctrl+Shift+N";
 
@@ -65,6 +71,12 @@ public class CustomizationTests
         Assert.Equal(800, back.PalmRejectionMs);
         Assert.False(back.TwoFingerTapUndo);
         Assert.Equal("Ctrl+Shift+N", back.KeyMap["NewPage"]);
+        Assert.True(back.NavigatorOpen);
+        Assert.True(back.NavigatorPinned);
+        Assert.True(back.ShowSectionTabs);
+        Assert.False(back.ShowMinimap);
+        Assert.Equal(new long[] { 11, 22 }, back.CollapsedNotebooks);
+        Assert.Equal(new long[] { 33 }, back.CollapsedSections);
     }
 
     [Fact]
@@ -75,6 +87,35 @@ public class CustomizationTests
         Assert.Equal(PointerStyle.Nib, back.Pointer.Style);
         Assert.Equal(ToolbarLayout.Default, back.ToolbarItems);
         Assert.Equal(450, back.PalmRejectionMs);
+        Assert.Equal(PerformanceProfile.Auto, back.PerformanceProfile);
+        Assert.True(back.Animations.Enabled);
+        Assert.False(back.NavigatorOpen);
+        Assert.False(back.NavigatorPinned);
+        Assert.False(back.ShowSectionTabs);
+        Assert.True(back.ShowMinimap);
+        Assert.Empty(back.CollapsedNotebooks);
+        Assert.Empty(back.CollapsedSections);
+    }
+
+    [Fact]
+    public void PerformanceAndAnimationSettingsSurviveJsonRoundTrip()
+    {
+        var s = new AppSettings
+        {
+            PerformanceProfile = PerformanceProfile.UltraFast,
+            Animations = new AnimationSettings
+            {
+                Enabled = true,
+                PaneTransitions = false,
+                OverlaysAndPopups = true,
+                CanvasMotion = false,
+                MicroInteractions = false,
+                Speed = AnimationSpeed.Snappy,
+            },
+        };
+        var back = NibJson.DeserializeSettings(NibJson.Serialize(s))!;
+        Assert.Equal(PerformanceProfile.UltraFast, back.PerformanceProfile);
+        Assert.Equal(s.Animations, back.Animations);
     }
 
     [Fact]
