@@ -65,7 +65,7 @@ public sealed class StrokeGeometryBuilder
 
     private Footprint[] _fp = new Footprint[256];
     private float[] _cx = new float[256], _cy = new float[256];
-    private int[] _kept = new int[256];
+    private int[] _kept = new int[256], _thinned = new int[256];
     private float[] _polyA = new float[2 * MaxPolygon], _polyB = new float[2 * MaxPolygon];
     private int _kA;
     private int _cachedIndex = -1;
@@ -139,11 +139,74 @@ public sealed class StrokeGeometryBuilder
         sink.EndRun();
     }
 
-    public void Build(PenKind kind, uint color, float width, PenDynamics dyn, StrokeFlags flags, ReadOnlySpan<InkPoint> pts, IStrokeRunSink sink)
+    private static unsafe void BuildNative(PenKind kind, uint color, float width, PenDynamics dyn, StrokeFlags flags, ReadOnlySpan<InkPoint> pts, IStrokeRunSink sink)
+    {
+        var curve = dyn.Curve;
+        fixed (float* pLut = curve.DangerousGetLut())
+        fixed (InkPoint* pPts = pts)
+        {
+            var np = new Native.NibNative.NativePenParams
+            {
+                Kind = (byte)kind,
+                Flags = (byte)flags,
+                PressureEnabled = dyn.PressureEnabled ? (byte)1 : (byte)0,
+                Pad = 0,
+                Color = color,
+                Width = width,
+                MinWidthRatio = dyn.MinWidthRatio,
+                TiltSensitivity = dyn.TiltSensitivity,
+                SpeedSensitivity = dyn.SpeedSensitivity,
+                InputMin = curve.InputMin,
+                InvSpan = curve.InvSpan,
+                Lut = pLut,
+            };
+            var res = Native.NibNative.nib_build_stroke_geometry(&np, pPts, pts.Length);
+            if (res.RunCount <= 0 || res.Runs == null) return;
+            var runs = res.Runs;
+            byte* cmds = res.Cmds;
+            float* coords = res.Coords;
+            int coordIdx = 0;
+            for (int r = 0; r < res.RunCount; r++)
+            {
+                ref readonly var run = ref runs[r];
+                var path = sink.BeginRun(new StrokeRun(run.BaseColor, run.Strength, run.Multiply != 0));
+                uint endCmd = run.CmdStart + run.CmdCount;
+                for (uint c = run.CmdStart; c < endCmd; c++)
+                {
+                    switch (cmds[c])
+                    {
+                        case 0:
+                            path.BeginFigure(coords[coordIdx], coords[coordIdx + 1]);
+                            coordIdx += 2;
+                            break;
+                        case 1:
+                            path.LineTo(coords[coordIdx], coords[coordIdx + 1]);
+                            coordIdx += 2;
+                            break;
+                        case 2:
+                            path.EndFigure();
+                            break;
+                        case 3:
+                            path.AddCircle(coords[coordIdx], coords[coordIdx + 1], coords[coordIdx + 2]);
+                            coordIdx += 3;
+                            break;
+                    }
+                }
+                sink.EndRun();
+            }
+        }
+    }
+
+    public unsafe void Build(PenKind kind, uint color, float width, PenDynamics dyn, StrokeFlags flags, ReadOnlySpan<InkPoint> pts, IStrokeRunSink sink)
     {
         int n = pts.Length;
         if (n == 0) return;
         if ((flags & StrokeFlags.Fill) != 0) { BuildFill(color, pts, sink); return; }
+        if (Native.NibNative.IsAvailable)
+        {
+            BuildNative(kind, color, width, dyn, flags, pts, sink);
+            return;
+        }
         Ensure(n);
 
         var sp = new NibStrokeParams(kind, width, dyn, flags);
@@ -296,8 +359,70 @@ public sealed class StrokeGeometryBuilder
             else
                 _kept[count++] = lastIdx;
         }
-        return count;
+        return Thin(count, multiply);
     }
+
+    /// <summary>How far a left-out sample's nib may lie from the one drawn in its place, page units (less than a fifth of a pixel at 500% zoom on a 150% screen).</summary>
+    private const float ThinTolerance = 0.02f;
+    /// <summary>Most samples one segment may stand in for.</summary>
+    private const int ThinSpan = 24;
+
+    /// <summary>
+    /// Leaves out the samples a straight segment passes within <see cref="ThinTolerance"/> of, in place, size and rotation. Pens
+    /// report points far closer together than the outline needs, and every point costs when the stroke is drawn.
+    /// nib_native does exactly the same.
+    /// </summary>
+    private int Thin(int count, bool multiply)
+    {
+        if (count < 3) return count;
+        int write = 1, from = 0;
+        while (from < count - 1)
+        {
+            int to = from + 1;
+            while (to + 1 < count && to + 1 - from <= ThinSpan && StraightBetween(from, to + 1, multiply)) to++;
+            _thinned[write++] = _kept[to];
+            from = to;
+        }
+        _thinned[0] = _kept[0];
+        (_kept, _thinned) = (_thinned, _kept);
+        return write;
+    }
+
+    private bool StraightBetween(int from, int to, bool multiply)
+    {
+        int a = _kept[from], b = _kept[to];
+        ref readonly var fa = ref _fp[a];
+        ref readonly var fb = ref _fp[b];
+        if (fa.Shape != fb.Shape) return false;
+        float turn = HalfTurn(fb.Angle - fa.Angle);
+        if (MathF.Max(fa.Rx, fb.Rx) * turn * turn > 8f * ThinTolerance) return false;
+        float ax = _cx[a], ay = _cy[a];
+        float dx = _cx[b] - ax, dy = _cy[b] - ay;
+        float len2 = dx * dx + dy * dy;
+        if (len2 < 1e-8f) return false;
+        float inv = 1f / len2;
+        float qa = multiply ? Quantize(fa.Strength) : 1f;
+        if (multiply && Quantize(fb.Strength) != qa) return false;
+        for (int k = from + 1; k < to; k++)
+        {
+            int i = _kept[k];
+            ref readonly var f = ref _fp[i];
+            if (f.Shape != fa.Shape) return false;
+            float px = _cx[i] - ax, py = _cy[i] - ay;
+            float t = (px * dx + py * dy) * inv;
+            if (t < 0f || t > 1f) return false;
+            float ex = px - dx * t, ey = py - dy * t;
+            if (ex * ex + ey * ey > ThinTolerance * ThinTolerance) return false;
+            if (MathF.Abs(f.Rx - (fa.Rx + (fb.Rx - fa.Rx) * t)) > ThinTolerance) return false;
+            if (MathF.Abs(f.Ry - (fa.Ry + (fb.Ry - fa.Ry) * t)) > ThinTolerance) return false;
+            if (MathF.Abs(HalfTurn(f.Angle - fa.Angle) - turn * t) * f.Rx > ThinTolerance) return false;
+            if (multiply && Quantize(f.Strength) != qa) return false;
+        }
+        return true;
+    }
+
+    /// <summary>A nib looks the same after half a turn: the difference between two angles, -90° to 90°.</summary>
+    private static float HalfTurn(float d) => d - MathF.PI * MathF.Round(d * (1f / MathF.PI), MidpointRounding.ToEven);
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
     internal static bool ShouldKeep(float lcx, float lcy, in Footprint lf, float cx, float cy, in Footprint f, bool multiply)
@@ -683,5 +808,6 @@ public sealed class StrokeGeometryBuilder
         _cx = new float[size];
         _cy = new float[size];
         _kept = new int[size];
+        _thinned = new int[size];
     }
 }

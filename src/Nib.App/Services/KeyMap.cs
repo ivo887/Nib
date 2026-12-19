@@ -29,6 +29,18 @@ internal static class KeyMap
         ("Cut", "Ctrl+X"),
         ("Paste", "Ctrl+V"),
         ("Delete", "Delete"),
+        ("SelectAll", "Ctrl+A"),
+        ("Duplicate", "Ctrl+D"),
+        ("BringToFront", "Ctrl+Shift+]"),
+        ("SendToBack", "Ctrl+Shift+["),
+        ("Layers", "F7"),
+        ("NewLayer", "Ctrl+Shift+Alt+N"),
+        ("InsertPicture", "Ctrl+Shift+I"),
+        ("NewFromTemplate", "Ctrl+Shift+N"),
+        ("DeletePage", "Ctrl+Shift+Delete"),
+        ("Settings", "Ctrl+,"),
+        ("ToolPen", "P"), ("ToolHighlighter", "H"), ("ToolEraser", "E"), ("ToolLasso", "L"), ("ToolText", "T"), ("ToolShapes", "S"),
+        ("ToolFill", "F"), ("ToolNote", "N"), ("ToolTape", "K"), ("ToolRuler", "R"), ("ToolInsertSpace", "I"),
         ("Tag1", "Ctrl+1"), ("Tag2", "Ctrl+2"), ("Tag3", "Ctrl+3"), ("Tag4", "Ctrl+4"), ("Tag5", "Ctrl+5"),
         ("Tag6", "Ctrl+6"), ("Tag7", "Ctrl+7"), ("Tag8", "Ctrl+8"), ("Tag9", "Ctrl+9"),
         ("ExportPdf", "Ctrl+Shift+E"),
@@ -38,7 +50,10 @@ internal static class KeyMap
     };
 
     /// <summary>Actions that belong to the page and must not steal keys from the text editor.</summary>
-    public static readonly HashSet<string> PageOnly = new() { "Undo", "Redo", "Copy", "Cut", "Paste", "Delete", "Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "Tag6", "Tag7", "Tag8", "Tag9" };
+    public static readonly HashSet<string> PageOnly = new() { "Undo", "Redo", "Copy", "Cut", "Paste", "Delete", "SelectAll", "Duplicate", "BringToFront", "SendToBack", "Tag1", "Tag2", "Tag3", "Tag4", "Tag5", "Tag6", "Tag7", "Tag8", "Tag9" };
+
+    /// <summary>Tool keys work only while the page has the keyboard, so plain letters are fine for them.</summary>
+    public static bool IsToolKey(string action) => action.StartsWith("Tool", StringComparison.Ordinal);
 
     public static IEnumerable<(string Action, VirtualKeyModifiers Modifiers, VirtualKey Key)> Resolve(IReadOnlyDictionary<string, string> overrides)
     {
@@ -87,6 +102,7 @@ internal static class KeyMap
         {
             case "plus": key = (VirtualKey)187; return true;   // VK_OEM_PLUS
             case "minus": key = (VirtualKey)189; return true;  // VK_OEM_MINUS
+            case ",": key = (VirtualKey)188; return true;      // VK_OEM_COMMA
             case "]": key = (VirtualKey)221; return true;      // VK_OEM_6
             case "[": key = (VirtualKey)219; return true;      // VK_OEM_4
         }

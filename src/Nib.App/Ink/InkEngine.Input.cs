@@ -16,7 +16,7 @@ namespace Nib.App.Ink;
 /// <summary>Pointer handling. Every method here runs on the ink thread.</summary>
 internal sealed partial class InkEngine
 {
-    private enum Mode { None, Ink, Erase, Lasso, MoveSelection, ScaleSelection, RotateSelection, InsertSpace, Gesture, MousePan, Checkbox }
+    private enum Mode { None, Ink, Erase, Lasso, MoveSelection, ScaleSelection, RotateSelection, InsertSpace, Gesture, MousePan, Checkbox, Crop, Tape, Ruler, NotePress }
     private enum SelectionHit { None, Move, Scale, Rotate }
 
     private Mode _mode;
@@ -31,6 +31,9 @@ internal sealed partial class InkEngine
     private Vector2 _selAnchor;
     private (long Id, int Paragraph) _pendingCheck;
     private bool _insertDecided, _insertVertical;
+    private bool _dragMoved; // the selection was really dragged: without that, lifting is a tap on it
+    private long _pressedNote;
+    private Vector2 _gestureAt;
     private long _touchInkStartMs;
     private long _touchFirstHwMs;
     private long _lastTouchTapMs;
@@ -62,7 +65,7 @@ internal sealed partial class InkEngine
     // frame: those handlers recover instead of crashing. The filter costs nothing unless something is thrown.
     private void OnPointerPressed(InputPointerSource sender, PointerEventArgs args)
     {
-        try { HandlePointerPressed(args, new InputPoint(args.CurrentPoint)); }
+        try { SignalBusy(); HandlePointerPressed(args, new InputPoint(args.CurrentPoint)); }
         catch (Exception e) when (DeviceLost(e)) { }
         catch (Exception e) { LogInputError(e); } // an input event must never take the app down
     }
@@ -74,9 +77,9 @@ internal sealed partial class InkEngine
         catch (Exception e) { LogInputError(e); } // an input event must never take the app down
     }
 
-    // ---- Mouse (and the odd touch), forwarded from XAML (the window's SurfaceHost) ----
-    // A touch that lands while the touchpad's hit-test sprite is on reaches XAML instead of this source; the window forwards
-    // that one contact through the same methods (MainWindow.HandOffPenOrTouch). Pen never comes this way.
+    // ---- Mouse (and the odd touch or pen), forwarded from XAML (the window's SurfaceHost) ----
+    // A touch or pen that lands while the touchpad's hit-test sprite is on reaches XAML instead of this source; the window
+    // forwards that one contact through the same methods (MainWindow.HandOffPenOrTouch).
     // The page's input source takes only pen and touch: with Mouse on it, it also takes the Precision Touchpad (a mouse-kind
     // pointer), and Windows can't hand two-finger pans to the InteractionTracker (TouchpadGestureBridge). So the window handles
     // mouse events in XAML and posts them here. A XAML PointerPoint can't be read on the ink thread (RPC_E_WRONG_THREAD, which
@@ -118,7 +121,8 @@ internal sealed partial class InkEngine
 
     private void HandlePointerPressed(PointerEventArgs? args, InputPoint pt)
     {
-        if (_page is null || _renderer is null) return;
+        if (_page is null || _renderer is null || PageIsGone) return;
+        Pressed?.Invoke();
         DrainCommits();
         var screen = new Vector2((float)pt.Position.X, (float)pt.Position.Y);
         _lastCursorScreen = screen;
@@ -180,16 +184,18 @@ internal sealed partial class InkEngine
                     if (_gestureTouches.Count == 0 && _mode == Mode.Gesture) { _gestures.CancelAll(); _mode = Mode.None; }
                 }
                 var cr = pt.ContactRect;
-                if (_palm.ShouldRejectTouch(now, (float)cr.Width, (float)cr.Height) || (_mode != Mode.None && _mode != Mode.Gesture && !(_mode == Mode.Ink && _activeIsTouch)))
+                if (_palm.ShouldRejectTouch(now, (float)cr.Width, (float)cr.Height) || (_mode != Mode.None && _mode != Mode.Gesture && !TouchUsesTool))
                 {
                     _rejectedTouches.Add(pt.PointerId);
                     return;
                 }
-                if (_mode == Mode.Ink && _activeIsTouch)
+                if (RulerTouchDown(pt.PointerId, screen, now)) break;
+                if (TouchUsesTool)
                 {
-                    // A second finger right after the first: it was the start of a pan/zoom, not a stroke.
-                    if (now - _touchInkStartMs < 180 || _processor.Count < 6)
+                    // A second finger right after the first: it was the start of a pan/zoom, not a stroke (or an erase).
+                    if (JustStarted(now))
                     {
+                        _eraseQueue.Clear(); // nothing has been erased yet
                         uint first = _activePointer;
                         var firstPos = _lastScreen;
                         CancelActiveInput();
@@ -201,8 +207,8 @@ internal sealed partial class InkEngine
                         return;
                     }
                 }
-                if (_mode == Mode.None && Tool.TouchDraws && _gestures.ContactCount == 0 &&
-                    Tool.Kind is ToolKind.Pen or ToolKind.Highlighter or ToolKind.Shapes or ToolKind.Eraser or ToolKind.Lasso)
+                bool uses = Tool.TouchDraws && Tool.Kind is ToolKind.Pen or ToolKind.Highlighter or ToolKind.Shapes or ToolKind.Eraser or ToolKind.Lasso or ToolKind.Tape;
+                if (_mode == Mode.None && _gestures.ContactCount == 0 && (uses || TouchGrabs(screen, pagePt)))
                 {
                     _touchInkStartMs = now;
                     _touchFirstHwMs = hwMs;
@@ -233,8 +239,61 @@ internal sealed partial class InkEngine
         RequestRender();
     }
 
+    /// <summary>One finger works with the tool, or drags something; a second one can still turn that into a scroll or zoom.</summary>
+    private bool TouchUsesTool => _activeIsTouch && _mode is Mode.Ink or Mode.Erase or Mode.Lasso or Mode.Tape or Mode.NotePress
+        or Mode.MoveSelection or Mode.ScaleSelection or Mode.RotateSelection or Mode.Crop;
+
+    private bool JustStarted(long now) => _mode switch
+    {
+        Mode.Erase => TouchEraseHeld(now),
+        Mode.Ink => now - _touchInkStartMs < 180 || _processor.Count < 6,
+        Mode.MoveSelection or Mode.ScaleSelection or Mode.RotateSelection => now - _touchInkStartMs < 180 || !_dragMoved,
+        Mode.NotePress => true,
+        _ => now - _touchInkStartMs < 180,
+    };
+
+    /// <summary>What is selected, a note under the Note tool and the picture being cropped follow the finger, also when fingers only scroll otherwise.</summary>
+    private bool TouchGrabs(Vector2 screen, Vector2 pagePt)
+    {
+        if (_eyedropperArmed) return false;
+        if (_renderer!.Cropping is { } crop) return crop.Bounds.Inflate(24f / MathF.Max(_view.State.Zoom, 0.01f)).Contains(pagePt.X, pagePt.Y);
+        if (!_selection.IsEmpty && HitSelection(screen, 24f) != SelectionHit.None) return true;
+        return Tool.Kind == ToolKind.Note && NoteUnder(pagePt) is not null;
+    }
+
+    private Microsoft.UI.Dispatching.DispatcherQueueTimer? _touchHold;
+    private uint _touchHoldId;
+
+    /// <summary>A finger that rests on the page opens the menu of what is under it, like a right click.</summary>
+    private void StartTouchHold(uint id)
+    {
+        if (_gestureTouches.Count > 0) { _touchHold?.Stop(); return; } // a second finger: scrolling or zooming
+        if (_touchHold is null)
+        {
+            _touchHold = _ink.CreateTimer();
+            _touchHold.IsRepeating = false;
+            _touchHold.Interval = TimeSpan.FromMilliseconds(550);
+            _touchHold.Tick += (_, _) =>
+            {
+                if (_mode != Mode.Gesture || _gestureTouches.Count != 1 || !_gestureTouches.Contains(_touchHoldId) || _gestures.IsManipulating
+                    || Vector2.Distance(_gestureAt, _touchSessionStart) > 10f) return;
+                _gestures.CancelAll();
+                _gestureTouches.Clear();
+                _mode = Mode.None;
+                _rejectedTouches.Add(_touchHoldId); // lifting it does nothing more
+                RequestContextMenu(_gestureAt);
+                RequestRender();
+            };
+        }
+        _touchHoldId = id;
+        _touchHold.Stop();
+        _touchHold.Start();
+    }
+
     private void StartGesture(uint id, Vector2 screen, long now, long hwMs)
     {
+        StartTouchHold(id);
+        _gestureAt = screen;
         if (_gestureTouches.Count == 0)
         {
             if (_gestures.ContactCount > 0) _gestures.CancelAll(); // leftovers of a contact that vanished: start clean
@@ -263,8 +322,10 @@ internal sealed partial class InkEngine
             if (_mode == Mode.None) UpdateHover(pt, screen);
             return;
         }
+        if (pt.PointerDeviceType == PointerDeviceType.Touch && RulerTouchMove(pt.PointerId, screen)) return;
         if (pt.PointerDeviceType == PointerDeviceType.Touch && _gestureTouches.Contains(pt.PointerId))
         {
+            _gestureAt = screen;
             _gestures.Move(pt.PointerId, screen.X, screen.Y, PointerTimeMs(pt));
             return;
         }
@@ -287,6 +348,7 @@ internal sealed partial class InkEngine
                 MarkInput();
                 break;
             case Mode.Erase:
+                QueueEraseSamples(args, intermediates);
                 QueueErase(pagePt);
                 MarkInput();
                 _lastScreen = screen;
@@ -294,9 +356,28 @@ internal sealed partial class InkEngine
             case Mode.Lasso:
                 if (_renderer.Lasso.Count == 0 || Vector2.Distance(_renderer.Lasso[^1], pagePt) * _view.State.Zoom > 2f) _renderer.Lasso.Add(pagePt);
                 break;
+            case Mode.Crop:
+                DragCrop(pagePt);
+                break;
+            case Mode.Tape:
+                DragTape(pagePt);
+                break;
+            case Mode.Ruler:
+                DragRuler(screen - _lastScreen);
+                break;
             case Mode.MoveSelection:
             case Mode.ScaleSelection:
             case Mode.RotateSelection:
+                if (!_dragMoved && Vector2.Distance(screen, _pressScreen) < 4f) break;
+                _dragMoved = true;
+                DragSelection(pagePt);
+                break;
+            case Mode.NotePress:
+                if (Vector2.Distance(screen, _pressScreen) < 4f) break;
+                if (_page.FindText(_pressedNote) is not { } pulled) { _mode = Mode.None; break; }
+                SelectNote(pulled);
+                BeginSelectionDrag(SelectionHit.Move, pagePt);
+                _dragMoved = true;
                 DragSelection(pagePt);
                 break;
             case Mode.InsertSpace:
@@ -325,7 +406,7 @@ internal sealed partial class InkEngine
         {
             var pt = new InputPoint(args.CurrentPoint);
             HandlePointerReleased(args, pt, null);
-            if (pt.PointerDeviceType == PointerDeviceType.Touch && _gestureTouches.Count == 0 && _mode == Mode.None) PenTouchIdle?.Invoke();
+            if (pt.PointerDeviceType == PointerDeviceType.Touch && _gestureTouches.Count == 0 && _mode == Mode.None) SignalIdle();
         }
         catch (Exception e) when (DeviceLost(e)) { }
         catch (Exception e) { LogInputError(e); } // an input event must never take the app down
@@ -333,6 +414,26 @@ internal sealed partial class InkEngine
 
     /// <summary>Ink thread: the last finger lifted, or the pen left hover range. The window may hand the touchpad its hit test back.</summary>
     public Action? PenTouchIdle { get; set; }
+
+    /// <summary>
+    /// Ink thread: a pen or finger is back on the page before the window gave the touchpad its hit test back. It has to wait again: given
+    /// back in the middle of a stroke, the next stroke landed on the touchpad's sprite and could get lost.
+    /// </summary>
+    public Action? PenTouchBusy { get; set; }
+    private bool _penTouchIdle;
+
+    private void SignalIdle()
+    {
+        _penTouchIdle = true;
+        PenTouchIdle?.Invoke();
+    }
+
+    private void SignalBusy()
+    {
+        if (!_penTouchIdle) return;
+        _penTouchIdle = false;
+        PenTouchBusy?.Invoke();
+    }
 
     private void HandlePointerReleased(PointerEventArgs? args, InputPoint pt, InputPoint[]? intermediates)
     {
@@ -344,6 +445,7 @@ internal sealed partial class InkEngine
         if (pt.PointerDeviceType == PointerDeviceType.Touch)
         {
             if (_rejectedTouches.Remove(pt.PointerId)) return;
+            if (RulerTouchUp(pt.PointerId, screen)) return;
             if (_gestureTouches.Remove(pt.PointerId))
             {
                 bool wasManipulating = _gestures.IsManipulating;
@@ -371,18 +473,36 @@ internal sealed partial class InkEngine
                 MarkInput();
                 break;
             case Mode.Erase:
+                QueueEraseSamples(args, intermediates);
                 QueueErase(pagePt);
-                FlushErase();
+                FlushErase(final: true);
                 _renderer.IsErasing = false;
                 _page.Undo.EndGroup();
                 break;
             case Mode.Lasso:
                 FinishLasso();
                 break;
+            case Mode.Crop:
+                DragCrop(pagePt);
+                _cropPress = null;
+                break;
+            case Mode.Tape:
+                FinishTape(pagePt);
+                break;
+            case Mode.Ruler:
+                if (Vector2.Distance(screen, _pressScreen) < 5f) TapRuler(screen);
+                break;
             case Mode.MoveSelection:
             case Mode.ScaleSelection:
             case Mode.RotateSelection:
+            {
+                bool tapped = !_dragMoved && _mode == Mode.MoveSelection;
                 CommitSelectionDrag();
+                if (tapped) TapSelection(pagePt);
+                break;
+            }
+            case Mode.NotePress:
+                if (_page.FindText(_pressedNote) is { } note) SelectNote(note);
                 break;
             case Mode.InsertSpace:
                 CommitInsertSpace();
@@ -403,7 +523,7 @@ internal sealed partial class InkEngine
 
     private void OnPointerEntered(InputPointerSource sender, PointerEventArgs args)
     {
-        try { HandlePointerEntered(new InputPoint(args.CurrentPoint)); }
+        try { SignalBusy(); HandlePointerEntered(new InputPoint(args.CurrentPoint)); }
         catch (Exception e) when (DeviceLost(e)) { }
         catch (Exception e) { LogInputError(e); } // an input event must never take the app down
     }
@@ -433,7 +553,7 @@ internal sealed partial class InkEngine
         {
             var pt = new InputPoint(args.CurrentPoint);
             HandlePointerExited(pt);
-            if (pt.PointerDeviceType == PointerDeviceType.Pen && !pt.IsInContact) PenTouchIdle?.Invoke();
+            if (pt.PointerDeviceType == PointerDeviceType.Pen && !pt.IsInContact) SignalIdle();
         }
         catch (Exception e) when (DeviceLost(e)) { }
         catch (Exception e) { LogInputError(e); } // an input event must never take the app down
@@ -465,6 +585,7 @@ internal sealed partial class InkEngine
     private void HandlePointerCaptureLost(uint id)
     {
         _rejectedTouches.Remove(id);
+        _rulerTouches.Remove(id);
         if (_gestureTouches.Remove(id))
         {
             // The recognizer must forget it too: left there, the next finger would pinch against its last position.
@@ -508,6 +629,7 @@ internal sealed partial class InkEngine
         if (_page is null || _renderer is null || delta == 0) return;
         _lastCursorScreen = screen;
 
+        if (!ctrl && !horiz && RulerWheel(screen, delta, shift)) return;
         _inertia.Stop();
         StopViewAnimation();
         _perf?.MotionActive();
@@ -540,6 +662,9 @@ internal sealed partial class InkEngine
         bool keepDrawingHover = kind is ToolKind.Pen or ToolKind.Highlighter or ToolKind.Shapes && Tool.Pointer?.ShowWhileDrawing == true;
         if (_renderer!.Hover is not null && kind != ToolKind.Eraser && !keepDrawingHover) _renderer.Hover = null;
 
+        if (_renderer.Cropping is not null) { PressWhileCropping(screen, pagePt); return; }
+        if (PressRuler(kind, screen)) return;
+
         if (kind != ToolKind.Eraser && HitCheckbox(pagePt, out long tid, out int para))
         {
             _mode = Mode.Checkbox;
@@ -549,13 +674,14 @@ internal sealed partial class InkEngine
 
         if (!_selection.IsEmpty)
         {
-            var hit = HitSelection(screen);
+            var hit = HitSelection(screen, isTouch ? 24f : 14f);
             if (hit != SelectionHit.None)
             {
                 BeginSelectionDrag(hit, pagePt);
                 return;
             }
             ClearSelection();
+            if (kind == ToolKind.Note && NoteUnder(pagePt) is null) return; // a tap beside the selected note only lets go of it
         }
 
         switch (kind)
@@ -587,12 +713,19 @@ internal sealed partial class InkEngine
             case ToolKind.Fill:
                 FillOrPickAt(pagePt); // a tap: nothing follows on move or release
                 break;
+            case ToolKind.Note:
+                if (NoteUnder(pagePt) is { } note) { _mode = Mode.NotePress; _pressedNote = note.Id; } // a drag moves it, a tap selects it
+                else NoteAt(pagePt);
+                break;
+            case ToolKind.Tape:
+                if (CanWriteHere()) _mode = Mode.Tape;
+                break;
         }
     }
 
     private void OnToolKindChanged(ToolKind kind)
     {
-        if (kind != ToolKind.Text && _editingId != 0) _host.Post(_ui, h => h.OnTextCommitRequested());
+        if (kind is not (ToolKind.Text or ToolKind.Note) && _editingId != 0) _host.Post(_ui, h => h.OnTextCommitRequested());
         if (kind != ToolKind.Lasso) ClearSelection();
         _eyedropperArmed = false; // the window arms it again after a tool switch it makes itself
         if (_renderer is not null) _renderer.Hover = null;
@@ -693,19 +826,22 @@ internal sealed partial class InkEngine
         float tx = 0f, ty = 0f, twist = -1f;
         if (pen)
         {
-            var (rawX, rawY, rawTwist, source) = PenTiltReader.ReadFast(p.Native!, ref didFallback, ref cachedFallback); // pen: always native
+            var (rawX, rawY, rawTwist, source) = p.ReadTilt(ref didFallback, ref cachedFallback);
             (tx, ty) = (Tool.Tilt ?? DefaultTilt).Apply(rawX, rawY);
             twist = rawTwist;
             RecordTilt(rawX, rawY, tx, ty, source);
         }
+        if (_ruled) page = Nib.Core.Input.Ruler.Project(page, _ruledAt, _ruledAlong);
         return new RawSample(page.X, page.Y, pen ? p.Pressure : 0.5f, tx, ty, twist, p.Timestamp);
     }
 
     private void BeginInk(ToolKind kind, InputPoint pt, Vector2 pagePt, bool isPen)
     {
+        if (!CanWriteHere()) return;
         var tool = Tool;
         _inkIsShapeTool = kind == ToolKind.Shapes;
         var preset = kind == ToolKind.Highlighter ? tool.Highlighter : tool.Pen;
+        BeginRuled(_pressScreen, preset.Width);
         bool didFallback = false;
         (float, float, float, string) cachedFallback = default;
         var raw = ToRaw(pt, ref didFallback, ref cachedFallback);
@@ -725,7 +861,7 @@ internal sealed partial class InkEngine
         if (tool.Pointer?.ShowWhileDrawing == true) UpdateHover(pt, _pressScreen);
         else _renderer.Hover = null;
         _snapped = false; _snapFailed = false;
-        if (_inkIsShapeTool || tool.ShapeSnap)
+        if ((_inkIsShapeTool || tool.ShapeSnap) && !_ruled)
         {
             _holdAnchor = pagePt;
             _lastMoveTicks = Stopwatch.GetTimestamp();
@@ -784,7 +920,10 @@ internal sealed partial class InkEngine
         int n = list.Length;
         Span<Vector2> raw = n <= 16 ? stackalloc Vector2[n] : new Vector2[n];
         for (int i = 0; i < n; i++)
+        {
             raw[i] = _view.State.ToPage((float)list[i].Position.X, (float)list[i].Position.Y);
+            if (_ruled) raw[i] = Nib.Core.Input.Ruler.Project(raw[i], _ruledAt, _ruledAlong);
+        }
         float maxReach = 64f / MathF.Max(_view.State.Zoom, 0.1f);
         WetStrokeGeometryBuilder.FilterPredictedPoints(_processor.PointSpan, raw, maxReach, predicted);
     }
@@ -795,13 +934,14 @@ internal sealed partial class InkEngine
     private Vector2 _holdAnchor, _snapStart, _snapEnd;
     private bool _snapped, _snapFailed;
     private ShapeKind _snapKind;
+    private LineEnds _snapEnds;
 
     /// <summary>Called on every move while inking: restarts the hold clock when the pen really moved, or drags a snapped line's end.</summary>
     private void TrackHold(Vector2 pagePt)
     {
         if (_snapped)
         {
-            if (_snapKind == ShapeKind.Line) FollowSnappedLine(pagePt);
+            if (_snapKind is ShapeKind.Line or ShapeKind.Arrow) FollowSnappedLine(pagePt);
             return;
         }
         if (Vector2.Distance(pagePt, _holdAnchor) * _view.State.Zoom > 3f)
@@ -827,25 +967,24 @@ internal sealed partial class InkEngine
 
     private void TrySnap(ToolState tool)
     {
-        var shape = ShapeRecognizer.Recognize(_processor.PointSpan, tool.SnapLineAngles);
+        var shape = ShapeRecognizer.Recognize(_processor.PointSpan, tool.SnapLineAngles && !_ruled);
         if (!shape.IsShape) { _snapFailed = true; return; }
+        _snapStart = shape.Vertices[0];
+        _snapEnd = shape.Vertices[^1];
+        _snapEnds = LineEnds.None;
+        if (shape.Kind == ShapeKind.Arrow) _snapEnds = LineEnds.End;
+        if (_inkIsShapeTool && shape.Kind is ShapeKind.Line or ShapeKind.Arrow && tool.LineEnds > _snapEnds) _snapEnds = tool.LineEnds;
+        // The chosen ends also go on arcs, curves and angles.
+        var ends = shape.Kind == ShapeKind.CurvedArrow ? LineEnds.End : LineEnds.None;
+        if (_inkIsShapeTool && shape.Kind is ShapeKind.CurvedArrow or ShapeKind.Arc or ShapeKind.Curve or ShapeKind.Angle && tool.LineEnds > ends) ends = tool.LineEnds;
+        if (ends != LineEnds.None) shape = new ShapeResult(ShapeKind.CurvedArrow, ShapeRecognizer.WithHeads(shape.Vertices, ends, _wet.Width), false);
+        if (_snapEnds != LineEnds.None) shape = new ShapeResult(ShapeKind.Arrow, ShapeRecognizer.LinePath(_snapStart, _snapEnd, _snapEnds, _wet.Width), false);
         var ink = ShapeRecognizer.ToInkPoints(shape, _processor.PointSpan);
         _processor.ReplacePoints(ink);
         _snapped = true;
         _snapKind = shape.Kind;
-        _snapStart = shape.Vertices[0];
-        _snapEnd = shape.Vertices[^1];
         RedrawWetStroke();
-        string name = shape.Kind switch
-        {
-            ShapeKind.Line => "Line",
-            ShapeKind.Circle => "Circle",
-            ShapeKind.Ellipse => "Ellipse",
-            ShapeKind.Triangle => "Triangle",
-            ShapeKind.Square => "Square",
-            ShapeKind.Rectangle => "Rectangle",
-            _ => "Shape",
-        };
+        string name = ShapeRecognizer.NameOf(shape.Kind);
         _host.Post(_ui, h => h.OnStatus(name));
     }
 
@@ -855,7 +994,7 @@ internal sealed partial class InkEngine
         var end = ShapeRecognizer.SnapEndpoint(_snapStart, pagePt, Tool.SnapLineAngles);
         if (Vector2.DistanceSquared(end, _snapEnd) < 0.25f) return;
         _snapEnd = end;
-        var line = new ShapeResult(ShapeKind.Line, new[] { _snapStart, end }, false);
+        var line = new ShapeResult(_snapKind, ShapeRecognizer.LinePath(_snapStart, end, _snapEnds, _wet.Width), false);
         _processor.ReplacePoints(ShapeRecognizer.ToInkPoints(line, _processor.PointSpan));
         RedrawWetStroke();
     }
@@ -875,14 +1014,15 @@ internal sealed partial class InkEngine
         bool wasSnapped = _snapped;
         bool wasShapeTool = _inkIsShapeTool;
         _snapped = false;
-        _inkIsShapeTool = false;
-        if (_page is null || _renderer is null || !_processor.IsActive) return;
+        if (_page is null || _renderer is null || !_processor.IsActive) { _inkIsShapeTool = _ruled = false; return; }
         if (wasShapeTool && !wasSnapped && _processor.Count >= 4) TrySnap(Tool);
+        _inkIsShapeTool = _ruled = false;
         bool snappedShape = wasShapeTool && (wasSnapped || _snapped);
         _snapped = false;
         var pts = _processor.End();
-        var stroke = new Stroke(IdGenerator.Next(), _page.NextZ(), _wet.Kind, _wet.Color, _wet.Width, _wet.Dynamics, _processor.Flags, pts);
-        var shapeFill = snappedShape ? ShapeFillFor(_page, _snapKind, stroke, Tool) : null;
+        if (IsTap(pts) && ToggleTapeAt(new Vector2(pts[0].X, pts[0].Y))) { _renderer.EndWet(); return; } // a tap with the pen lifts tape, like a finger
+        var stroke = new Stroke(IdGenerator.Next(), _page.NextZ(), _wet.Kind, _wet.Color, _wet.Width, _wet.Dynamics, _processor.Flags, pts) { Layer = _page.ActiveLayer };
+        var shapeFill = snappedShape ? ShapeFillFor(_page, _snapKind, stroke, Tool)?.WithLayer(_page.ActiveLayer) : null;
         _lastPagePoint = new Vector2(pts[^1].X, pts[^1].Y + 24);
         // Turning the stroke into tessellated geometry costs 1-10 ms, which would make the pen-up frame late. A worker does
         // it while the wet ink stays on screen; then, in one frame, the wet layer goes and the stroke joins the page and
@@ -891,6 +1031,13 @@ internal sealed partial class InkEngine
         var commit = new PendingCommit(_page, stroke) { Fill = shapeFill };
         _commits.Add(commit);
         _renderer.PrepareAsync(stroke, () => FinishCommit(commit));
+    }
+
+    private bool IsTap(InkPoint[] pts)
+    {
+        float reach = 0f;
+        foreach (var p in pts) reach = MathF.Max(reach, MathF.Max(MathF.Abs(p.X - pts[0].X), MathF.Abs(p.Y - pts[0].Y)));
+        return reach * _view.State.Zoom < 4f;
     }
 
     private sealed class PendingCommit
@@ -929,6 +1076,7 @@ internal sealed partial class InkEngine
     {
         _mode = Mode.Erase;
         _eraserMode = Tool.EraserMode;
+        _eraseTape = TapeAt(pagePt) is not null;
         _eraserRadiusPage = Tool.EraserSizeDips * 0.5f / _view.State.Zoom;
         _lastEraserPage = pagePt;
         _page!.Undo.BeginGroup("Erase");
@@ -948,6 +1096,25 @@ internal sealed partial class InkEngine
     // rendering cleanly to the display refresh; the frame applies the whole sweep as ONE edit.
 
     private readonly List<Vector2> _eraseQueue = new(32);
+    private bool _eraseTape; // this sweep started on a strip of tape
+
+    /// <summary>
+    /// The positions Windows merged into this event, oldest first: without them a fast curved sweep is cut short to a straight
+    /// line between two frames and leaves ink it passed over.
+    /// </summary>
+    private void QueueEraseSamples(PointerEventArgs? args, InputPoint[]? xamlPoints)
+    {
+        var native = args?.GetIntermediatePoints();
+        int n = native?.Count ?? xamlPoints?.Length ?? 0;
+        if (n < 2) return;
+        InputPoint At(int i) => native is not null ? new InputPoint(native[i]) : xamlPoints![i];
+        bool newestFirst = At(0).Timestamp > At(n - 1).Timestamp;
+        for (int i = 0; i < n; i++)
+        {
+            var p = At(newestFirst ? n - 1 - i : i);
+            QueueErase(_view.State.ToPage((float)p.Position.X, (float)p.Position.Y));
+        }
+    }
 
     private void QueueErase(Vector2 pagePt)
     {
@@ -958,9 +1125,16 @@ internal sealed partial class InkEngine
         RequestPacedRender();
     }
 
-    private void FlushErase()
+    /// <summary>
+    /// A finger has only just started erasing. Until it is clear that no second finger follows (two fingers scroll, zoom and
+    /// undo), positions are only collected, so scrolling with the eraser selected never takes ink with it.
+    /// </summary>
+    private bool TouchEraseHeld(long now) => _mode == Mode.Erase && _activeIsTouch && now - _touchInkStartMs < 120;
+
+    private void FlushErase(bool final = false)
     {
         if (_eraseQueue.Count == 0 || _page is null) return;
+        if (!final && TouchEraseHeld(NowMs)) { RequestPacedRender(); return; }
         var page = _page;
         page.BeginBatch();
         RectF dirty = RectF.Empty;
@@ -975,6 +1149,7 @@ internal sealed partial class InkEngine
             if (q < lastIdx && Vector2.DistanceSquared(_lastEraserPage, pagePt) < minSweep2) continue;
             _touched.Clear();
             _eraser.FindTouched(page, _lastEraserPage.X, _lastEraserPage.Y, pagePt.X, pagePt.Y, _eraserRadiusPage, _touched);
+            if (_eraseTape) _touched.RemoveAll(static s => !s.IsTape); // rubbing off tape leaves what it covers alone
             if (_touched.Count > 0)
             {
                 float extent = 0f;
@@ -1021,17 +1196,20 @@ internal sealed partial class InkEngine
     private void FinishLasso()
     {
         var lasso = _renderer!.Lasso;
-        if (lasso.Count >= 3) SelectionOps.Select(_page!, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(lasso), _selection);
+        if (lasso.Count == 0) return;
+        var first = lasso[0];
+        float reach = 0f;
+        foreach (var p in lasso) reach = MathF.Max(reach, Vector2.Distance(p, first));
+        bool tap = reach * _view.State.Zoom < 8f;
+        if (!tap && lasso.Count >= 3) SelectionOps.Select(_page!, System.Runtime.InteropServices.CollectionsMarshal.AsSpan(lasso), _selection);
         lasso.Clear();
-        if (_selection.IsEmpty) return;
-        _renderer.SelectionBounds = _selection.Bounds;
-        _renderer.SelectionTransform = Matrix3x2.Identity;
-        _renderer.SelectionStrokes = _selection.Strokes;
-        PostSelection();
+        if (tap) SelectAt(first);
+        else ShowSelection();
     }
 
     private void PostSelection()
     {
+        UpdateSelectionInfo();
         Windows.Foundation.Rect? rect;
         if (_selection.IsEmpty)
         {
@@ -1039,7 +1217,7 @@ internal sealed partial class InkEngine
         }
         else
         {
-            var b = _selection.Bounds;
+            var b = _renderer?.Cropping is { } crop ? crop.Bounds : _selection.Bounds;
             var tl = _view.State.ToScreen(b.Left, b.Top);
             var br = _view.State.ToScreen(b.Right, b.Bottom);
             rect = new Windows.Foundation.Rect(tl.X, tl.Y, Math.Max(1, br.X - tl.X), Math.Max(1, br.Y - tl.Y));
@@ -1052,7 +1230,7 @@ internal sealed partial class InkEngine
         lock (_selectionGate) _latestSelectionRect = rect;
         if (System.Threading.Interlocked.Exchange(ref _selectionPostPending, 1) == 0)
         {
-            _ui.TryEnqueue(() =>
+            Platform.UiTimers.Post(_ui, () =>
             {
                 System.Threading.Volatile.Write(ref _selectionPostPending, 0);
                 Windows.Foundation.Rect? snap;
@@ -1064,19 +1242,24 @@ internal sealed partial class InkEngine
 
     private void ClearSelection()
     {
+        FinishCrop(keep: true);
         if (_selection.IsEmpty && (_renderer is null || _renderer.SelectionBounds.IsEmpty)) return;
         _selection.Clear();
+        UpdateSelectionInfo();
         if (_renderer is not null)
         {
             _renderer.UnhideAll();
             _renderer.SelectionBounds = RectF.Empty;
             _renderer.SelectionStrokes = null;
+            _renderer.SelectionTexts = null;
+            _renderer.SelectionImages = null;
             _renderer.SelectionTransform = Matrix3x2.Identity;
         }
         EnqueueSelection(null);
     }
 
-    private SelectionHit HitSelection(Vector2 screen)
+    /// <param name="reach">How close to a handle counts: more for a finger.</param>
+    private SelectionHit HitSelection(Vector2 screen, float reach = 14f)
     {
         var b = _selection.Bounds;
         var tl = _view.State.ToScreen(b.Left, b.Top);
@@ -1085,9 +1268,9 @@ internal sealed partial class InkEngine
         Span<Vector2> handles = stackalloc Vector2[4];
         PageRenderer.FillSelectionHandles(r, handles);
         for (int i = 0; i < handles.Length; i++)
-            if (Vector2.Distance(handles[i], screen) <= 14) return SelectionHit.Scale;
+            if (Vector2.Distance(handles[i], screen) <= reach) return SelectionHit.Scale;
         var rot = new Vector2((float)(r.X + r.Width / 2), (float)r.Y - 22);
-        if (Vector2.Distance(rot, screen) <= 14) return SelectionHit.Rotate;
+        if (Vector2.Distance(rot, screen) <= reach) return SelectionHit.Rotate;
         if (r.Contains(new Windows.Foundation.Point(screen.X, screen.Y))) return SelectionHit.Move;
         return SelectionHit.None;
     }
@@ -1095,6 +1278,7 @@ internal sealed partial class InkEngine
     private void BeginSelectionDrag(SelectionHit hit, Vector2 pagePt)
     {
         var b = _selection.Bounds;
+        _dragMoved = false;
         _mode = hit switch { SelectionHit.Scale => Mode.ScaleSelection, SelectionHit.Rotate => Mode.RotateSelection, _ => Mode.MoveSelection };
         if (_mode == Mode.ScaleSelection)
         {
@@ -1105,8 +1289,8 @@ internal sealed partial class InkEngine
         }
         else _selAnchor = new Vector2(b.CenterX, b.CenterY);
         _dragTransform = Matrix3x2.Identity;
-        _renderer!.Hide(_selection.Strokes);
-        _renderer.SelectionStrokes = _selection.Strokes;
+        _renderer!.Hide(_selection);
+        ShareSelection();
     }
 
     private void DragSelection(Vector2 pagePt)
@@ -1141,13 +1325,13 @@ internal sealed partial class InkEngine
         string name = _mode switch { Mode.ScaleSelection => "Resize", Mode.RotateSelection => "Rotate", _ => "Move" };
         _renderer!.UnhideAll();
         _renderer.SelectionTransform = Matrix3x2.Identity;
-        if (!_dragTransform.IsIdentity)
+        if (!_dragTransform.IsIdentity && !_selection.IsEmpty) // an undo during the drag can take the selected ink away
         {
             page.Execute(SelectionOps.Transform(_selection, _dragTransform, name));
             _selection.Refresh(page);
             NotifyScrollState();
         }
-        _renderer.SelectionStrokes = _selection.Strokes;
+        ShareSelection();
         _renderer.SelectionBounds = _selection.Bounds;
         PostSelection();
     }
@@ -1193,7 +1377,7 @@ internal sealed partial class InkEngine
         for (int i = 0; i < _textHits.Count; i++)
         {
             var t = _textHits[i];
-            if (t.Bounds.Contains(pagePt.X, pagePt.Y) && t.Z > bestZ) { hit = t; bestZ = t.Z; }
+            if (t.Z > bestZ && t.Bounds.Contains(pagePt.X, pagePt.Y) && _page.IsVisible(t.Layer) && !_page.IsCovered(t.Z, t.Layer, pagePt.X, pagePt.Y)) { hit = t; bestZ = t.Z; }
         }
         return hit is not null;
     }
@@ -1232,14 +1416,15 @@ internal sealed partial class InkEngine
 
     private void EditOrCreateTextAt(Vector2 pagePt)
     {
-        if (HitText(pagePt, out var existing))
+        if (HitText(pagePt, out var existing) && _page!.IsEditable(existing!.Layer))
         {
             BeginTextEdit(existing!, isNew: false, caretParagraph: ParagraphAt(existing!, pagePt.Y));
             return;
         }
+        if (!CanWriteHere()) return;
         float lineHeight = TextStyle.Default.SizeUnits * 1.35f;
         var c = new TextContainer(IdGenerator.Next(), _page!.NextZ(), pagePt.X, pagePt.Y - lineHeight * 0.5f,
-            DefaultTextWidth(pagePt.X), RichText.Empty);
+            DefaultTextWidth(pagePt.X), RichText.Empty) { Layer = _page.ActiveLayer };
         BeginTextEdit(c, isNew: true, caretParagraph: 0);
     }
 
@@ -1264,6 +1449,26 @@ internal sealed partial class InkEngine
             return;
         }
         if (_eyedropperArmed || Tool.Kind == ToolKind.Fill) { FillOrPickAt(pagePt); return; } // a finger tap picks or fills, like the pen
+        if (_renderer!.Cropping is { } crop)
+        {
+            if (!crop.Contains(pagePt.X, pagePt.Y)) FinishCrop(keep: true);
+            return;
+        }
+        if (!_selection.IsEmpty && HitSelection(screen) == SelectionHit.None)
+        {
+            ClearSelection();
+            RequestRender();
+            if (Tool.Kind is not (ToolKind.Lasso or ToolKind.Tape)) return;
+        }
+        if (Tool.Kind is ToolKind.Lasso or ToolKind.Tape ? SelectTapeAt(pagePt) : ToggleTapeAt(pagePt)) return;
+        if (LinkAt(pagePt) is { } link) { LinkOpened?.Invoke(link); return; }
+        if (Tool.Kind == ToolKind.Note)
+        {
+            if (_editingId != 0) _host.Post(_ui, h => h.OnTextCommitRequested());
+            NoteAt(pagePt);
+            return;
+        }
+        if (Tool.Kind == ToolKind.Lasso && (_selection.IsEmpty || HitSelection(screen) == SelectionHit.None)) { SelectAt(pagePt); return; }
         if (now - _lastTouchTapMs < 400 && Vector2.Distance(screen, _lastTouchTapPos) < 24)
         {
             _lastTouchTapMs = 0;
@@ -1276,7 +1481,10 @@ internal sealed partial class InkEngine
 
     private void RequestContextMenu(Vector2 screen)
     {
+        if (_page is null || _renderer is null) return;
         _lastPagePoint = _view.State.ToPage(screen.X, screen.Y);
+        if (_editingId == 0 && _renderer.Cropping is null && (_selection.IsEmpty || HitSelection(screen) == SelectionHit.None)) SelectAt(_lastPagePoint, cardsOnly: true);
+        UpdateContext(_lastPagePoint);
         bool sel = !_selection.IsEmpty, paste = HasClipboard;
         var p = new Windows.Foundation.Point(screen.X, screen.Y);
         _host.Post(_ui, h => h.OnContextMenuRequested(p, sel, paste));
@@ -1313,7 +1521,9 @@ internal sealed partial class InkEngine
             float hx = 0f, hy = 0f, twist = -1f;
             if (pen)
             {
-                var (rawX, rawY, rawTwist, source) = PenTiltReader.Read(pt.Native!); // pen: always native
+                bool didFallback = false;
+                (float, float, float, string) cachedFallback = default;
+                var (rawX, rawY, rawTwist, source) = pt.ReadTilt(ref didFallback, ref cachedFallback);
                 (hx, hy) = (tool.Tilt ?? DefaultTilt).Apply(rawX, rawY);
                 twist = rawTwist;
                 RecordTilt(rawX, rawY, hx, hy, source);
@@ -1385,6 +1595,7 @@ internal sealed partial class InkEngine
     /// <summary>Ends whatever the pointer is doing and keeps its result: ink written so far is committed, an erase sweep applied.</summary>
     private void FinishActiveInput()
     {
+        FinishCrop(keep: true);
         if (_mode != Mode.Ink) { CancelActiveInput(); return; }
         CommitInk();
         _mode = Mode.None;
@@ -1398,17 +1609,20 @@ internal sealed partial class InkEngine
                 _holdTimer?.Stop();
                 _latestPenPoint = null;
                 _snapped = false;
-                _inkIsShapeTool = false;
+                _inkIsShapeTool = _ruled = false;
                 _processor.Cancel();
                 _renderer?.EndWet();
                 break;
             case Mode.Erase:
-                FlushErase();
+                FlushErase(final: true);
                 if (_renderer is not null) _renderer.IsErasing = false;
                 _page?.Undo.EndGroup();
                 break;
             case Mode.Lasso:
                 _renderer?.Lasso.Clear();
+                break;
+            case Mode.Tape:
+                if (_renderer is not null) _renderer.TapePreview = null;
                 break;
             case Mode.MoveSelection:
             case Mode.ScaleSelection:

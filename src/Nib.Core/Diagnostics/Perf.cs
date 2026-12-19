@@ -108,6 +108,8 @@ public sealed class PerfCounters
     public double LastFrameMs, LastInkLatencyMs, LastUiStallMs;
     public int DroppedFrames;
     public double RefreshHz = 60;
+    public double TargetFps = 60;
+    public Nib.Core.Model.LowLatencyMode LowLatencyMode;
 
     public static readonly Stopwatch Clock = Stopwatch.StartNew();
     public static double NowMs => Clock.Elapsed.TotalMilliseconds;

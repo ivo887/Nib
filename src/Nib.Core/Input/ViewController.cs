@@ -73,6 +73,12 @@ public sealed class ViewController
     /// <summary>The preset the user last chose; reapplied on resize until they zoom manually.</summary>
     public ZoomPreset? StickyPreset { get; private set; } = ZoomPreset.PageWidth;
 
+    /// <summary>
+    /// Device pixels per DIP. When set, presets land on a zoom that tiles are drawn at pixel for pixel: at any other
+    /// zoom tiles are resampled, and small text loses lines. 0 keeps the exact preset zoom.
+    /// </summary>
+    public float RasterScale { get; set; }
+
     public ViewController() { State = new ViewState(1, 0, 0); }
 
     public RectF VisiblePageRect => State.VisiblePageRect(ViewportWidth, ViewportHeight);
@@ -169,6 +175,14 @@ public sealed class ViewController
             ZoomPreset.FitPage => MathF.Min(availW / pageW, availH / sheetH),
             _ => 1f,
         };
+        if (RasterScale > 0)
+        {
+            int key = Rendering.TileMath.ZoomKey(z * RasterScale);
+            float snapped = Rendering.TileMath.PixelsPerUnit(key) / RasterScale;
+            // Rounding up may use some of the margin, never push the page out of view.
+            bool cut = preset != ZoomPreset.Actual && (pageW * snapped > ViewportWidth - Margin || (preset == ZoomPreset.FitPage && sheetH * snapped > ViewportHeight - Margin));
+            z = cut ? Rendering.TileMath.PixelsPerUnit(key - 1) / RasterScale : snapped;
+        }
         State.Zoom = Math.Clamp(z, MinZoom, MaxZoom);
         State.OffsetX = (ViewportWidth - pageW * State.Zoom) * 0.5f;
         if (preset == ZoomPreset.FitPage)

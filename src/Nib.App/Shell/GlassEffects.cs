@@ -333,6 +333,7 @@ internal static class GlassEffects
     private static void Refresh(PanelState st)
     {
         st.Root.IsVisible = s_enabled;
+        st.SheenVisual.IsVisible = s_enabled; // hangs under the content, not under Root: it stayed lit after switching to Fluent
         if (!s_enabled) { st.Hovered = false; st.RimTarget = -1f; st.Rim.Opacity = 0f; return; }
         bool dark = st.El.ActualTheme == ElementTheme.Dark;
         // The sheen lies under the content: on dark glass it is capped so dimmed text keeps 4.5:1 at its brightest point;

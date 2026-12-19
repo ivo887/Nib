@@ -26,9 +26,24 @@ public sealed partial class MainWindow
         try
         {
             Directory.CreateDirectory(folder);
+            if (_options.DataFolder is null) throw new InvalidOperationException("--ui-check changes settings and adds pages: run it with --data on a scratch folder.");
             _windows.AppWindow.Resize(new Windows.Graphics.SizeInt32(1500, 940));
             await Task.Delay(2500); // tree load + first layout
+            if (OnlyFeatures)
+            {
+                await CheckFeaturesAsync(folder, report);
+                File.WriteAllText(Path.Combine(folder, "report.txt"), report.ToString());
+                Application.Current.Exit();
+                return;
+            }
 
+            // Fluent first, whatever the settings copied into the scratch folder say: with Style = Glass every shot of this
+            // pass was Aurora, and the window materials were never really checked.
+            Settings.Style = VisualStyle.Fluent;
+            Settings.PerformanceProfile = PerformanceProfile.Balanced;
+            Settings.AccentSource = AccentSource.Windows;
+            ApplyDeviceTuning();
+            report.AppendLine($"== fluent pass: tokens glass={Shell.DesignTokens.Glass}");
             var tiles = new System.Collections.Generic.List<(string Name, CanvasRenderTarget Shot)>();
             foreach (var theme in new[] { ThemeMode.Dark, ThemeMode.Light })
             foreach (var material in new[] { BackdropKind.MicaAlt, BackdropKind.Mica, BackdropKind.Acrylic, BackdropKind.None })
@@ -153,6 +168,13 @@ public sealed partial class MainWindow
             await Task.Delay(400);
             report.AppendLine($"focus frame {TitleEditFrame.ActualWidth:0}x{TitleEditFrame.ActualHeight:0}  box {TitleBox.ActualWidth:0}x{TitleBox.ActualHeight:0}");
             await (await CaptureRootAsync()).SaveAsync(Path.Combine(folder, "title-focused.png"));
+
+            await CheckInkAsync(folder, report);
+            await CheckTitlesAsync(report);
+            await CheckSurfacesAsync(folder, report);
+            await CheckWindowSizesAndModesAsync(folder, report);
+            await CheckLargeNotebookAsync(folder, report);
+            await CheckFeaturesAsync(folder, report);
         }
         catch (Exception e)
         {
@@ -175,12 +197,14 @@ public sealed partial class MainWindow
             for (int i = 0; i < shots.Count; i++)
             {
                 float x = (i % cols) * (tw + 8), y = (i / cols) * (th + 26);
-                ds.DrawText(shots[i].Name, x + 4, y + 2, Windows.UI.Color.FromArgb(255, 0, 0, 0));
+                ds.DrawText(shots[i].Name, x + 4, y + 2, Windows.UI.Color.FromArgb(255, 0, 0, 0), s_sheetLabel);
                 ds.DrawImage(shots[i].Shot, new Rect(x, y + 22, tw, th), new Rect(0, 0, 360 * s, 760 * s));
             }
         }
         await sheet.SaveAsync(path);
     }
+
+    private static readonly Microsoft.Graphics.Canvas.Text.CanvasTextFormat s_sheetLabel = new() { FontSize = 13, WordWrapping = Microsoft.Graphics.Canvas.Text.CanvasWordWrapping.NoWrap };
 
     private async Task<CanvasRenderTarget> CaptureRootAsync()
     {

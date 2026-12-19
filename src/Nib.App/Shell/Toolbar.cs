@@ -27,8 +27,11 @@ public sealed partial class Toolbar : UserControl
     private readonly List<Shape> _themeShapes = new();
     private readonly List<Shape> _swatchDots = new();
     private readonly List<Shape> _fillShapes = new();
-    private ToggleButton? _penSlot, _highlighter, _eraser, _lasso, _text, _shapes, _fill, _insertSpace;
+    private ToggleButton? _penSlot, _highlighter, _eraser, _lasso, _text, _shapes, _fill, _insertSpace, _note, _tape;
     private Ellipse? _fillDrop;
+    private Polygon? _noteSheet, _tapeStrip;
+    private readonly List<Shape> _noteShapes = new(), _tapeShapes = new();
+    private uint _noteColor = 0xFFFFF1A6, _tapeColor = 0xFFFFE08A;
     private uint _fillColor = 0xFFFFE08A;
     private Border? _penPreviewBar, _dragHandle;
     private FontIcon? _penSlotIcon;
@@ -101,11 +104,17 @@ public sealed partial class Toolbar : UserControl
     {
         _panel.Children.Clear();
         _penButtons.Clear();
+        _penFaces.Clear();
+        _highlighterDot = null;
         _actionButtons.Clear();
         _toolIndicators.Clear();
         _themeShapes.Clear();
         _swatchDots.Clear();
         _fillShapes.Clear();
+        _noteShapes.Clear();
+        _tapeShapes.Clear();
+        _note = _tape = _ruler = null;
+        _noteSheet = _tapeStrip = null;
         _penSlot = _highlighter = _eraser = _lasso = _text = _shapes = _fill = _insertSpace = null;
         _fillDrop = null;
         _penPreviewBar = _dragHandle = null;
@@ -132,15 +141,7 @@ public sealed partial class Toolbar : UserControl
                     _panel.Children.Add(_penSlot);
                     break;
                 case "pens":
-                    for (int i = 0; i < pens.Count; i++)
-                    {
-                        int idx = i;
-                        var b = ToolButton(PenGlyph(pens[i].Kind), pens[i].Color, $"{pens[i].Kind} pen {i + 1} (tap again or right-click for settings)");
-                        b.Click += (_, _) => OnToolClick(ToolKind.Pen, idx, b);
-                        b.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Pen, idx, b); };
-                        _penButtons.Add(b);
-                        _panel.Children.Add(b);
-                    }
+                    for (int i = 0; i < pens.Count; i++) _panel.Children.Add(BuildPenButton(pens[i], i));
                     break;
                 case "add-pen":
                     _addPen = ActionButton("\uE710", "Add pen", small: true);
@@ -148,7 +149,8 @@ public sealed partial class Toolbar : UserControl
                     _panel.Children.Add(_addPen);
                     break;
                 case "highlighter":
-                    _highlighter = ToolButton("\uE7E6", highlighter.Color, $"Highlighter ({highlighter.Width:0.#} pt) (2) · Tap again or right-click for settings");
+                    _highlighter = ToolButton("\uE7E6", highlighter.Color, HighlighterTip(highlighter));
+                    _highlighterDot = _faceDot;
                     _highlighter.Click += (_, _) => OnToolClick(ToolKind.Highlighter, 0, _highlighter);
                     _highlighter.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Highlighter, 0, _highlighter); };
                     _panel.Children.Add(_highlighter);
@@ -181,6 +183,24 @@ public sealed partial class Toolbar : UserControl
                     _fill.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Fill, 0, _fill); };
                     _panel.Children.Add(_fill);
                     break;
+                case "note":
+                    _note = BuildNoteButton();
+                    _note.Click += (_, _) => OnToolClick(ToolKind.Note, 0, _note);
+                    _note.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Note, 0, _note); };
+                    _panel.Children.Add(_note);
+                    break;
+                case "tape":
+                    _tape = BuildTapeButton();
+                    _tape.Click += (_, _) => OnToolClick(ToolKind.Tape, 0, _tape);
+                    _tape.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Tape, 0, _tape); };
+                    _panel.Children.Add(_tape);
+                    break;
+                case "ruler":
+                    _ruler = ToolButton("\uED5E", null, "Ruler (9)");
+                    _ruler.IsChecked = _rulerOn;
+                    _ruler.Click += (_, _) => { _ruler.IsChecked = _rulerOn; CommandInvoked?.Invoke("ruler", _ruler); };
+                    _panel.Children.Add(_ruler);
+                    break;
                 case "insert-space":
                     _insertSpace = ToolButton("\uE75B", null, "Insert space");
                     _insertSpace.Click += (_, _) => OnToolClick(ToolKind.InsertSpace, 0, _insertSpace);
@@ -201,20 +221,20 @@ public sealed partial class Toolbar : UserControl
                     DesignTokens.ApplyGhostButtonResources(navBtn, ActualTheme == ElementTheme.Dark);
                     _actionButtons.Add(navBtn);
                     navBtn.Width = double.NaN; navBtn.Padding = new Thickness(10, 0, 10, 0);
-                    ToolTipService.SetToolTip(navBtn, "Quick switch pages & commands (Ctrl+K)");
+                    ToolTipService.SetToolTip(navBtn, MenuKit.WithShortcut("Quick switch pages & commands", "QuickSwitch"));
                     AutomationProperties.SetName(navBtn, "Quick switch");
                     navBtn.Click += (_, _) => CommandInvoked?.Invoke("nav", navBtn);
                     _panel.Children.Add(navBtn);
                     break;
                 }
                 case "undo":
-                    _undo = ActionButton("\uE7A7", "Undo (Ctrl+Z)");
+                    _undo = ActionButton("\uE7A7", MenuKit.WithShortcut("Undo", "Undo"));
                     _undo.Click += (_, _) => UndoClicked?.Invoke();
                     _undo.IsEnabled = _canUndo;
                     _panel.Children.Add(_undo);
                     break;
                 case "redo":
-                    _redo = ActionButton("\uE7A6", "Redo (Ctrl+Y)");
+                    _redo = ActionButton("\uE7A6", MenuKit.WithShortcut("Redo", "Redo"));
                     _redo.Click += (_, _) => RedoClicked?.Invoke();
                     _redo.IsEnabled = _canRedo;
                     _panel.Children.Add(_redo);
@@ -241,6 +261,57 @@ public sealed partial class Toolbar : UserControl
         SetActive(kind, clampedPen);
         UpdateChrome();
     }
+
+    private readonly List<(FontIcon Icon, Shape Dot)> _penFaces = new();
+    private FontIcon? _faceIcon; // the parts of the button ToolButton made last
+    private Shape? _faceDot, _highlighterDot;
+
+    private ToggleButton BuildPenButton(PenPreset pen, int index)
+    {
+        var b = ToolButton(PenGlyph(pen.Kind), pen.Color, PenTip(pen, index));
+        b.Click += (_, _) => OnToolClick(ToolKind.Pen, index, b);
+        b.RightTapped += (_, e) => { e.Handled = true; ToolSettingsRequested?.Invoke(ToolKind.Pen, index, b); };
+        _penButtons.Add(b);
+        _penFaces.Add((_faceIcon!, _faceDot!));
+        return b;
+    }
+
+    private static string PenTip(PenPreset pen, int index) => $"{pen.Kind} pen {index + 1} (tap again or right-click for settings)";
+
+    /// <summary>Shows changed, added and removed favorite pens on their buttons, without building the toolbar again under an open popover.</summary>
+    public void SyncPens(IReadOnlyList<PenPreset> pens)
+    {
+        if (_penButtons.Count == 0) return;
+        while (_penButtons.Count > Math.Max(1, pens.Count))
+        {
+            _panel.Children.Remove(_penButtons[^1]);
+            _penButtons.RemoveAt(_penButtons.Count - 1);
+            _penFaces.RemoveAt(_penFaces.Count - 1);
+        }
+        for (int i = 0; i < pens.Count; i++)
+        {
+            if (i == _penButtons.Count)
+            {
+                int at = _panel.Children.IndexOf(_penButtons[^1]) + 1;
+                _panel.Children.Insert(at, BuildPenButton(pens[i], i));
+                ApplyButtonSize();
+                UpdateChrome();
+                continue;
+            }
+            _penFaces[i].Icon.Glyph = PenGlyph(pens[i].Kind);
+            _penFaces[i].Dot.Fill = new SolidColorBrush(Colors2D.From(pens[i].Color));
+            ToolTipService.SetToolTip(_penButtons[i], PenTip(pens[i], i));
+        }
+        SetActive(ActiveKind, ActivePen);
+    }
+
+    public void ShowHighlighter(PenPreset p)
+    {
+        if (_highlighterDot is not null) _highlighterDot.Fill = new SolidColorBrush(Colors2D.From(p.Color));
+        if (_highlighter is not null) ToolTipService.SetToolTip(_highlighter, HighlighterTip(p));
+    }
+
+    private static string HighlighterTip(PenPreset p) => $"Highlighter ({p.Width:0.#} pt) (2) · Tap again or right-click for settings";
 
     public void UpdateActivePenVisual(PenPreset active, int index)
     {
@@ -387,7 +458,7 @@ public sealed partial class Toolbar : UserControl
         _themeShapes.Add(sq);
         _themeShapes.Add(circle);
 
-        return WrapToolToggle(canvas, "Shapes (6) · Draw & snap lines, circles, triangles, rectangles (tap again for options)", "Shapes");
+        return WrapToolToggle(canvas, "Shapes (6) · Draw & snap lines, arrows, circles, triangles, rectangles (tap again for options)", "Shapes");
     }
 
     /// <summary>Fill bucket color shown on the toolbar button's drop.</summary>
@@ -426,6 +497,54 @@ public sealed partial class Toolbar : UserControl
         return WrapToolToggle(canvas, "Fill (7) · Tap inside a closed area to fill it, or tap a fill to recolor it (tap again for colors)", "Fill");
     }
 
+    private ToggleButton? _ruler;
+    private bool _rulerOn;
+
+    /// <summary>The ruler lies on the page.</summary>
+    public bool RulerOn
+    {
+        get => _rulerOn;
+        set { _rulerOn = value; if (_ruler is not null) { _ruler.IsChecked = value; UpdateChrome(); } }
+    }
+
+    /// <summary>Paper of the next sticky note, shown on its button.</summary>
+    public uint NoteColor
+    {
+        get => _noteColor;
+        set { _noteColor = value; if (_noteSheet is not null) _noteSheet.Fill = new SolidColorBrush(Colors2D.From(value)); }
+    }
+
+    public uint TapeColor
+    {
+        get => _tapeColor;
+        set { _tapeColor = value; if (_tapeStrip is not null) _tapeStrip.Fill = new SolidColorBrush(Colors2D.From(value)); }
+    }
+
+    private ToggleButton BuildNoteButton()
+    {
+        // A square of paper in the current note color with its corner turned up.
+        var canvas = new Canvas { Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        _noteSheet = new Polygon { StrokeThickness = 1.5, StrokeLineJoin = PenLineJoin.Round, Fill = new SolidColorBrush(Colors2D.From(_noteColor)) };
+        foreach (var (x, y) in new[] { (2.0, 2.0), (16.0, 2.0), (16.0, 10.5), (10.5, 16.0), (2.0, 16.0) }) _noteSheet.Points.Add(new Windows.Foundation.Point(x, y));
+        var fold = new Polyline { StrokeThickness = 1.5, StrokeLineJoin = PenLineJoin.Round };
+        foreach (var (x, y) in new[] { (16.0, 10.5), (10.5, 10.5), (10.5, 16.0) }) fold.Points.Add(new Windows.Foundation.Point(x, y));
+        canvas.Children.Add(_noteSheet);
+        canvas.Children.Add(fold);
+        _noteShapes.Add(_noteSheet);
+        _noteShapes.Add(fold);
+        return WrapToolToggle(canvas, "Sticky note (8) · Tap the page to put one there (tap again for colors)", "Sticky note");
+    }
+
+    private ToggleButton BuildTapeButton()
+    {
+        var canvas = new Canvas { Width = 18, Height = 18, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
+        _tapeStrip = new Polygon { StrokeThickness = 1.5, StrokeLineJoin = PenLineJoin.Round, Fill = new SolidColorBrush(Colors2D.From(_tapeColor)) };
+        foreach (var (x, y) in new[] { (1.0, 11.5), (12.5, 2.0), (17.0, 6.5), (5.5, 16.0), (4.6, 13.9), (2.6, 13.6) }) _tapeStrip.Points.Add(new Windows.Foundation.Point(x, y));
+        canvas.Children.Add(_tapeStrip);
+        _tapeShapes.Add(_tapeStrip);
+        return WrapToolToggle(canvas, "Tape · Drag over something to hide it, tap the tape to peek (tap again for colors)", "Tape");
+    }
+
     /// <summary>Everything that can sit on the toolbar, for the customise screen.</summary>
     public sealed record ItemInfo(string Id, string Label, string Glyph);
 
@@ -440,16 +559,22 @@ public sealed partial class Toolbar : UserControl
         ["text"] = new("text", "Type text", "\uE8D2"),
         ["shapes"] = new("shapes", "Shapes (auto-snap)", "\uE91B"),
         ["fill"] = new("fill", "Fill bucket", "\uE771"),
+        ["note"] = new("note", "Sticky note", "\uE70B"),
+        ["tape"] = new("tape", "Tape (hide and peek)", "\uE8A5"),
+        ["ruler"] = new("ruler", "Ruler", "\uED5E"),
+        ["insert"] = new("insert", "Insert picture, PDF and more", "\uE710"),
         ["nav"] = new("nav", "Quick switch", "\uE721"),
-        ["exit-focus"] = new("exit-focus", "Exit focus mode (F11)", "\uE73F"),
-        ["undo"] = new("undo", "Undo (Ctrl+Z)", "\uE7A7"),
-        ["redo"] = new("redo", "Redo (Ctrl+Y)", "\uE7A6"),
+        ["exit-focus"] = new("exit-focus", "Exit focus mode", "\uE73F"),
+        ["undo"] = new("undo", "Undo", "\uE7A7"),
+        ["redo"] = new("redo", "Redo", "\uE7A6"),
         ["zoom"] = new("zoom", "Zoom", "\uE71E"),
         ["insert-space"] = new("insert-space", "Insert space", "\uE75B"),
+        ["side-by-side"] = new("side-by-side", "Two pages side by side", "\uE89F"),
+        ["layers"] = new("layers", "Layers", "\uE81E"),
         ["page-setup"] = new("page-setup", "Page setup", "\uE7C3"),
         ["export"] = new("export", "Export", "\uEA90"),
-        ["focus"] = new("focus", "Focus mode (F11)", "\uE740"),
-        ["sidebar"] = new("sidebar", "Navigator (Ctrl+Shift+B)", "\uE700"),
+        ["focus"] = new("focus", "Focus mode", "\uE740"),
+        ["sidebar"] = new("sidebar", "Navigator", "\uE700"),
         ["settings"] = new("settings", "Settings", "\uE713"),
         ["more"] = new("more", "More menu (always shown)", "\uE712"),
     };
@@ -500,6 +625,8 @@ public sealed partial class Toolbar : UserControl
         if (_text is not null) _text.IsChecked = kind == ToolKind.Text;
         if (_shapes is not null) _shapes.IsChecked = kind == ToolKind.Shapes;
         if (_fill is not null) _fill.IsChecked = kind == ToolKind.Fill;
+        if (_note is not null) _note.IsChecked = kind == ToolKind.Note;
+        if (_tape is not null) _tape.IsChecked = kind == ToolKind.Tape;
         if (_insertSpace is not null) _insertSpace.IsChecked = kind == ToolKind.InsertSpace;
         for (int i = 0; i < _toolIndicators.Count; i++)
         {
@@ -568,6 +695,7 @@ public sealed partial class Toolbar : UserControl
         var grid = new Grid();
         var icon = new FontIcon { Glyph = glyph, FontSize = iconSize, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
         grid.Children.Add(icon);
+        (_faceIcon, _faceDot) = (icon, null);
         if (color is { } c)
         {
             var dot = new Ellipse
@@ -581,6 +709,7 @@ public sealed partial class Toolbar : UserControl
                 Margin = new Thickness(0, 0, 5, 5),
             };
             _swatchDots.Add(dot);
+            _faceDot = dot;
             grid.Children.Add(dot);
         }
         return WrapToolToggle(grid, name, name);
@@ -636,6 +765,8 @@ public sealed partial class Toolbar : UserControl
         bool dark = ActualTheme == ElementTheme.Dark;
         Paint(_themeShapes, ActiveKind == ToolKind.Shapes);
         Paint(_fillShapes, ActiveKind == ToolKind.Fill);
+        Paint(_noteShapes, ActiveKind == ToolKind.Note);
+        Paint(_tapeShapes, ActiveKind == ToolKind.Tape);
 
         void Paint(List<Shape> shapes, bool checkedState)
         {

@@ -278,20 +278,23 @@ public static class DeviceTuner
     public const float MaxPredictionMs = 15f;
 
     /// <summary>
-    /// Prediction horizon for a refresh rate: the display pipeline costs about
-    /// budget + 1.5 refresh periods; predict away everything above the residual target,
-    /// but never more than 15 ms. 60 Hz → 15 ms, 90 Hz → 13 ms, 120 Hz → 9 ms, 144 Hz → 6 ms.
+    /// Prediction horizon for a refresh rate and low-latency mode: the display pipeline costs about
+    /// budget + (1 + 0.5 / multiplier) refresh periods; predict away everything above the residual target,
+    /// but never more than 15 ms. At 100%: 60 Hz → 15 ms, 90 Hz → 13 ms, 120 Hz → 9 ms, 144 Hz → 6 ms.
     /// </summary>
-    public static float AutoPredictionMs(double refreshHz)
+    public static float AutoPredictionMs(double refreshHz, LowLatencyMode mode)
     {
-        if (!(refreshHz > 1)) refreshHz = 60;
-        double pipeline = ProcessingBudgetMs + 1.5 * 1000.0 / refreshHz;
+        if (!(refreshHz > 1) || !double.IsFinite(refreshHz)) refreshHz = 60;
+        double mult = LowLatencyRules.Multiplier(mode);
+        double pipeline = ProcessingBudgetMs + (1.0 + 0.5 / mult) * 1000.0 / refreshHz;
         return (float)Math.Round(Math.Clamp(pipeline - ResidualTargetMs, 0, MaxPredictionMs), MidpointRounding.AwayFromZero);
     }
 
+    public static float AutoPredictionMs(double refreshHz) => AutoPredictionMs(refreshHz, LowLatencyMode.Off);
+
     /// <summary>Prediction actually used: automatic from the refresh rate, or the user's fixed value.</summary>
     public static float EffectivePredictionMs(AppSettings s, double refreshHz) =>
-        s.AutoPrediction || !float.IsFinite(s.PredictionMs) ? AutoPredictionMs(refreshHz) : Math.Clamp(s.PredictionMs, 0, 30);
+        s.AutoPrediction || !float.IsFinite(s.PredictionMs) ? AutoPredictionMs(refreshHz, s.LowLatencyMode) : Math.Clamp(s.PredictionMs, 0, 30);
 
     /// <summary>Toolbar button size: touch-sized when the convertible is folded into a tablet.</summary>
     public static double ToolbarButtonSize(bool slateMode) => slateMode ? 48 : 40;
@@ -302,6 +305,36 @@ public static class DeviceTuner
     /// tessellation detail and backdrop compositing to the actual silicon (Lunar Lake 256V, Kaby Lake-R i5-8250U, etc.).
     /// </summary>
     public static HardwareTuning ComputeTuning(DeviceSnapshot d, AppSettings s)
+    {
+        var tuning = ComputeProfileTuning(d, s);
+        if (!LowLatencyRules.IsBatterySaver(s.LowLatencyMode)) return tuning;
+        return tuning with
+        {
+            WorkerParallelism = Math.Min(tuning.WorkerParallelism, 2),
+            TileFineBudgetMs = MathF.Min(tuning.TileFineBudgetMs, 2.5f),
+            TileBudgetScale = MathF.Min(tuning.TileBudgetScale, 0.55f),
+            TilePoolCap = Math.Min(tuning.TilePoolCap, 20),
+            TileTrimAgeFrames = Math.Min(tuning.TileTrimAgeFrames, 12),
+            PageCacheSize = Math.Min(tuning.PageCacheSize, 3),
+            PreloadRadius = Math.Min(tuning.PreloadRadius, 1),
+            MaxPreloadStrokes = Math.Min(tuning.MaxPreloadStrokes, 8_000),
+            FlatteningTolerance = MathF.Max(tuning.FlatteningTolerance, 0.09f),
+            MaxCachedStrokeRuns = Math.Min(tuning.MaxCachedStrokeRuns, 3_000),
+            AllowCompositorBoost = false,
+            PinToPerformanceCores = false,
+            SkipPaperShadow = true,
+            SimplePointerHalo = true,
+            ForceSolidBackdrop = true,
+            TrimOnMinimize = true,
+            SkipWallpaperSampling = true,
+            DisableSearchGlow = true,
+            SolidOverlays = true,
+            MinimapThrottleMs = Math.Max(tuning.MinimapThrottleMs, 66),
+            Summary = tuning.Summary + " + Battery saver (75% FPS, EcoQoS, no DRR boost, lean GPU/cache)",
+        };
+    }
+
+    private static HardwareTuning ComputeProfileTuning(DeviceSnapshot d, AppSettings s)
     {
         var tier = d.CpuTier;
         var profile = s.PerformanceProfile;
@@ -498,6 +531,7 @@ public static class DeviceTuner
             "Pen: " + (d.Pen is null ? "none detected" : $"{(d.Pen.Product.Length > 0 ? d.Pen.Product + ", " : "")}{d.Pen.Describe()}"),
             cpuLine,
             "Tuning: " + tuning.Summary,
+            "Frame pacing: " + LowLatencyRules.Describe(s.LowLatencyMode, d.RefreshHz),
             $"Stroke prediction: {EffectivePredictionMs(s, d.RefreshHz):0} ms{(s.AutoPrediction ? " (automatic)" : "")}",
         };
         if (d.OnBattery) lines.Add(d.BatterySaver ? "On battery, battery saver on" : "On battery");

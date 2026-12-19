@@ -37,6 +37,9 @@ internal static class MenuKit
         return g == "Delete" ? "Del" : g.Replace("PageDown", "PgDn").Replace("PageUp", "PgUp");
     }
 
+    /// <summary>"Undo (Ctrl+Z)" with the live binding, for tooltips.</summary>
+    public static string WithShortcut(string text, string action) => Shortcut(action) is { } keys ? $"{text} ({keys})" : text;
+
     public static MenuFlyoutItem Item(object parent, string text, string? glyph, Action click,
         string? shortcutAction = null, bool enabled = true, string? shortcutText = null)
     {

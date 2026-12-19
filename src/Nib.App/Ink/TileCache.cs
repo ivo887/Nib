@@ -39,6 +39,7 @@ internal sealed class TileCache : IDisposable
     public int Budget { get; set; } = 96;
     public int PoolCap { get; set; } = 48;
     public int TrimAgeFrames { get; set; } = 30;
+    public double TrimAgeScale { get; set; } = 1.0;
     public int Count => _tiles.Count;
     public long Frame { get; set; }
 
@@ -118,7 +119,7 @@ internal sealed class TileCache : IDisposable
     public void TrimZoomLevels(long pageId, int keepKey, int keepCoarseKey)
     {
         _scratch.Clear();
-        int age = TrimAgeFrames;
+        int age = (int)Math.Ceiling(TrimAgeFrames * Math.Clamp(TrimAgeScale, 1.0, 4.0));
         foreach (var (key, e) in _tiles)
             if (key.PageId == pageId && key.ZoomKey != keepKey && key.ZoomKey != keepCoarseKey && Frame - e.LastUsedFrame > age)
                 _scratch.Add(key);

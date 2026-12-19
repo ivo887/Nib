@@ -10,7 +10,10 @@ using Nib.Core.Rendering;
 namespace Nib.Core.Export;
 
 /// <summary>A page to export (an immutable snapshot: safe to export on a background thread).</summary>
-public sealed record ExportPage(string Title, PageLayout Layout, IReadOnlyList<Stroke> Strokes, IReadOnlyList<TextContainer> Texts);
+public sealed record ExportPage(string Title, PageLayout Layout, IReadOnlyList<Stroke> Strokes, IReadOnlyList<TextContainer> Texts)
+{
+    public IReadOnlyList<ImageItem> Images { get; init; } = Array.Empty<ImageItem>();
+}
 
 /// <summary>Vector drawing target handed to the text outliner (glyph outlines, underline bars, highlights).</summary>
 public interface IVectorTarget
@@ -56,7 +59,7 @@ public static class PdfExporter
     [ThreadStatic] private static StrokeGeometryBuilder? t_builder;
 
     public static int Export(IReadOnlyList<ExportPage> pages, Stream output, PdfExportOptions options,
-        ITextOutliner? text = null, IProgress<double>? progress = null, CancellationToken ct = default)
+        ITextOutliner? text = null, IProgress<double>? progress = null, CancellationToken ct = default, IExportImages? images = null)
     {
         using var doc = new PdfDocumentBuilder(output, options.Title);
         var builder = t_builder ??= new StrokeGeometryBuilder();
@@ -74,7 +77,7 @@ public static class PdfExporter
                 canvas.ClipRect(sheet.Origin);
                 if (options.IncludeBackground)
                     BackgroundPattern.Emit(page.Layout, sheet.Origin, 1f, canvas);
-                PaintContent(page, sheet.Origin, canvas, builder, text);
+                PaintContent(page, sheet.Origin, canvas, builder, text, images);
                 canvas.Restore();
                 canvas.Finish();
             }
@@ -85,31 +88,73 @@ public static class PdfExporter
         return doc.PageCount;
     }
 
-    /// <summary>Same paint order as the screen: background, highlighter, text, ink.</summary>
-    internal static void PaintContent(ExportPage page, RectF region, PdfPageCanvas canvas, StrokeGeometryBuilder builder, ITextOutliner? text)
+    /// <summary>Same paint order as the screen (see <see cref="PaintOrder"/>).</summary>
+    internal static void PaintContent(ExportPage page, RectF region, PdfPageCanvas canvas, StrokeGeometryBuilder builder, ITextOutliner? text, IExportImages? images = null) =>
+        new PaintOrder().Paint(page.Layout, page.Strokes, page.Texts, page.Images, new Painter(region, canvas, builder, text, images));
+
+    private sealed class Painter(RectF region, PdfPageCanvas canvas, StrokeGeometryBuilder builder, ITextOutliner? text, IExportImages? images) : IPagePainter
     {
-        foreach (var s in page.Strokes)
-            if (s.IsBackground && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
-        if (text is not null)
+        private readonly PdfVectorTarget _target = new(canvas);
+
+        public void Stroke(Stroke s)
         {
-            var target = new PdfVectorTarget(canvas);
-            foreach (var t in page.Texts)
-                if (t.Bounds.Intersects(region)) text.Outline(t, target);
+            if (s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
         }
-        foreach (var s in page.Strokes)
-            if (!s.IsBackground && s.Bounds.Intersects(region)) DrawStroke(s, canvas, builder);
+
+        public void Text(TextContainer t)
+        {
+            if (!t.Bounds.Intersects(region)) return;
+            if (t.IsNote) canvas.FillRect(t.NoteRect, t.Paper);
+            text?.Outline(t, _target);
+        }
+
+        public void Image(ImageItem i)
+        {
+            if (i.Bounds.Intersects(region) && images?.Load(i) is { } data) canvas.DrawImage(i, data);
+        }
     }
 
-    private static void DrawStroke(Stroke s, PdfPageCanvas canvas, StrokeGeometryBuilder builder)
+    private static unsafe void DrawStroke(Stroke s, PdfPageCanvas canvas, StrokeGeometryBuilder builder)
     {
-        if (!s.Kind.IsMultiplyInk())
+        bool transl = s.Kind.IsMultiplyInk();
+        if (transl) canvas.BeginTranslucentStroke(s.Bounds);
+        if (!s.IsFill && Native.NibNative.IsAvailable)
+        {
+            var pts = s.Points;
+            if (pts.Length > 0)
+            {
+                var curve = s.Dynamics.Curve;
+                fixed (float* pLut = curve.DangerousGetLut())
+                fixed (InkPoint* pPts = pts)
+                {
+                    var np = new Native.NibNative.NativePenParams
+                    {
+                        Kind = (byte)s.Kind,
+                        Flags = (byte)s.Flags,
+                        PressureEnabled = s.Dynamics.PressureEnabled ? (byte)1 : (byte)0,
+                        Color = s.Color,
+                        Width = s.Width,
+                        MinWidthRatio = s.Dynamics.MinWidthRatio,
+                        TiltSensitivity = s.Dynamics.TiltSensitivity,
+                        SpeedSensitivity = s.Dynamics.SpeedSensitivity,
+                        InputMin = curve.InputMin,
+                        InvSpan = curve.InvSpan,
+                        Lut = pLut,
+                    };
+                    var res = Native.NibNative.nib_build_stroke_pdf(&np, pPts, pts.Length);
+                    for (int r = 0; r < res.RunCount; r++)
+                    {
+                        ref readonly var run = ref res.Runs[r];
+                        canvas.WriteRawStrokeRun(run.FillColor, run.Multiply != 0, new ReadOnlySpan<byte>(res.Bytes + run.ByteStart, (int)run.ByteLen));
+                    }
+                }
+            }
+        }
+        else
         {
             builder.Build(s, canvas);
-            return;
         }
-        canvas.BeginTranslucentStroke(s.Bounds);
-        builder.Build(s, canvas);
-        canvas.EndTranslucentStroke();
+        if (transl) canvas.EndTranslucentStroke();
     }
 
     public readonly record struct Sheet(RectF Origin, float Scale, float WidthPt, float HeightPt, float MarginUnits);
@@ -127,6 +172,7 @@ public static class PdfExporter
                 float bottom = 0;
                 foreach (var s in page.Strokes) bottom = MathF.Max(bottom, s.Bounds.Bottom);
                 foreach (var t in page.Texts) bottom = MathF.Max(bottom, t.Bounds.Bottom);
+                foreach (var i in page.Images) bottom = MathF.Max(bottom, i.Bounds.Bottom - 0.5f);
                 count = Math.Clamp((int)MathF.Ceiling(bottom / layout.SheetHeight), 1, count);
             }
             float wPt = layout.SheetWidth * PageUnits.PdfPointsPerUnit, hPt = layout.SheetHeight * PageUnits.PdfPointsPerUnit;
@@ -142,6 +188,7 @@ public static class PdfExporter
         var content = RectF.Empty;
         foreach (var s in page.Strokes) content = content.Union(s.Bounds);
         foreach (var t in page.Texts) content = content.Union(t.Bounds);
+        foreach (var i in page.Images) content = content.Union(i.Bounds);
         float pw = paperW * PageUnits.PdfPointsPerUnit, ph = paperH * PageUnits.PdfPointsPerUnit;
         if (content.IsEmpty)
         {
@@ -154,6 +201,7 @@ public static class PdfExporter
         var intervals = new List<(float Top, float Bottom)>(page.Strokes.Count + page.Texts.Count);
         foreach (var s in page.Strokes) intervals.Add((s.Bounds.Top, s.Bounds.Bottom));
         foreach (var t in page.Texts) intervals.Add((t.Bounds.Top, t.Bounds.Bottom));
+        foreach (var i in page.Images) intervals.Add((i.Bounds.Top, i.Bounds.Bottom));
         var breaks = PageBreaker.FindBreaks(intervals, content.Top, content.Bottom, contentHeightPerSheet);
         for (int i = 0; i < breaks.Count; i++)
         {

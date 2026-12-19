@@ -30,6 +30,7 @@ using Windows.Foundation;
 using Windows.Graphics;
 using Windows.UI.ViewManagement;
 using VirtualKey = Windows.System.VirtualKey;
+using VirtualKeyModifiers = Windows.System.VirtualKeyModifiers;
 
 namespace Nib.App;
 
@@ -47,12 +48,13 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     private InkEngine? _engine;
     private TouchpadGestureBridge? _touchpadBridge;
     private TextEditorOverlay? _editor;
+    private TextFormatBar? _formatBar;
     private ExportService? _export;
     private PerfHarness? _harness;
     private readonly List<(string Action, KeyboardAccelerator Accelerator)> _accelerators = new();
     private readonly Dictionary<int, TagDefinition> _tags = new();
     private DispatcherQueueTimer? _toastTimer, _titleTimer, _hScrollTimer, _vScrollTimer, _zoomHideTimer;
-    private bool _panelLoaded, _engineStarted, _suppressTitle, _darkPages;
+    private bool _panelLoaded, _engineStarted, _darkPages;
     private DeviceSnapshot _device = DeviceSnapshot.Unknown;
     private HardwareTuning _tuning = DeviceTuner.ComputeTuning(DeviceSnapshot.Unknown, new AppSettings());
 
@@ -61,6 +63,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     private float _toolbarDragDx, _toolbarDragDy;
     private readonly TranslateTransform _selectionBarTranslate = new();
     private readonly UISettings _uiSettings = new();
+    private (long PageId, Task<InkEngine.EarlyPage?> Page)? _earlyPage;
     private bool _searchHovered, _hoveringZoom, _zoomMenuOpen;
     private bool _hScrollArmed, _vScrollArmed, _zoomArmed;
     private long _hScrollActiveTicks, _vScrollActiveTicks, _zoomActiveTicks;
@@ -75,8 +78,13 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         _options = options;
         _ui = DispatcherQueue;
+        StartupClock.Mark("WindowObject");
         _storageTask = Task.Run(() => new StorageService(AppPaths.Database));
         _settings = new SettingsStore(AppPaths.Settings);
+        // Already under way while the window is built: the graphics device, and the page Nib opens on.
+        _ = GraphicsDevice.CreateEarly();
+        if (Settings.LastPageId is { } lastPage)
+            _earlyPage = (lastPage, InkEngine.OpenEarly(_storageTask, lastPage, 1600, 1000, 1.5f));
         InitializeComponent();
         DesignTokens.ApplyChromelessTextBoxResources(TitleBox);
         DesignTokens.ApplyChromelessButtonResources(QuickSwitchButton);
@@ -116,6 +124,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
         PaletteControl.PageChosen += pageId => Run(NavigateToPageAsync(pageId));
         PaletteControl.CommandChosen += ExecutePaletteCommand;
+        PaletteControl.TextChosen += hit => Run(OpenTextHitAsync(hit));
+        PaletteControl.TextSearcher = async (query, limit, wanted) => _storage is null
+            ? Array.Empty<TextHit>()
+            : await _storage.Read(s => wanted() ? s.SearchText(query, limit) : new List<TextHit>());
 
         _uiSettings.ColorValuesChanged += OnSystemColorValuesChanged;
         // Windows' "Animation effects" (reduced motion) and "Transparency effects" switches: the Glass light and lift, and the
@@ -127,14 +139,18 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         }
         catch (Exception) { }
 
+        StartupClock.Mark("WindowPlaced");
         ApplyTheme();
         ApplyBackdrop();
+        StartupClock.Mark("Themed");
         BuildToolbar();
+        StartupClock.Mark("ToolbarBuilt");
         ApplyShellPerformanceTuning();
         ApplyDock(Settings.ToolbarDock);
         WireNavigator();
         BuildOverflowMenu();
         RegisterAccelerators();
+        StartupClock.Mark("ShellBuilt");
 
         Root.ActualThemeChanged += (_, _) => ApplyTheme();
         Root.SizeChanged += (_, _) => { ApplyResponsiveLayout(); UpdateCaptionInset(); };
@@ -144,7 +160,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         QuickSwitchButton.SizeChanged += (_, _) => QueuePassthroughUpdate();
         TitleUtilityBar.SizeChanged += (_, _) => QueuePassthroughUpdate();
 
-        InkPanel.Loaded += (_, _) => { _panelLoaded = true; TryStartEngine(); };
+        InkPanel.Loaded += (_, _) => { _panelLoaded = true; StartupClock.Mark("PanelLoaded"); TryStartEngine(); };
         InkPanel.SizeChanged += (_, _) => ResizeEngine();
         InkPanel.CompositionScaleChanged += (_, _) => ResizeEngine();
         _windows.SafeAreaChanged += insets => Root.Padding = new Thickness(insets.Left, insets.Top, insets.Right, insets.Bottom);
@@ -161,25 +177,18 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _windows.AppWindow.Changed += (_, e) =>
         {
             if (e.DidPresenterChange && _windows.AppWindow.Presenter is OverlappedPresenter { State: OverlappedPresenterState.Minimized })
-                _engine?.TrimIdleMemory();
+                EachEngine(x => x.TrimIdleMemory());
         };
         _windows.AppWindow.Closing += OnClosing;
         _windows.SessionEnding += OnSessionEnding;
-        Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) _engine?.SetPanModifier(false); };
+        Activated += (_, e) => { if (e.WindowActivationState == WindowActivationState.Deactivated) EachEngine(x => x.SetPanModifier(false)); };
         Activated += OnActivatedPauseToast;
         Root.PreviewKeyDown += OnRootPreviewKeyDown;
         Root.PreviewKeyUp += OnRootPreviewKeyUp;
         Activated += OnFirstActivated;
 
-        _toastTimer = _ui.CreateTimer();
-        _toastTimer.Interval = TimeSpan.FromMilliseconds(1600);
-        _toastTimer.IsRepeating = false;
-        _toastTimer.Tick += (_, _) => UiAnimator.HideOverlay(Toast, slideY: 8f, originX: 0.5f, originY: 1f, scaleFromOrigin: true);
-
-        _titleTimer = _ui.CreateTimer();
-        _titleTimer.Interval = TimeSpan.FromMilliseconds(400);
-        _titleTimer.IsRepeating = false;
-        _titleTimer.Tick += (_, _) => CommitTitle();
+        _toastTimer = UiTimers.Create(_ui, 1600, () => UiAnimator.HideOverlay(Toast, slideY: 8f, originX: 0.5f, originY: 1f, scaleFromOrigin: true));
+        _titleTimer = UiTimers.Create(_ui, 400, CommitTitle);
 
         _hScrollTimer = CreateHideTimer(1200, () =>
         {
@@ -237,14 +246,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         Run(RefreshWallpaperColorsAsync());
     }
 
-    private DispatcherQueueTimer CreateHideTimer(int ms, Action onTick)
-    {
-        var t = _ui.CreateTimer();
-        t.Interval = TimeSpan.FromMilliseconds(ms);
-        t.IsRepeating = false;
-        t.Tick += (_, _) => onTick();
-        return t;
-    }
+    /// <summary>Queues work on the UI thread; dropped when the window is closing by the time it runs.</summary>
+    private void OnUi(Action action) => _ui.Post(action);
+
+    private DispatcherQueueTimer CreateHideTimer(int ms, Action onTick) => UiTimers.Create(_ui, ms, onTick);
 
     private static uint ToArgb(Windows.UI.Color c) =>
         ((uint)c.A << 24) | ((uint)c.R << 16) | ((uint)c.G << 8) | c.B;
@@ -256,7 +261,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     }
 
     private void OnSystemColorValuesChanged(UISettings sender, object args) =>
-        _ui.TryEnqueue(() =>
+        OnUi(() =>
         {
             UiAnimator.Configure(Settings.Animations, Settings.PerformanceProfile, _uiSettings.AnimationsEnabled);
             ApplyDynamicTopBarColors();
@@ -264,7 +269,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         });
 
     private void OnSystemEffectsChanged(UISettings sender, object args) =>
-        _ui.TryEnqueue(() =>
+        OnUi(() =>
         {
             UiAnimator.Configure(Settings.Animations, Settings.PerformanceProfile, _uiSettings.AnimationsEnabled);
             ApplyDynamicTopBarColors();
@@ -341,10 +346,12 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             Run(RefreshWallpaperColorsAsync());
         }
         bool allowCanvasMotion = Settings.Animations.AllowCanvas(Settings.PerformanceProfile);
-        _engine?.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning);
-        _engine?.SetCanvasMotion(allowCanvasMotion, Settings.Animations.DurationMs);
+        EachEngine(x => x.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning));
+        EachEngine(x => x.SetLowLatencyMode(Settings.LowLatencyMode));
+        EachEngine(x => x.SetCanvasMotion(allowCanvasMotion, Settings.Animations.DurationMs));
         _touchpadBridge?.SetInertiaEnabled(allowCanvasMotion);
-        _engine?.SetWheelScrollScale(Win32.WheelScrollScale());
+        _side?.Touchpad.SetInertia(allowCanvasMotion);
+        EachEngine(x => x.SetWheelScrollScale(Win32.WheelScrollScale()));
         double size = Settings.ToolbarButtonSize > 0 ? Settings.ToolbarButtonSize : DeviceTuner.ToolbarButtonSize(_device.SlateMode);
         if (_toolbar.ButtonSize != size)
         {
@@ -358,7 +365,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         double hz = Win32.RefreshRate(_windows.Hwnd);
         _device = _device with { RefreshHz = hz };
-        _engine?.SetRefreshRate(hz);
+        EachEngine(x => x.SetRefreshRate(hz));
     }
 
     private void OnFirstActivated(object sender, WindowActivatedEventArgs args)
@@ -385,16 +392,17 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _storage.SaveFailed += e =>
         {
             CrashLog.Write(e);
-            _ui.TryEnqueue(() => ShowToast($"Can't save right now ({e.Message}). Nib keeps your changes and keeps trying.", 6000));
+            OnUi(() => ShowToast($"Can't save right now ({e.Message}). Nib keeps your changes and keeps trying.", 6000));
         };
-        _storage.SaveRecovered += () => _ui.TryEnqueue(() => ShowToast("All changes saved"));
+        _storage.SaveRecovered += () => OnUi(() => ShowToast("All changes saved"));
         _storage.ChangesDiscarded += CrashLog.Write;
         if (DataLocation.StartupMessage is { } note) { ShowToast(note); }
         var tagDefs = await _storage.Read(s => s.ListTagDefinitions());
         foreach (var t in tagDefs) _tags[t.Id] = t;
-        _export = new ExportService(_storage, _windows.Hwnd, () => _tags, () => Settings);
+        _export = new ExportService(_storage, _windows.Hwnd, () => _tags, () => Settings, _pictures = new ImageStore(_storage));
         TryStartEngine();
         await LoadInitialPageAsync();
+        StartHousekeeping();
     }
 
     // =====================================================================================
@@ -406,22 +414,34 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         if (_engineStarted || !_panelLoaded || _storage is null) return;
         _engineStarted = true;
         bool allowCanvasMotion = Settings.Animations.AllowCanvas(Settings.PerformanceProfile);
-        _engine = new InkEngine(InkPanel, _ui, this, _storage, CurrentToolState());
+        _engine = new InkEngine(InkPanel, _ui, this, _storage, CurrentToolState(), _pictures!) { Early = _earlyPage };
+        _earlyPage = null;
         _editor = new TextEditorOverlay(Overlay, _engine, _ui) { DarkPages = _darkPages };
         _editor.EditingEnded += () => SetPageShortcutsEnabled(true);
+        _formatBar = new TextFormatBar(FormatBar, PageHost, EdgeToolbarHost, _editor);
+        _formatBar.Pages = async () => await _storage!.Read(s => s.ListAllPagesWithContext());
+        _editor.PageTitle = PageTitleAsync;
+        _formatBar.ApplyTheme(Root.ActualTheme == ElementTheme.Dark, _tuning.SolidOverlays);
         _engine.SetTags(_tags.Values);
         _engine.SetDarkMode(_darkPages, Settings.OledBlackPages);
-        _engine.SetThemeColors(DesignTokens.DeskArgb(false), DesignTokens.DeskArgb(true), DesignTokens.AccentArgb(false), DesignTokens.AccentArgb(true), DesignTokens.PaperDarkArgb());
+        _engine.SetThemeColors(DesignTokens.DeskArgb(false), DesignTokens.DeskArgb(true), DesignTokens.AccentArgb(false), DesignTokens.AccentArgb(true), _paperDark = DesignTokens.PaperDarkArgb());
+        WireLibrary();
         _engine.SetRefreshRate(Win32.RefreshRate(_windows.Hwnd));
+        _engine.SetLowLatencyMode(Settings.LowLatencyMode);
         _engine.SetWheelScrollScale(Win32.WheelScrollScale());
         _engine.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning);
         _engine.SetCanvasMotion(allowCanvasMotion, Settings.Animations.DurationMs);
         if (_options.PerfMode) SetUpPerfHarness();
         if (_options.UiCheckOut is { } uiCheckOut) RunUiCheck(uiCheckOut);
-        _engine.CursorKindChanged = kind => _ui.TryEnqueue(() => SurfaceHost.ApplyCursor(kind));
-        _engine.ColorPicked = color => _ui.TryEnqueue(() => OnColorPicked(color));
+        _engine.CursorKindChanged = kind => OnUi(() => SurfaceHost.ApplyCursor(kind));
+        _engine.ColorPicked = color => OnUi(() => OnColorPicked(color));
+        _engine.LinkOpened = link => OnUi(() => OpenLink(link));
+        WireDrops();
+        _engine.RulerClosed = () => { _toolbar.RulerOn = false; };
+        if (_toolbar.RulerOn) _engine.ShowRuler(true);
         WireSurfaceMouse();
         _engine.Start((float)InkPanel.ActualWidth, (float)InkPanel.ActualHeight, InkPanel.CompositionScaleX, OnFirstFrame);
+        StartupClock.Mark("EngineStarted");
         if (_pageId != 0) _engine.ShowPage(_pageId);
     }
 
@@ -439,8 +459,9 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             _touchpadBridge = hitVisual is not null
                 ? new TouchpadGestureBridge(hitVisual, engine, CursorInPanel, Settings.Animations.AllowCanvas(Settings.PerformanceProfile))
                 : new TouchpadGestureBridge(SurfaceHost, engine, CursorInPanel, Settings.Animations.AllowCanvas(Settings.PerformanceProfile));
-            engine.CancelTouchpadInertiaRequested = () => _ui.TryEnqueue(DispatcherQueuePriority.High, () => _touchpadBridge?.CancelInertia());
-            engine.PenTouchIdle = () => _ui.TryEnqueue(ArmTouchpadHitTesting);
+            engine.CancelTouchpadInertiaRequested = () => _ui.Post(() => _touchpadBridge?.CancelInertia(), DispatcherQueuePriority.High);
+            engine.PenTouchIdle = () => OnUi(ArmTouchpadHitTesting);
+            engine.PenTouchBusy = () => OnUi(() => _hitTestRearm?.Stop());
         }
         if (_harness is not null)
         {
@@ -476,8 +497,20 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         SurfaceHost.PointerEntered += OnSurfacePointerEntered;
         SurfaceHost.PointerExited += OnSurfacePointerExited;
         SurfaceHost.PointerCaptureLost += OnSurfacePointerCaptureLost;
-        SurfaceHost.PointerCanceled += OnSurfacePointerCaptureLost;
+        SurfaceHost.PointerCanceled += OnSurfacePointerCanceled;
         SurfaceHost.PointerWheelChanged += OnSurfacePointerWheelChanged;
+        var ended = new PointerEventHandler(OnRootPointerEnded);
+        Root.AddHandler(UIElement.PointerReleasedEvent, ended, handledEventsToo: true);
+        Root.AddHandler(UIElement.PointerCanceledEvent, ended, handledEventsToo: true);
+    }
+
+    /// <summary>A forwarded finger or pen lifted somewhere else in the window (over the page its own handlers came first).</summary>
+    private void OnRootPointerEnded(object sender, PointerRoutedEventArgs e)
+    {
+        _side?.Touchpad.Ended(e);
+        if (!_xamlTouches.Remove(e.Pointer.PointerId) || _engine is null) return;
+        _engine.MouseReleased(CurrentPoint(e), Array.Empty<InputPoint>());
+        if (_xamlTouches.Count == 0) ArmTouchpadHitTesting();
     }
 
     private static bool IsMouse(PointerRoutedEventArgs e) => e.Pointer.PointerDeviceType == PointerDeviceType.Mouse;
@@ -485,9 +518,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     // The touchpad's hit-test sprite sits above the page, so while it is hit-testable Windows' hit test lands on it for every
     // pointer: the touchpad goes to the tracker (wanted), but pen and touch then go to XAML here instead of to the page's
     // ink-thread input source. So it is hit-testable only while the mouse/touchpad is in use. Pen hover or a touch turns it off
-    // (pen hover comes before the nib touches; that first touch is forwarded from here), and the next mouse or touchpad cursor
+    // (pen hover usually comes well before the nib touches). A touch, or a pen put down within a few frames of coming into
+    // range, has already been given to XAML by then: that one contact is forwarded from here. The next mouse or touchpad cursor
     // move turns it back on. XAML hit-testing ignores composition visuals, so the mouse always reaches SurfaceHost.
-    private readonly HashSet<uint> _xamlTouches = new();
+    private readonly HashSet<uint> _xamlTouches = new(); // touches and pens in contact that XAML has
 
     private void SetTouchpadHitTesting(bool on)
     {
@@ -497,19 +531,13 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     // Pen out of range or the last finger up: give the touchpad its hit test back shortly after, so a two-finger scroll
     // without a cursor move first still goes to the tracker (not to the laggy wheel path). A pen or touch that arrives after
-    // that reaches XAML and is handed back to the page source (HandOffPenOrTouch); a touch is forwarded, so nothing is lost.
+    // that reaches XAML and is handed back to the page source (HandOffPenOrTouch); a contact is forwarded, so nothing is lost.
     private DispatcherQueueTimer? _hitTestRearm;
 
     private void ArmTouchpadHitTesting()
     {
         if (_touchpadHitVisual is null || _xamlTouches.Count > 0) return;
-        if (_hitTestRearm is null)
-        {
-            _hitTestRearm = _ui.CreateTimer();
-            _hitTestRearm.Interval = TimeSpan.FromMilliseconds(350);
-            _hitTestRearm.IsRepeating = false;
-            _hitTestRearm.Tick += (_, _) => { if (_xamlTouches.Count == 0) SetTouchpadHitTesting(true); };
-        }
+        _hitTestRearm ??= UiTimers.Create(_ui, 350, () => { if (_xamlTouches.Count == 0) SetTouchpadHitTesting(true); });
         _hitTestRearm.Stop();
         _hitTestRearm.Start();
     }
@@ -538,8 +566,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         if (HandOffPenOrTouch(e))
         {
-            // This touch stays with XAML until it lifts (implicit capture): forward it so the first finger isn't lost.
-            if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch && _engine is not null)
+            // This contact stays with XAML until it lifts (implicit capture): forward it so the first finger or stroke isn't lost.
+            if (_engine is not null)
             {
                 e.Handled = true;
                 _xamlTouches.Add(e.Pointer.PointerId);
@@ -560,7 +588,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             if (_xamlTouches.Contains(e.Pointer.PointerId) && _engine is not null)
             {
                 e.Handled = true;
-                _engine.MouseMoved(CurrentPoint(e), Array.Empty<InputPoint>());
+                _engine.MouseMoved(CurrentPoint(e), IntermediatePoints(e)); // every sample: a pen or a drawing finger needs them
             }
             return;
         }
@@ -580,7 +608,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             if (_xamlTouches.Remove(e.Pointer.PointerId) && _engine is not null)
             {
                 e.Handled = true;
-                _engine.MouseReleased(CurrentPoint(e), Array.Empty<InputPoint>());
+                _engine.MouseReleased(CurrentPoint(e), IntermediatePoints(e));
                 if (_xamlTouches.Count == 0) ArmTouchpadHitTesting();
             }
             return;
@@ -606,13 +634,23 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private void OnSurfacePointerExited(object sender, PointerRoutedEventArgs e)
     {
-        if (!IsMouse(e) || _engine is null) return;
+        // A pen too: lifted away after a forwarded stroke, its hover mark would stay on the page.
+        if (_engine is null || !(IsMouse(e) || e.Pointer.PointerDeviceType == PointerDeviceType.Pen)) return;
         _engine.MouseExited(CurrentPoint(e));
     }
 
     private void OnSurfacePointerCaptureLost(object sender, PointerRoutedEventArgs e)
     {
-        if (e.Pointer.PointerDeviceType == PointerDeviceType.Touch)
+        // XAML drops its implicit capture of a forwarded finger while it is still down and still reporting (seen on every pinch
+        // in a maximized window, a few frames in) and refuses a new one, but goes on sending its moves. The finger is only done
+        // when it lifts or is canceled; OnRootPointerEnded sees that too when it happens over the toolbar or a panel.
+        if (_xamlTouches.Contains(e.Pointer.PointerId) && e.Pointer.IsInContact) return;
+        OnSurfacePointerCanceled(sender, e);
+    }
+
+    private void OnSurfacePointerCanceled(object sender, PointerRoutedEventArgs e)
+    {
+        if (e.Pointer.PointerDeviceType is PointerDeviceType.Touch or PointerDeviceType.Pen)
         {
             if (_xamlTouches.Remove(e.Pointer.PointerId)) _engine?.MouseCaptureLost(e.Pointer.PointerId);
             return;
@@ -660,12 +698,14 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     }
 
     /// <summary>UI thread: the mouse cursor in page-panel DIPs (the touchpad pinch focal point), or null.</summary>
-    private System.Numerics.Vector2? CursorInPanel()
+    private System.Numerics.Vector2? CursorInPanel() => CursorIn(InkPanel);
+
+    private System.Numerics.Vector2? CursorIn(UIElement panel)
     {
         try
         {
             if (!Win32.GetCursorPos(out var screen) || !TryScreenToRoot(screen.X, screen.Y, out var p)) return null;
-            var local = Root.TransformToVisual(InkPanel).TransformPoint(p);
+            var local = Root.TransformToVisual(panel).TransformPoint(p);
             return new System.Numerics.Vector2((float)local.X, (float)local.Y);
         }
         catch (Exception) { return null; }
@@ -705,7 +745,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             Win32.POINT p = new() { X = 0, Y = 0 };
             Win32.ClientToScreen(_windows.Hwnd, ref p);
             return (_windows.Hwnd, p.X + (int)(t.X * s), p.Y + (int)(t.Y * s), (int)(InkPanel.ActualWidth * s), (int)(InkPanel.ActualHeight * s));
-        }, () => { _ui.TryEnqueue(Close); });
+        }, () => { _ui.TryEnqueue(SaveAndClose); });
         _harness.Measurements.PredictionMs = Settings.PredictionMs;
         _harness.PredictionFor = hz => DeviceTuner.EffectivePredictionMs(Settings, hz);
         _harness.ApplyTool = ApplyPerfTool;
@@ -713,12 +753,13 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _engine!.FramePresented += _ =>
         {
             float rendered = _engine.LastFrameWidth;
-            _ui.TryEnqueue(() => _harness?.OnFramePresentedAfterResize(Math.Abs(InkPanel.ActualWidth - rendered) < 1));
+            OnUi(() => _harness?.OnFramePresentedAfterResize(Math.Abs(InkPanel.ActualWidth - rendered) < 1));
         };
     }
 
     private void ApplyPerfTool(string name)
     {
+        if (name == "two pages") { ToggleSide(); return; }
         if (name.StartsWith("pen:", StringComparison.Ordinal) && Enum.TryParse<PenKind>(name.AsSpan(4), out var kind))
         {
             int i = Math.Clamp(Settings.ActivePen, 0, Settings.Pens.Count - 1);
@@ -728,6 +769,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             PushTool();
         }
         else if (name == "highlighter") SelectTool(ToolKind.Highlighter);
+        else if (name == "fill") SelectTool(ToolKind.Fill);
+        else if (name == "shapes") SelectTool(ToolKind.Shapes);
         else if (name.StartsWith("eraser:", StringComparison.Ordinal))
         {
             Settings.EraserMode = name.EndsWith("pixel", StringComparison.Ordinal) ? EraserMode.Pixel : EraserMode.Stroke;
@@ -735,8 +778,21 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         }
     }
 
-    private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args)
+    private void OnClosing(AppWindow sender, AppWindowClosingEventArgs args) => ShutDown();
+
+    /// <summary>Closes the window from code. Windows raises Closing only when the user closes it, so the saving is done here.</summary>
+    private void SaveAndClose()
     {
+        ShutDown();
+        Close();
+    }
+
+    private bool _shutDown;
+
+    private void ShutDown()
+    {
+        if (_shutDown) return;
+        _shutDown = true;
         if (_titleFocused || _titleTimer?.IsRunning == true) CommitTitle();
         _uiSettings.ColorValuesChanged -= OnSystemColorValuesChanged;
         try
@@ -745,9 +801,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             _uiSettings.AdvancedEffectsEnabledChanged -= OnSystemEffectsChanged;
         }
         catch (Exception) { }
-        _editor?.Commit();
+        CommitText();
         _windows.SavePlacement();
         _settings.SaveNow();
+        UiTimers.Closed = true;
         _touchpadBridge?.Dispose();
         _touchpadBridge = null;
         if (_touchpadHitVisual is { } hit)
@@ -757,9 +814,12 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             _touchpadHitVisual = null;
         }
         _engine?.Dispose();
+        _side?.Touchpad.Dispose();
+        _side?.Engine.Dispose();
         SurfaceHost.Dispose(); // its cached mouse cursors
         if (_storage is { UnsavedCount: > 0 } st)
             CrashLog.Write(new System.IO.IOException($"Nib closed with {st.UnsavedCount} page change(s) that could not be saved."));
+        _handwriting?.Dispose();
         _storage?.Dispose();
         _watchdog.Dispose();
         _windows.Dispose();
@@ -777,12 +837,14 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             Settings.BarrelButton, Settings.TouchDraws, Settings.PredictionMs, Settings.AutoPrediction,
             Settings.Pointer, Settings.TwoFingerTapUndo, Settings.ThreeFingerTapRedo, Settings.PalmRejectionMs, Settings.PalmSizeDips,
             Settings.ShapeSnap, Settings.ShapeSnapHoldMs, Settings.SnapLineAngles, Settings.Tilt,
-            FillColor: Settings.FillColor, FillGapDips: Settings.FillGapDips, FillShapes: Settings.FillShapes);
+            FillColor: Settings.FillColor, FillGapDips: Settings.FillGapDips, FillShapes: Settings.FillShapes,
+            NoteColor: Settings.NoteColor, TapeColor: Settings.TapeColor, TapeWidth: Settings.TapeWidth, LineEnds: Settings.LineEnds);
     }
 
     private void PushTool()
     {
-        if (_engine is not null) _engine.Tool = CurrentToolState();
+        var tool = CurrentToolState();
+        EachEngine(x => x.Tool = tool);
     }
 
     private bool _toolbarControlsBuilt;
@@ -864,6 +926,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _toolbar.Items = Settings.ToolbarItems;
         if (Settings.ToolbarButtonSize > 0) _toolbar.ButtonSize = Settings.ToolbarButtonSize;
         _toolbar.FillColor = Settings.FillColor;
+        _toolbar.NoteColor = Settings.NoteColor;
+        _toolbar.TapeColor = Settings.TapeColor;
         Settings.RecentColors = Nib.Core.Rendering.RecentColors.Normalize(Settings.RecentColors);
         AdvancedColorPicker.Recent = Settings.RecentColors;
         AdvancedColorPicker.RecentChanged += () => _settings.SaveSoon();
@@ -876,8 +940,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         };
         _toolbar.ToolSettingsRequested += ShowToolSettings;
         _toolbar.CommandInvoked += OnToolbarCommand;
-        _toolbar.UndoClicked += () => _engine?.Undo();
-        _toolbar.RedoClicked += () => _engine?.Redo();
+        _toolbar.UndoClicked += () => Acting?.Undo();
+        _toolbar.RedoClicked += () => Acting?.Redo();
         _toolbar.AddPenClicked += () =>
         {
             if (Settings.Pens.Count >= 8) { ShowToast("Up to 8 favorite pens"); return; }
@@ -898,8 +962,21 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _toolbarDragStart = e.GetCurrentPoint(PageHost).Position;
         _toolbarDragDx = 0f;
         _toolbarDragDy = 0f;
+        _toolbarFlick.Reset();
         UiAnimator.SetTranslation(EdgeToolbarHost, 0f, 0f);
     }
+
+    private readonly FlickTracker _toolbarFlick = new();
+
+    /// <summary>The edge a drag ends at: the one nearest to where its momentum would carry it.</summary>
+    private DockSide EdgeAhead(Point pt)
+    {
+        var (vx, vy) = _toolbarFlick.Velocity(Environment.TickCount64);
+        return ToolbarDockMath.NearestEdge(pt.X + FlickTracker.Project(vx), pt.Y + FlickTracker.Project(vy), PageHost.ActualWidth, PageHost.ActualHeight);
+    }
+
+    private Point ToolbarCenter() =>
+        EdgeToolbarHost.TransformToVisual(PageHost).TransformPoint(new Point(EdgeToolbarHost.ActualWidth / 2, EdgeToolbarHost.ActualHeight / 2));
 
     private void OnToolbarDragMoved(PointerRoutedEventArgs e)
     {
@@ -907,8 +984,9 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _toolbarDragDx = (float)(pt.X - _toolbarDragStart.X);
         _toolbarDragDy = (float)(pt.Y - _toolbarDragStart.Y);
         UiAnimator.SetTranslation(EdgeToolbarHost, _toolbarDragDx, _toolbarDragDy);
+        _toolbarFlick.Add(pt.X, pt.Y, Environment.TickCount64);
 
-        var candidate = ToolbarDockMath.NearestEdge(pt.X, pt.Y, PageHost.ActualWidth, PageHost.ActualHeight);
+        var candidate = EdgeAhead(pt);
         bool wasHidden = DockSnapPreview.Visibility != Visibility.Visible || UiAnimator.IsHiding(DockSnapPreview);
         bool edgeChanged = candidate != _lastPreviewDock;
         _lastPreviewDock = candidate;
@@ -951,25 +1029,29 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _lastPreviewDock = (DockSide)255;
         UiAnimator.HideOverlay(DockSnapPreview, slideY: 0f);
 
-        var target = ToolbarDockMath.NearestEdge(pt.X, pt.Y, PageHost.ActualWidth, PageHost.ActualHeight);
+        var target = EdgeAhead(pt);
+        var (vx, vy) = _toolbarFlick.Velocity(Environment.TickCount64);
+        var velocity = new System.Numerics.Vector2((float)vx, (float)vy);
+        float damping = velocity.Length() > 300 ? 0.82f : 1f; // it only overshoots when it was thrown
         if (target != Settings.ToolbarDock)
         {
+            var from = ToolbarCenter();
             UiAnimator.SetTranslation(EdgeToolbarHost, 0f, 0f);
             ApplyDock(target, animate: true);
             _lastEffectiveDock = target;
             _settings.SaveSoon();
-            ShowToast($"Toolbar docked {target.ToString().ToLowerInvariant()}");
+            EdgeToolbarHost.UpdateLayout();
+            var to = ToolbarCenter();
+            dx += (float)(from.X - to.X);
+            dy += (float)(from.Y - to.Y);
         }
-        else
-        {
-            UiAnimator.SpringBack(EdgeToolbarHost, dx, dy);
-        }
+        UiAnimator.SpringBack(EdgeToolbarHost, dx, dy, velocity, periodMs: 52, damping);
     }
 
     private void RebuildToolbar()
     {
         _toolbarControlsBuilt = false;
-        BuildToolbarControls();
+        ApplyDock(Settings.ToolbarDock); // builds it and makes it fit
         PushTool();
         _settings.SaveSoon();
     }
@@ -992,6 +1074,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                             Settings.Pens[idx] = p;
                             Settings.ActivePen = idx;
                             _toolbar.UpdateActivePenVisual(p, idx);
+                            _toolbar.SyncPens(Settings.Pens);
                             PushTool();
                             _settings.SaveSoon();
                         },
@@ -1010,6 +1093,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                                 Settings.Pens.Add(Settings.ActivePenPreset with { });
                                 Settings.ActivePen = Settings.Pens.Count - 1;
                                 _toolbar.UpdateActivePenVisual(Settings.ActivePenPreset, Settings.ActivePen);
+                                _toolbar.SyncPens(Settings.Pens);
                                 PushTool();
                                 _settings.SaveSoon();
                             }
@@ -1021,6 +1105,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                             Settings.Pens.RemoveAt(idx);
                             Settings.ActivePen = Math.Clamp(Settings.ActivePen, 0, Settings.Pens.Count - 1);
                             _toolbar.UpdateActivePenVisual(Settings.ActivePenPreset, Settings.ActivePen);
+                            _toolbar.SyncPens(Settings.Pens);
                             PushTool();
                             _settings.SaveSoon();
                         },
@@ -1035,6 +1120,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                             PushTool();
                             _settings.SaveSoon();
                         }, "Tap any ink or fill to give the pen its color"));
+                    if (Settings.ToolbarItems.Contains("pens")) flyout.Closed += (_, _) => RebuildToolbar(); // fits the width again
                 }
                 else
                 {
@@ -1043,6 +1129,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                     {
                         if ((uint)penIdx >= (uint)Settings.Pens.Count) return;
                         Settings.Pens[penIdx] = p;
+                        _toolbar.SyncPens(Settings.Pens);
                         PushTool();
                         _settings.SaveSoon();
                     }, Settings.Pens.Count > 1 ? () =>
@@ -1065,6 +1152,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                 flyout = ToolFlyouts.ForPen(Settings.Highlighter, highlighter: true, p =>
                 {
                     Settings.Highlighter = p;
+                    _toolbar.ShowHighlighter(p);
                     PushTool();
                     _settings.SaveSoon();
                 }, null, darkPages: _darkPages, oledBlack: Settings.OledBlackPages,
@@ -1100,6 +1188,13 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                         Settings.FillShapes = fill;
                         PushTool();
                         _settings.SaveSoon();
+                    },
+                    Settings.LineEnds,
+                    ends =>
+                    {
+                        Settings.LineEnds = ends;
+                        PushTool();
+                        _settings.SaveSoon();
                     });
                 break;
             case ToolKind.Fill:
@@ -1116,6 +1211,27 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                         ArmEyedropper(ApplyFillColor, "Tap any ink or fill to use its color for filling");
                     });
                 break;
+            case ToolKind.Note:
+                flyout = ToolFlyouts.ForNote(Settings.NoteColor, c =>
+                {
+                    Settings.NoteColor = _toolbar.NoteColor = c;
+                    PushTool();
+                    _settings.SaveSoon();
+                });
+                break;
+            case ToolKind.Tape:
+                flyout = ToolFlyouts.ForTape(Settings.TapeColor, Settings.TapeWidth, c =>
+                {
+                    Settings.TapeColor = _toolbar.TapeColor = c;
+                    PushTool();
+                    _settings.SaveSoon();
+                }, w =>
+                {
+                    Settings.TapeWidth = w;
+                    PushTool();
+                    _settings.SaveSoon();
+                }, lift => Acting?.LiftAllTape(lift));
+                break;
             default:
                 return;
         }
@@ -1124,6 +1240,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     }
 
     private Flyout? _toolFlyout;
+    private uint _paperDark = 0xFF1C1C21;
     private Action<uint>? _eyedropperTarget;
 
     /// <summary>The next tap on the page picks a color (from the ink or fill under it) and hands it to <paramref name="target"/>.</summary>
@@ -1131,7 +1248,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         _toolFlyout?.Hide();
         _eyedropperTarget = target;
-        _engine?.ArmEyedropper(true);
+        EachEngine(e => e.ArmEyedropper(true));
         ShowToast(hint);
     }
 
@@ -1139,6 +1256,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         var target = _eyedropperTarget ?? ApplyFillColor;
         _eyedropperTarget = null;
+        EachEngine(e => e.ArmEyedropper(false)); // with two pages open the other one was waiting too
         target(color | 0xFF000000u);
         AdvancedColorPicker.Remember(color);
         ShowToast("Color picked " + Nib.Core.Rendering.ColorUtil.ToHex(color));
@@ -1154,7 +1272,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         var desiredOrientation = dock is DockSide.Top or DockSide.Bottom ? Orientation.Horizontal : Orientation.Vertical;
         bool focusMode = _windows?.IsFullScreen == true;
         _toolbar.Orientation = desiredOrientation;
-        if (!_toolbarControlsBuilt || _lastBuiltToolbarOrientation != desiredOrientation || _lastBuiltFocusToolbar != focusMode || Math.Abs(_toolbar.ButtonSize - PreferredButtonSize()) > 0.5)
+        var items = ToolbarLayout.Normalize(Settings.ToolbarItems);
+        if (!_toolbarControlsBuilt || !_toolbar.Items.SequenceEqual(focusMode ? ToolbarLayout.ForFocus(items) : items) || _lastBuiltToolbarOrientation != desiredOrientation || _lastBuiltFocusToolbar != focusMode || Math.Abs(_toolbar.ButtonSize - PreferredButtonSize()) > 0.5)
             BuildToolbarControls();
         if (!ReferenceEquals(EdgeToolbarHost.Content, _toolbar)) EdgeToolbarHost.Content = _toolbar;
         if (_toolbar.Orientation == Orientation.Horizontal) FitToolbarWidth(ToolbarSpace());
@@ -1165,7 +1284,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             case DockSide.Top:
                 EdgeToolbarHost.HorizontalAlignment = HorizontalAlignment.Center;
                 EdgeToolbarHost.VerticalAlignment = VerticalAlignment.Top;
-                EdgeToolbarHost.Margin = new Thickness(12, 12, 12, 12);
+                PlaceToolbarBelowHeader();
                 break;
             case DockSide.Bottom:
                 EdgeToolbarHost.HorizontalAlignment = HorizontalAlignment.Center;
@@ -1247,6 +1366,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         var decision = NavigatorLayoutRules.Decide(w, _navWantOpen, Settings.NavigatorPinned, _focus);
         bool swap = Settings.SidebarOnRight;
         NavigatorControl.SetBorderSide(onRight: swap);
+        if (LayersOpen) PlaceLayers();
 
         bool canPin = !_focus && w >= NavigatorLayoutRules.MinWidthForPinned;
         NavigatorControl.SetPinned(decision.Inline, canPin);
@@ -1409,7 +1529,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         if (_passthroughQueued) return;
         _passthroughQueued = true;
-        _ui.TryEnqueue(() =>
+        OnUi(() =>
         {
             _passthroughQueued = false;
             UpdateTitleBarPassthrough();
@@ -1517,12 +1637,15 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         UiAnimator.FadeOpacity(SearchPillAccentLine, 0f, isMicro: true);
     }
 
+    private string ZoomToolTip() =>
+        $"Zoom ({_lastZoomPct}%) · {MenuKit.Shortcut("ZoomIn")} / {MenuKit.Shortcut("ZoomOut")} / {MenuKit.Shortcut("Zoom100")}";
+
     private void ZoomButton_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
         _hoveringZoom = true;
         _zoomArmed = false;
         _zoomHideTimer?.Stop();
-        ToolTipService.SetToolTip(ZoomButton, $"Zoom ({_lastZoomPct}%) · Ctrl+Alt+Plus / Ctrl+Alt+Minus / Ctrl+Alt+0");
+        ToolTipService.SetToolTip(ZoomButton, ZoomToolTip());
         if (UiAnimator.IsHiding(ZoomButton)) UiAnimator.ShowOverlay(ZoomButton, slideY: -4f, originX: 0.5f, originY: 0f, scaleFromOrigin: true);
     }
 
@@ -1594,6 +1717,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             MinimapControl.SetEnabled(on, preview: true);
             _settings.SaveSoon();
         });
+        MenuKit.Toggle(m, "Layers", LayersOpen, _ => ToggleLayers());
         MenuKit.Toggle(m, "Section tabs", Settings.ShowSectionTabs, on =>
         {
             Settings.ShowSectionTabs = on;
@@ -1626,10 +1750,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private void ApplyQuickBackground(BackgroundSpec bg)
     {
-        var updatedBg = bg with { PaperColor = _currentLayout.Background.PaperColor };
-        var next = _currentLayout with { Background = updatedBg };
-        _currentLayout = next;
-        _engine?.SetLayout(next);
+        var layout = SideActive ? _side!.Layout : _currentLayout;
+        var next = layout with { Background = bg with { PaperColor = layout.Background.PaperColor } };
+        if (SideActive) _side!.Layout = next; else _currentLayout = next;
+        Acting?.SetLayout(next);
     }
 
     private void UpdateNavText()
@@ -1697,8 +1821,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         HorizontalCanvasScroll.RequestedTheme = pageTheme;
         VerticalCanvasScroll.RequestedTheme = pageTheme;
         ApplyDynamicTopBarColors();
-        _engine?.SetDarkMode(_darkPages, Settings.OledBlackPages);
+        EachEngine(x => x.SetDarkMode(_darkPages, Settings.OledBlackPages));
         if (_editor is not null) _editor.DarkPages = _darkPages;
+        if (_side is not null) _side.Editor.DarkPages = _darkPages;
+        RefreshThumbnailLook();
     }
 
     private uint _lastBreadcrumbColor;
@@ -1798,6 +1924,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         SelectionBar.BorderBrush = DesignTokens.CardBorder(dark);
         SelectionBar.CornerRadius = new CornerRadius(DesignTokens.PanelRadius(10, 18));
         GlassEffects.AttachPanel(SelectionBar, (float)SelectionBar.CornerRadius.TopLeft, sheenRadius: 160f);
+        _formatBar?.ApplyTheme(dark, _tuning.SolidOverlays);
         GlassEffects.AttachPanel(NavDrawerHost, 0f);
         if (_selectionBarBuilt)
         {
@@ -1816,6 +1943,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         Toast.BorderBrush = DesignTokens.CardBorder(dark);
         Toast.CornerRadius = new CornerRadius(DesignTokens.PanelRadius(8, 18));
         ToastText.Foreground = DesignTokens.PrimaryText(dark);
+        DesignTokens.ApplyGhostButtonResources(ToastAction, dark);
+        ToastAction.Foreground = DesignTokens.AccentText(dark);
         if (_titleFocused)
         {
             TitleEditFrame.BorderBrush = DesignTokens.AccentBrush(dark);
@@ -1826,7 +1955,11 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         NavigatorControl.RefreshTheme();
         PaletteControl.RefreshTheme();
         MinimapControl.UpdateTheme(_darkPages);
-        _engine?.SetThemeColors(userTheme.DeskLight, userTheme.DeskDark, userTheme.PrimaryLight, userTheme.PrimaryDark, userTheme.PaperDark);
+        _paperDark = userTheme.PaperDark;
+        EachEngine(x => x.SetThemeColors(userTheme.DeskLight, userTheme.DeskDark, userTheme.PrimaryLight, userTheme.PrimaryDark, _paperDark));
+        ApplySideTheme(dark);
+        if (LayersOpen) { PlaceLayers(); RefreshLayers(now: true); }
+        RefreshThumbnailLook();
 
         UpdateSearchPillSurfaceColors();
     }
@@ -1896,21 +2029,33 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     // Keyboard & Quick-Switch Command Palette
     // =====================================================================================
 
+    private readonly Dictionary<(VirtualKeyModifiers, VirtualKey), string> _toolKeys = new();
+
     private void RegisterAccelerators()
     {
         MenuKit.ShortcutLookup = a => KeyMap.GestureFor(a, Settings.KeyMap); // menus show the live bindings
+        _toolKeys.Clear();
         foreach (var (action, mods, key) in KeyMap.Resolve(Settings.KeyMap))
         {
+            if (KeyMap.IsToolKey(action)) { _toolKeys[(mods, key)] = action; continue; } // plain letters: see OnRootPreviewKeyDown
             var acc = new KeyboardAccelerator { Key = key, Modifiers = mods };
             string a = action;
-            acc.Invoked += (_, args) => { args.Handled = true; RunAction(a); };
+            bool pageOnly = KeyMap.PageOnly.Contains(action);
+            acc.Invoked += (_, args) =>
+            {
+                // Copy, paste, undo, Delete… belong to a text box while one has the keyboard (page title, navigator filter).
+                if (pageOnly && FocusManager.GetFocusedElement(Root.XamlRoot) is TextBox or RichEditBox) return;
+                args.Handled = true;
+                RunAction(a);
+            };
             Root.KeyboardAccelerators.Add(acc);
             _accelerators.Add((action, acc));
         }
         var esc = new KeyboardAccelerator { Key = VirtualKey.Escape };
         esc.Invoked += (_, args) =>
         {
-            if (_editor is { IsEditing: true }) return;
+            if (_eyedropperTarget is not null) { _eyedropperTarget = null; EachEngine(e => e.ArmEyedropper(false)); } // "pick a color" called off
+            if (ActingEditor is { IsEditing: true }) return;
             if (PaletteControl.IsOpen) { PaletteControl.Close(); args.Handled = true; return; }
             bool overlayOpen = PinnedLeftCol.Width.Value <= 0 && PinnedRightCol.Width.Value <= 0 && NavDrawerHost.Visibility == Visibility.Visible && !UiAnimator.IsHiding(NavDrawerHost);
             if (overlayOpen || _focusNavOpen) { CloseOverlayNavigator(saveState: true, fromKeyboard: true); args.Handled = true; return; }
@@ -1919,6 +2064,22 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         Root.KeyboardAccelerators.Add(esc);
         _accelerators.Add(("Escape", esc));
         Root.KeyboardAcceleratorPlacementMode = KeyboardAcceleratorPlacementMode.Hidden;
+        UpdateShortcutHints();
+    }
+
+    /// <summary>Every place outside the menus that names a shortcut shows the one that works now.</summary>
+    private void UpdateShortcutHints()
+    {
+        ToolTipService.SetToolTip(NavigatorToggle, MenuKit.WithShortcut("Show or hide navigator", "ToggleSidebar"));
+        ToolTipService.SetToolTip(QuickSwitchButton, MenuKit.WithShortcut("Search notes, tags, recent, starred & commands", "QuickSwitch"));
+        ToolTipService.SetToolTip(ZoomButton, ZoomToolTip());
+        QuickSwitchHintText.Text = (MenuKit.Shortcut("QuickSwitch") ?? "").Replace('+', ' ');
+        NavigatorControl.RefreshShortcuts();
+        if (_selectionBarBuilt)
+        {
+            _selectionBarBuilt = false; // built again, with new tooltips, at the next selection
+            SelectionBarItems.Children.Clear();
+        }
     }
 
     private void SetPageShortcutsEnabled(bool enabled)
@@ -1929,7 +2090,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private void RunAction(string action)
     {
-        var e = _engine;
+        var e = Acting;
         switch (action)
         {
             case "NewPage": Run(NewPageAsync(0)); break;
@@ -1947,8 +2108,29 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             case "FullPage": ToggleFocusMode(); break;
             case "Copy": e?.CopySelection(CopyTextToClipboard); break;
             case "Cut": e?.CutSelection(CopyTextToClipboard); break;
-            case "Paste": e?.Paste(); break;
+            case "Paste": Run(PasteAsync()); break;
             case "Delete": e?.DeleteSelection(); break;
+            case "SelectAll": SelectTool(ToolKind.Lasso); e?.SelectAll(); break;
+            case "Duplicate": e?.DuplicateSelection(); break;
+            case "BringToFront": e?.RestackSelection(front: true); break;
+            case "SendToBack": e?.RestackSelection(front: false); break;
+            case "Layers": ToggleLayers(); break;
+            case "NewLayer": Run(AddLayerAsync()); break;
+            case "InsertPicture": Run(InsertPictureAsync()); break;
+            case "NewFromTemplate": Run(NewPageFromTemplateAsync()); break;
+            case "DeletePage": if (CurrentPageInfo() is { } gone) Run(PageCommandAsync(gone, "delete")); break;
+            case "Settings": Run(SettingsDialogAsync()); break;
+            case "ToolPen": SelectTool(ToolKind.Pen); break;
+            case "ToolHighlighter": SelectTool(ToolKind.Highlighter); break;
+            case "ToolEraser": SelectTool(ToolKind.Eraser); break;
+            case "ToolLasso": SelectTool(ToolKind.Lasso); break;
+            case "ToolText": SelectTool(ToolKind.Text); break;
+            case "ToolShapes": SelectTool(ToolKind.Shapes); break;
+            case "ToolFill": SelectTool(ToolKind.Fill); break;
+            case "ToolNote": SelectTool(ToolKind.Note); break;
+            case "ToolTape": SelectTool(ToolKind.Tape); break;
+            case "ToolRuler": ToggleRuler(); break;
+            case "ToolInsertSpace": SelectTool(ToolKind.InsertSpace); break;
             case "ExportPdf": Run(ExportPageAsync()); break;
             case "QuickSwitch": OpenCommandPalette(PaletteTab.All, fromKeyboard: true); break;
             case "ToggleSidebar": ToggleNavigator(fromKeyboard: true); break;
@@ -1970,23 +2152,27 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         var (pages, tags) = await _storage.Read(s => (s.ListAllPagesWithContext(), s.TagSummary()));
         var cmds = new PaletteCommand[]
         {
-            new("new-page", "New page", "Create a page in the current section", "\uE710", "Ctrl+N"),
-            new("new-section", "New section", "Create a section in the current notebook", "\uE8F1", "Ctrl+T"),
+            new("new-page", "New page", "Create a page in the current section", "\uE710", MenuKit.Shortcut("NewPage")),
+            new("new-template", "New page from a template", "To-do list, week plan, music and your own", "\uE7C3"),
+            new("new-section", "New section", "Create a section in the current notebook", "\uE8F1", MenuKit.Shortcut("NewSection")),
             new("new-notebook", "New notebook", "Create a new notebook", "\uE82D"),
-            new("toggle-nav", "Toggle navigator", "Show or hide the notebook tree", "\uE700", "Ctrl+Shift+B"),
+            new("toggle-nav", "Toggle navigator", "Show or hide the notebook tree", "\uE700", MenuKit.Shortcut("ToggleSidebar")),
             new("bg-blank", "Background: Blank paper", "Switch page background to blank", "\uE8A9"),
             new("bg-ruled", "Background: Ruled lines", "Switch page background to college ruled", "\uE8A9"),
             new("bg-grid", "Background: Squares grid", "Switch page background to 5 mm grid", "\uE8A9"),
             new("bg-dots", "Background: Dot grid", "Switch page background to 5 mm dot grid", "\uE8A9"),
-            new("focus", _focus ? "Exit focus mode" : "Focus mode", "Distraction-free canvas with mini-toolbar", "\uE740", "F11"),
+            new("focus", _focus ? "Exit focus mode" : "Focus mode", "Distraction-free canvas with mini-toolbar", "\uE740", MenuKit.Shortcut("FullPage")),
             new("toggle-minimap", Settings.ShowMinimap ? "Hide page minimap" : "Show page minimap", "Corner overview for zoomed/large pages", "\uE707"),
             new("toggle-tabs", Settings.ShowSectionTabs ? "Hide section tabs bar" : "Show section tabs bar", "Optional horizontal section strip", "\uE7C3"),
             new("dock-top", "Move toolbar to Top", "Horizontal floating dock at top", "\uE74A"),
             new("dock-bottom", "Move toolbar to Bottom", "Horizontal floating dock at bottom", "\uE74B"),
             new("dock-left", "Move toolbar to Left (right-handed)", "Vertical floating dock on left", "\uE76B"),
             new("dock-right", "Move toolbar to Right (left-handed)", "Vertical floating dock on right", "\uE76C"),
-            new("export-page", "Export current page", "Export to PDF / PNG / SVG", "\uEA90", "Ctrl+Shift+E"),
+            new("export-page", "Export current page", "Export to PDF / PNG / SVG", "\uEA90", MenuKit.Shortcut("ExportPdf")),
+            new("side-by-side", SideOpen ? "Close the page at the side" : "Two pages side by side", "Read or copy from one page while writing on another", "\uE89F"),
+            new("layers", "Layers", "Hide, lock and order the layers of this page", "\uE81E"),
             new("page-setup", "Page setup…", "Configure paper size, mode & colors", "\uE7C3"),
+            new("recycle-bin", "Recycle bin", "Restore deleted pages, sections and notebooks", "\uE74D"),
             new("settings", "Open Settings", "Preferences, pen presets & shortcuts", "\uE713"),
         };
         PaletteControl.Open(tab, pages, tags, _tags, cmds, fromKeyboard);
@@ -1997,6 +2183,9 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         switch (id)
         {
             case "new-page": Run(NewPageAsync(0)); break;
+            case "side-by-side": ToggleSide(); break;
+            case "layers": ToggleLayers(); break;
+            case "new-template": Run(NewPageFromTemplateAsync()); break;
             case "new-section": Run(NewSectionAsync()); break;
             case "new-notebook": Run(NewNotebookAsync()); break;
             case "toggle-nav": ToggleNavigator(); break;
@@ -2021,6 +2210,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             case "dock-right": ApplyDock(DockSide.Right, animate: true); _lastEffectiveDock = DockSide.Right; _settings.SaveSoon(); break;
             case "export-page": Run(ExportPageAsync()); break;
             case "page-setup": Run(PageSetupAsync()); break;
+            case "recycle-bin": Run(RecycleBinAsync()); break;
             case "settings": Run(SettingsDialogAsync()); break;
         }
     }
@@ -2029,14 +2219,16 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         var def = _tags.Values.FirstOrDefault(t => t.Shortcut == shortcut);
         if (def is null) return;
-        if (_editor is { IsEditing: true }) _editor.ToggleTag(def.Id);
-        else _engine?.TagAtCursor(def.Id);
+        if (ActingEditor is { IsEditing: true }) ActingEditor.ToggleTag(def.Id);
+        else Acting?.TagAtCursor(def.Id);
     }
 
     private static void CopyTextToClipboard(string text)
     {
         var data = new DataPackage();
-        data.SetText(text);
+        // The marker tells a later paste that the newest thing copied is Nib's own ink, notes or pictures.
+        data.SetData(SelectionFormat, "1");
+        if (text.Length > 0) data.SetText(text);
         Clipboard.SetContent(data);
     }
 
@@ -2050,12 +2242,32 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     // IInkEngineHost
     // =====================================================================================
 
-    public void OnUndoStateChanged(bool canUndo, bool canRedo) => _toolbar.SetUndoState(canUndo, canRedo);
+    public void OnUndoStateChanged(bool canUndo, bool canRedo)
+    {
+        _mainUndo = (canUndo, canRedo);
+        if (SideActive) return;
+        _toolbar.SetUndoState(canUndo, canRedo);
+        RefreshLayers();
+    }
 
     private double _lastSelLeft = double.NaN, _lastSelTop = double.NaN;
     private bool _selectionBelow;
 
     public void OnSelectionChanged(Rect? bounds)
+    {
+        if (!SideActive) ShowSelectionBar(bounds);
+    }
+
+    /// <summary>Would a bar placed there lie under the floating toolbar?</summary>
+    private bool UnderToolbar(double x, double y, double w, double h)
+    {
+        if (EdgeToolbarHost.Visibility != Visibility.Visible || EdgeToolbarHost.ActualWidth <= 0) return false;
+        var p = EdgeToolbarHost.TransformToVisual(PageHost).TransformPoint(new Point(0, 0));
+        return x < p.X + EdgeToolbarHost.ActualWidth && x + w > p.X && y < p.Y + EdgeToolbarHost.ActualHeight + 4 && y + h + 4 > p.Y;
+    }
+
+    /// <summary>The bar of the selection on the page being worked on; <paramref name="bounds"/> are in the page area.</summary>
+    private void ShowSelectionBar(Rect? bounds)
     {
         if (bounds is not { } r)
         {
@@ -2063,21 +2275,28 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             return;
         }
         bool wasHidden = SelectionBar.Visibility != Visibility.Visible || UiAnimator.IsHiding(SelectionBar);
-        BuildSelectionBar();
+        bool rebuilt = BuildSelectionBar();
         if (SelectionBar.Visibility != Visibility.Visible)
         {
             UiAnimator.SetOpacity(SelectionBar, 0f);
             SelectionBar.Visibility = Visibility.Visible;
         }
-        if (SelectionBar.ActualWidth <= 0 && SelectionBar.DesiredSize.Width <= 0)
+        if (rebuilt || (SelectionBar.ActualWidth <= 0 && SelectionBar.DesiredSize.Width <= 0))
             SelectionBar.Measure(new Size(double.PositiveInfinity, double.PositiveInfinity));
-        double barW = SelectionBar.ActualWidth > 0 ? SelectionBar.ActualWidth : (SelectionBar.DesiredSize.Width > 0 ? SelectionBar.DesiredSize.Width : 280);
+        double barW = !rebuilt && SelectionBar.ActualWidth > 0 ? SelectionBar.ActualWidth : (SelectionBar.DesiredSize.Width > 0 ? SelectionBar.DesiredSize.Width : 280);
         double barH = SelectionBar.ActualHeight > 0 ? SelectionBar.ActualHeight : (SelectionBar.DesiredSize.Height > 0 ? SelectionBar.DesiredSize.Height : 40);
         bool belowSelection = false;
-        double top = r.Y - barH - 40;
-        if (top < 8) { top = r.Y + r.Height + 16; belowSelection = true; }
-        _selectionBelow = belowSelection;
         double left = Math.Clamp(r.X + r.Width / 2 - barW / 2, 8, Math.Max(8, PageHost.ActualWidth - barW - 8));
+        double top = r.Y - barH - 40;
+        if (top < 8 || UnderToolbar(left, top, barW, barH)) { top = r.Y + r.Height + 16; belowSelection = true; }
+        // A selection that reaches behind the toolbar: next to the toolbar, on the side with the room.
+        if (belowSelection && UnderToolbar(left, top, barW, barH))
+        {
+            var bar = EdgeToolbarHost.TransformToVisual(PageHost).TransformPoint(new Point(0, 0));
+            double after = bar.Y + EdgeToolbarHost.ActualHeight + 8;
+            top = after + barH + 8 <= PageHost.ActualHeight ? after : bar.Y - barH - 8;
+        }
+        _selectionBelow = belowSelection;
         double clampedTop = Math.Clamp(top, 8, Math.Max(8, PageHost.ActualHeight - barH - 8));
         if (double.IsNaN(_lastSelLeft) || Math.Abs(left - _lastSelLeft) >= 0.25 || Math.Abs(clampedTop - _lastSelTop) >= 0.25)
         {
@@ -2091,11 +2310,54 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private bool _selectionBarBuilt;
 
-    private void BuildSelectionBar()
+    private (bool Ink, bool Notes, bool Picture, bool Crop, uint Paper, bool Edit, uint Tape, bool Lifted) _selectionBarFor;
+
+    /// <summary>Builds the bar when the kind of selection changed. True when it did, so its size has to be measured again.</summary>
+    private bool BuildSelectionBar()
     {
-        if (_selectionBarBuilt) return;
+        var info = Acting?.SelectionInfo ?? SelectionInfo.None;
+        var wanted = (info.Strokes > 0, info.Notes > 0, info.SinglePicture != 0, info.Cropping, info.NoteColor, info.EditableText != 0, info.TapeColor, info.TapeLifted);
+        if (_selectionBarBuilt && wanted == _selectionBarFor) return false;
         _selectionBarBuilt = true;
+        _selectionBarFor = wanted;
+        SelectionBarItems.Children.Clear();
         bool dark = Root.ActualTheme == ElementTheme.Dark;
+        if (info.Cropping)
+        {
+            AddBarButton("\uE711", "Cancel crop (Esc)", () => Acting?.EndCrop(keep: false));
+            AddBarButton("\uE73E", "Crop (Enter)", () => Acting?.EndCrop(keep: true));
+            return true;
+        }
+        if (info.Strokes > 0)
+        {
+            AddInkColors(dark);
+            AddBarDivider();
+        }
+        if (info.Notes > 0) SelectionBarItems.Children.Add(BuildNoteColorButton(info.NoteColor, dark));
+        if (info.EditableText != 0) AddBarButton("\uE70F", "Edit text (Enter, or tap it again)", () => Acting?.EditSelectedText());
+        if (info.Tapes > 0)
+        {
+            SelectionBarItems.Children.Add(BuildTapeColorButton(info.TapeColor, dark));
+            AddBarButton("\uE890", info.TapeLifted ? "Cover again" : "Peek under the tape", () => Acting?.PeekTape());
+        }
+        if (info.SinglePicture != 0) AddBarButton("\uE7A8", "Crop", () => Acting?.BeginCrop());
+        if (info.Notes > 0 || info.SinglePicture != 0 || info.Tapes > 0 || info.EditableText != 0) AddBarDivider();
+        AddBarButton("\uE8C8", MenuKit.WithShortcut("Copy", "Copy"), () => Acting?.CopySelection(CopyTextToClipboard));
+        AddBarButton("\uE8C6", MenuKit.WithShortcut("Cut", "Cut"), () => Acting?.CutSelection(CopyTextToClipboard));
+        var more = AddBarButton("\uE712", "More", () => { });
+        more.Click += (_, _) =>
+        {
+            var menu = new MenuFlyout();
+            FillArrangeMenu(menu);
+            menu.ShowAt(more);
+        };
+        AddBarDivider();
+        AddBarButton("\uE74D", MenuKit.WithShortcut("Delete", "Delete"), () => Acting?.DeleteSelection(), tintArgb: 0xFFE04848);
+        return true;
+    }
+
+    private void AddInkColors(bool dark)
+    {
         var ring = DesignTokens.SwatchRing(dark);
         foreach (uint c in ToolFlyouts.PenColors.Take(6))
         {
@@ -2116,15 +2378,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             AutomationProperties_SetName(b, hexName);
             uint color = c;
             UiAnimator.AttachPressFeedback(b, 0.92f);
-            b.Click += (_, _) => _engine?.RecolorSelection(color);
+            b.Click += (_, _) => Acting?.RecolorSelection(color);
             SelectionBarItems.Children.Add(b);
         }
         SelectionBarItems.Children.Add(BuildSelectionColorButton(dark));
-        AddBarDivider();
-        AddBarButton("\uE8C8", "Copy (Ctrl+C)", () => _engine?.CopySelection(CopyTextToClipboard));
-        AddBarButton("\uE8C6", "Cut (Ctrl+X)", () => _engine?.CutSelection(CopyTextToClipboard));
-        AddBarDivider();
-        AddBarButton("\uE74D", "Delete (Del)", () => _engine?.DeleteSelection(), tintArgb: 0xFFE04848);
     }
 
     /// <summary>Selection bar "More colors": recent colors, eyedropper and full picker. The choice applies once, as one undo step.</summary>
@@ -2145,9 +2402,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             uint? chosen = null;
             var flyout = new Flyout();
             var root = new StackPanel { Spacing = 10, Width = 300 };
+            DesignTokens.ApplyDynamicAccentResources(root);
             root.Children.Add(AdvancedColorPicker.Create(Settings.RecentColors.Count > 0 ? Settings.RecentColors[0] : ToolFlyouts.PenColors[2],
                 c => chosen = c,
-                () => ArmEyedropper(c => _engine?.RecolorSelection(c), "Tap any ink or fill to recolor the selection with its color"),
+                () => ArmEyedropper(c => Acting?.RecolorSelection(c), "Tap any ink or fill to recolor the selection with its color"),
                 out _, expanded: true));
             var apply = new Button { Content = "Recolor selection", HorizontalAlignment = HorizontalAlignment.Right, CornerRadius = new CornerRadius(6) };
             apply.Click += (_, _) => flyout.Hide();
@@ -2158,7 +2416,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             {
                 if (chosen is { } c)
                 {
-                    _engine?.RecolorSelection(c);
+                    Acting?.RecolorSelection(c);
                     AdvancedColorPicker.Remember(c);
                 }
             };
@@ -2174,7 +2432,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         Fill = Toolbar.Divider(), VerticalAlignment = VerticalAlignment.Center,
     });
 
-    private void AddBarButton(string glyph, string name, Action a, uint? tintArgb = null)
+    private Button AddBarButton(string glyph, string name, Action a, uint? tintArgb = null)
     {
         var icon = new FontIcon { Glyph = glyph, FontSize = 14 };
         if (tintArgb is { } tint) icon.Foreground = new SolidColorBrush(Colors2D.From(tint));
@@ -2185,6 +2443,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         UiAnimator.AttachPressFeedback(b, 0.92f);
         b.Click += (_, _) => a();
         SelectionBarItems.Children.Add(b);
+        return b;
     }
 
     private static void AutomationProperties_SetName(DependencyObject o, string name) =>
@@ -2216,7 +2475,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         bool lenChanged = label.Length != _lastZoomLabelLen;
         _lastZoomLabelLen = label.Length;
         if (_hoveringZoom)
-            ToolTipService.SetToolTip(ZoomButton, $"Zoom ({label}) · Ctrl+Alt+Plus / Ctrl+Alt+Minus / Ctrl+Alt+0");
+            ToolTipService.SetToolTip(ZoomButton, ZoomToolTip());
 
         if (!allowShow || Stopwatch.GetTimestamp() < _zoomSuppressUntilTicks) return;
         if (ZoomButton.Visibility != Visibility.Visible || UiAnimator.IsHiding(ZoomButton))
@@ -2243,21 +2502,24 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         SyncZoomIndicator(view.Zoom, allowShow: true);
     }
 
-    public void OnContextMenuRequested(Point position, bool hasSelection, bool canPaste)
+    public void OnContextMenuRequested(Point position, bool hasSelection, bool canPaste) => ShowPageMenu(position, hasSelection, canPaste);
+
+    private void ShowPageMenu(Point position, bool hasSelection, bool canPaste)
     {
         // Windows' standard clipboard order (Cut, Copy, Paste) with shortcuts; Delete, the destructive one, ends its group.
         var menu = new MenuFlyout();
         if (hasSelection)
         {
-            MenuKit.Item(menu, "Cut", "\uE8C6", () => _engine?.CutSelection(CopyTextToClipboard), "Cut");
-            MenuKit.Item(menu, "Copy", "\uE8C8", () => _engine?.CopySelection(CopyTextToClipboard), "Copy");
+            MenuKit.Item(menu, "Cut", "\uE8C6", () => Acting?.CutSelection(CopyTextToClipboard), "Cut");
+            MenuKit.Item(menu, "Copy", "\uE8C8", () => Acting?.CopySelection(CopyTextToClipboard), "Copy");
         }
-        MenuKit.Item(menu, "Paste", "\uE77F", () => _engine?.Paste(), "Paste", enabled: canPaste);
-        if (hasSelection) MenuKit.Item(menu, "Delete", "\uE74D", () => _engine?.DeleteSelection(), "Delete");
+        MenuKit.Item(menu, "Paste", "\uE77F", () => Run(PasteAsync()), "Paste", enabled: canPaste || ClipboardHasSomething());
+        if (hasSelection) MenuKit.Item(menu, "Delete", "\uE74D", () => Acting?.DeleteSelection(), "Delete");
         MenuKit.Separator(menu);
+        FillContextMenu(menu, hasSelection);
         MenuKit.Item(menu, "Type text here", "\uE8D2", () => SelectTool(ToolKind.Text));
         MenuKit.Item(menu, "Insert space", "\uE75B", () => SelectTool(ToolKind.InsertSpace));
-        menu.ShowAt(InkPanel, position);
+        menu.ShowAt(ActingPanel, position);
     }
 
     private void SelectTool(ToolKind kind)
@@ -2277,8 +2539,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     public void OnPageShown(long pageId, string title, PageLayout layout)
     {
-        _titleTimer?.Stop();
-        _titleCanceled = false;
+        if (!SideActive) RefreshLayers(now: true);
         _currentLayout = layout;
         _zoomSuppressUntilTicks = Stopwatch.GetTimestamp() + Stopwatch.Frequency / 2;
         _lastHScrollVal = double.NaN;
@@ -2293,13 +2554,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
             ZoomButton.Visibility = Visibility.Collapsed;
             QueuePassthroughUpdate();
         }
-        _suppressTitle = true;
-        TitleBox.Text = title;
-        _suppressTitle = false;
-        Title = string.IsNullOrWhiteSpace(title) ? "Nib" : $"{title} – Nib";
-        _pageTitle = title;
-        _toolbar.NavLabel = string.IsNullOrWhiteSpace(title) ? "Untitled page" : title;
+        // The title box already shows this page's title (OpenPage): a title being typed before the page arrived stays.
+        if (pageId != _titlePageId || !TitleHasPendingEdit) ShowTitle(pageId, title);
         NavigatorControl.SetActive(_notebook?.Id ?? 0, _section?.Id ?? 0, pageId);
+        if (SideActive) return;
         UiAnimator.Cancel(SelectionBar);
         SelectionBar.Visibility = Visibility.Collapsed;
     }
@@ -2521,7 +2779,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private bool CanCanvasConsumeKey(bool isSpace)
     {
-        if (_editor is { IsEditing: true } || PaletteControl.IsOpen) return false;
+        if (ActingEditor is { IsEditing: true } || PaletteControl.IsOpen) return false;
         if (Root.XamlRoot is null || VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot).Count > 0) return false;
         var focused = FocusManager.GetFocusedElement(Root.XamlRoot);
         if (focused is TextBox or RichEditBox or PasswordBox or NumberBox or ComboBox or Slider or ListViewBase or ListViewItem or ToggleSwitch)
@@ -2530,20 +2788,23 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         return true;
     }
 
-    private static bool AnyModifierHeld()
+    private static bool AnyModifierHeld() => HeldModifiers() != VirtualKeyModifiers.None;
+
+    private static VirtualKeyModifiers HeldModifiers()
     {
         static bool Down(VirtualKey k) => InputKeyboardSource.GetKeyStateForCurrentThread(k).HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
-        return Down(VirtualKey.Control) || Down(VirtualKey.Menu) || Down(VirtualKey.Shift);
+        return (Down(VirtualKey.Control) ? VirtualKeyModifiers.Control : 0) | (Down(VirtualKey.Menu) ? VirtualKeyModifiers.Menu : 0)
+            | (Down(VirtualKey.Shift) ? VirtualKeyModifiers.Shift : 0) | (Down(VirtualKey.LeftWindows) || Down(VirtualKey.RightWindows) ? VirtualKeyModifiers.Windows : 0);
     }
 
     private void OnRootPreviewKeyDown(object sender, KeyRoutedEventArgs e)
     {
-        if (_engine is null) return;
+        if (Acting is null) return;
         if (e.Key == VirtualKey.Space)
         {
             if (CanCanvasConsumeKey(isSpace: true))
             {
-                _engine.SetPanModifier(true);
+                Acting.SetPanModifier(true);
                 e.Handled = true;
             }
             return;
@@ -2561,25 +2822,63 @@ public sealed partial class MainWindow : Window, IInkEngineHost
                 case VirtualKey.Number5 or VirtualKey.NumberPad5: SelectTool(ToolKind.Text); e.Handled = true; return;
                 case VirtualKey.Number6 or VirtualKey.NumberPad6: SelectTool(ToolKind.Shapes); e.Handled = true; return;
                 case VirtualKey.Number7 or VirtualKey.NumberPad7: SelectTool(ToolKind.Fill); e.Handled = true; return;
+                case VirtualKey.Number8 or VirtualKey.NumberPad8: SelectTool(ToolKind.Note); e.Handled = true; return;
+                case VirtualKey.Number9 or VirtualKey.NumberPad9: ToggleRuler(); e.Handled = true; return;
+                case VirtualKey.Enter when Acting.SelectionInfo.Cropping: Acting.EndCrop(keep: true); e.Handled = true; return;
+                case VirtualKey.Escape when Acting.SelectionInfo.Cropping: Acting.EndCrop(keep: false); e.Handled = true; return;
+                case VirtualKey.Escape when !Acting.SelectionInfo.IsEmpty: Acting.Deselect(); e.Handled = true; return;
+                case VirtualKey.Back when !Acting.SelectionInfo.IsEmpty: Acting.DeleteSelection(); e.Handled = true; return;
+                case VirtualKey.Enter or VirtualKey.F2 when Acting.SelectionInfo.EditableText != 0: Acting.EditSelectedText(); e.Handled = true; return;
             }
+        }
+        if (_toolKeys.TryGetValue((HeldModifiers(), e.Key), out var tool)) { RunAction(tool); e.Handled = true; return; }
+        if (!Acting.SelectionInfo.IsEmpty && !Acting.SelectionInfo.Cropping && e.Key is VirtualKey.Left or VirtualKey.Right or VirtualKey.Up or VirtualKey.Down)
+        {
+            float by = HeldModifiers() == VirtualKeyModifiers.Shift ? 20f : 2f;
+            var (dx, dy) = e.Key switch { VirtualKey.Left => (-by, 0f), VirtualKey.Right => (by, 0f), VirtualKey.Up => (0f, -by), _ => (0f, by) };
+            Acting.NudgeSelection(dx, dy);
+            e.Handled = true;
+            return;
         }
 
         const float step = 96f;
         switch (e.Key)
         {
-            case VirtualKey.Left: _engine.ScrollBy(step, 0); e.Handled = true; break;
-            case VirtualKey.Right: _engine.ScrollBy(-step, 0); e.Handled = true; break;
-            case VirtualKey.Up: _engine.ScrollBy(0, step); e.Handled = true; break;
-            case VirtualKey.Down: _engine.ScrollBy(0, -step); e.Handled = true; break;
+            case VirtualKey.Left: Acting.ScrollBy(step, 0); e.Handled = true; break;
+            case VirtualKey.Right: Acting.ScrollBy(-step, 0); e.Handled = true; break;
+            case VirtualKey.Up: Acting.ScrollBy(0, step); e.Handled = true; break;
+            case VirtualKey.Down: Acting.ScrollBy(0, -step); e.Handled = true; break;
         }
     }
 
     private void OnRootPreviewKeyUp(object sender, KeyRoutedEventArgs e)
     {
-        if (e.Key == VirtualKey.Space) _engine?.SetPanModifier(false);
+        if (e.Key == VirtualKey.Space) EachEngine(x => x.SetPanModifier(false));
     }
 
     private bool _toastPaused;
+
+    private void ToastAction_Click(object sender, RoutedEventArgs e)
+    {
+        var act = _toastAct;
+        _toastAct = null;
+        HideToast();
+        act?.Invoke();
+    }
+
+    private void HideToast()
+    {
+        _toastTimer?.Stop();
+        UiAnimator.HideOverlay(Toast, slideY: 8f, originX: 0.5f, originY: 1f, scaleFromOrigin: true);
+    }
+
+    // The mouse over a message with a button holds it there.
+    private void Toast_PointerEntered(object sender, PointerRoutedEventArgs e) => _toastTimer?.Stop();
+
+    private void Toast_PointerExited(object sender, PointerRoutedEventArgs e)
+    {
+        if (Toast.Visibility == Visibility.Visible && !UiAnimator.IsHiding(Toast)) _toastTimer?.Start();
+    }
 
     /// <summary>
     /// A toast never expires while Nib is in the background (Sonner's rule: a message nobody saw wasn't delivered). It holds
@@ -2603,11 +2902,20 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     /// <summary>Read time for a toast: ~1 s to notice plus ~40 ms per character (≈25 chars/s), clamped to 1.6–5 s.</summary>
     private static int ToastReadMs(string message) => Math.Clamp(1000 + 40 * (message?.Length ?? 0), 1600, 5000);
 
-    private void ShowToast(string message, int milliseconds = 0)
+    private void ShowToast(string message, int milliseconds = 0) => ShowToast(message, milliseconds, null, null);
+
+    private Action? _toastAct;
+
+    /// <summary>A message with something to do about it, such as Undo.</summary>
+    private void ShowToast(string message, int milliseconds, string? action, Action? act)
     {
         if (milliseconds <= 0) milliseconds = ToastReadMs(message);
         _toastPaused = false;
         ToastText.Text = message;
+        _toastAct = act;
+        ToastAction.Content = action;
+        ToastAction.Visibility = act is null ? Visibility.Collapsed : Visibility.Visible;
+        Toast.IsHitTestVisible = act is not null; // only then it is in the way of the page
         if (Toast.Visibility == Visibility.Visible && !UiAnimator.IsHiding(Toast))
             UiAnimator.PulseSelect(Toast, pressScale: 0.97f);
         else
@@ -2652,10 +2960,10 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         try
         {
-            _editor?.Commit();
+            CommitText();
             _windows.SavePlacement();
             _settings.SaveNow();
-            _engine?.FlushAndWait(TimeSpan.FromSeconds(3));
+            EachEngine(x => x.FlushAndWait(TimeSpan.FromSeconds(3)));
         }
         catch (Exception e) { CrashLog.Write(e); }
     }
@@ -2664,7 +2972,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     // Inline-editable Page Title
     // =====================================================================================
 
-    private bool _titleFocused, _titleCanceled;
+    private bool _titleFocused;
 
     private void TitleEditFrame_PointerEntered(object sender, PointerRoutedEventArgs e)
     {
@@ -2687,7 +2995,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     private void TitleBox_GotFocus(object sender, RoutedEventArgs e)
     {
         _titleFocused = true;
-        _titleCanceled = false;
+        _titleAtFocus = _pageTitle;
         bool dark = Root.ActualTheme == ElementTheme.Dark;
         TitleEditFrame.BorderBrush = DesignTokens.AccentBrush(dark);
         TitleEditFrame.Background = DesignTokens.InputWellFocused(dark);
@@ -2701,11 +3009,6 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         TitleEditFrame.BorderBrush = _clearBrush;
         TitleEditFrame.Background = _clearBrush;
         UiAnimator.FadeOpacity(TitleEditCue, 0f, isMicro: true);
-        if (_titleCanceled)
-        {
-            _titleCanceled = false;
-            return;
-        }
         CommitTitle();
     }
 
@@ -2720,11 +3023,9 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         }
         else if (e.Key == VirtualKey.Escape)
         {
-            _titleTimer?.Stop();
-            _titleCanceled = true;
-            _suppressTitle = true;
-            TitleBox.Text = _pageTitle;
-            _suppressTitle = false;
+            // Back to the title from before this edit: the pause timer may have saved part of it already.
+            TitleBox.Text = _titleAtFocus;
+            CommitTitle();
             if (!InkPanel.Focus(FocusState.Programmatic))
                 SettingsButton.Focus(FocusState.Programmatic);
             e.Handled = true;
@@ -2733,25 +3034,57 @@ public sealed partial class MainWindow : Window, IInkEngineHost
 
     private void TitleBox_TextChanged(object sender, TextChangedEventArgs e)
     {
-        if (_suppressTitle) return;
-        _titleCanceled = false;
+        // Raised later than the assignment, so compare instead of relying on a flag around it.
         _titleTimer?.Stop();
-        _titleTimer?.Start();
+        if (TitleHasPendingEdit) _titleTimer?.Start();
     }
 
+    /// <summary>The page the title box belongs to. Not always <c>_pageId</c>, which moves on before the next page is open.</summary>
+    private long _titlePageId;
+    private string _titleAtFocus = "";
+
+    private bool TitleHasPendingEdit => _titlePageId != 0 && TitleBox.Text.Trim() != _pageTitle.Trim();
+
+    /// <summary>Shows a page's stored title in the title box, the window title and the toolbar.</summary>
+    private void ShowTitle(long pageId, string title)
+    {
+        _titleTimer?.Stop();
+        _titlePageId = pageId;
+        _pageTitle = _titleAtFocus = title;
+        if (TitleBox.Text != title) TitleBox.Text = title;
+        ApplyTitleText(title);
+    }
+
+    private void ApplyTitleText(string title)
+    {
+        _toolbar.NavLabel = string.IsNullOrWhiteSpace(title) ? "Untitled page" : title;
+        Title = string.IsNullOrWhiteSpace(title) ? "Nib" : $"{title} – Nib";
+    }
+
+    /// <summary>Stores the title being edited, for the page it was typed on.</summary>
     private void CommitTitle()
     {
         _titleTimer?.Stop();
-        if (_pageId == 0) return;
+        if (!TitleHasPendingEdit) return;
         string title = TitleBox.Text.Trim();
-        _engine?.SetTitle(title);
         _pageTitle = title;
-        _toolbar.NavLabel = string.IsNullOrWhiteSpace(title) ? "Untitled page" : title;
-        Title = string.IsNullOrWhiteSpace(title) ? "Nib" : $"{title} – Nib";
-        NavigatorControl.UpdatePageTitle(_pageId, title);
+        ApplyTitleText(title);
+        NavigatorControl.UpdatePageTitle(_titlePageId, title);
+        StoreTitle(_titlePageId, title);
+    }
+
+    /// <summary>
+    /// Writes a title to the database at once, so that a reload of the navigator right after it never reads the old one, and
+    /// hands it to the page in memory (also when that page is only cached).
+    /// </summary>
+    private void StoreTitle(long pageId, string title)
+    {
+        _storage?.Write(s => s.RenamePage(pageId, title));
+        EachEngine(x => x.SetTitle(pageId, title));
+        _side?.TitleChanged(pageId, title);
         for (int i = 0; i < _pages.Count; i++)
         {
-            if (_pages[i].Id == _pageId) { _pages[i] = _pages[i] with { Title = title }; break; }
+            if (_pages[i].Id == pageId) { _pages[i] = _pages[i] with { Title = title }; break; }
         }
     }
 }

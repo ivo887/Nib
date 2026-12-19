@@ -126,6 +126,8 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
     private readonly ICanvasResourceCreator _creator;
     private CanvasPathBuilder? _builder;
     private StrokeRun _run;
+    private readonly OutlineMerger _merger = new();
+    private bool _merging;
     private readonly List<CanvasGeometry> _geometries = new(2);
     private readonly List<StrokeRun> _runs = new(2);
 
@@ -161,12 +163,16 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
         _run = run;
         _builder = new CanvasPathBuilder(_creator);
         _builder.SetFilledRegionDetermination(CanvasFilledRegionDetermination.Winding);
-        return this;
+        // A stroke that stays is tessellated once and drawn many times: as one outline that costs a fraction. The stroke being
+        // written is drawn as it comes.
+        _merging = Immediate is null;
+        return _merging ? _merger.Begin(this) : this;
     }
 
     public void EndRun()
     {
         if (_builder is null) return;
+        if (_merging) _merger.Finish();
         var geometry = CanvasGeometry.CreatePath(_builder);
         _builder.Dispose();
         _builder = null;

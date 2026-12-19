@@ -71,6 +71,57 @@ public enum PerformanceProfile : byte
     Immersive = 3,
 }
 
+/// <summary>Frame pacing &amp; power mode relative to the display refresh rate.</summary>
+public enum LowLatencyMode : byte
+{
+    /// <summary>Standard compositor-synced pacing at 100% of display refresh rate.</summary>
+    Off = 0,
+    /// <summary>Oversampled pacing at 150% of display refresh rate (e.g. 90 FPS on 60 Hz, 180 FPS on 120 Hz).</summary>
+    Fps150 = 1,
+    /// <summary>Ultra-low latency oversampled pacing at 200% of display refresh rate (e.g. 120 FPS on 60 Hz, 240 FPS on 120 Hz).</summary>
+    Fps200 = 2,
+    /// <summary>Battery saver pacing at 75% of display refresh rate (e.g. 45 FPS on 60 Hz, 90 FPS on 120 Hz) with EcoQoS and lean GPU/shell budgets.</summary>
+    BatterySaver75 = 3,
+}
+
+public static class LowLatencyRules
+{
+    public static double Multiplier(LowLatencyMode mode) => mode switch
+    {
+        LowLatencyMode.BatterySaver75 => 0.75,
+        LowLatencyMode.Fps150 => 1.5,
+        LowLatencyMode.Fps200 => 2.0,
+        _ => 1.0,
+    };
+
+    public static bool IsOversampled(LowLatencyMode mode) => mode is LowLatencyMode.Fps150 or LowLatencyMode.Fps200;
+
+    public static bool IsBatterySaver(LowLatencyMode mode) => mode == LowLatencyMode.BatterySaver75;
+
+    public static bool UsesTimerPacing(LowLatencyMode mode) =>
+        mode is LowLatencyMode.BatterySaver75 or LowLatencyMode.Fps150 or LowLatencyMode.Fps200;
+
+    public static double NormalizeHz(double refreshHz) => double.IsFinite(refreshHz) && refreshHz > 1 ? refreshHz : 60.0;
+
+    public static double TargetFps(double refreshHz, LowLatencyMode mode) =>
+        System.Math.Clamp(NormalizeHz(refreshHz) * Multiplier(mode), 24.0, 1000.0);
+
+    public static double FramePeriodMs(double refreshHz, LowLatencyMode mode) =>
+        1000.0 / TargetFps(refreshHz, mode);
+
+    public static string Describe(LowLatencyMode mode, double refreshHz)
+    {
+        double fps = TargetFps(refreshHz, mode);
+        return mode switch
+        {
+            LowLatencyMode.BatterySaver75 => $"Battery saver (75% · {fps:0} FPS)",
+            LowLatencyMode.Fps150 => $"Low latency (150% · {fps:0} FPS)",
+            LowLatencyMode.Fps200 => $"Ultra-low latency (200% · {fps:0} FPS)",
+            _ => $"Standard (100% · {NormalizeHz(refreshHz):0} Hz)",
+        };
+    }
+}
+
 /// <summary>Look of the window chrome (title bar, navigator, toolbar, menus). Pages and ink look the same in every style.</summary>
 public enum VisualStyle : byte
 {
@@ -184,9 +235,9 @@ public static class ToolbarLayout
     /// <summary>Every id the toolbar understands. "|" may appear any number of times, the rest at most once.</summary>
     public static readonly string[] AllIds =
     {
-        "pen", "pens", "add-pen", "highlighter", "eraser", "lasso", "text", "shapes", "fill",
+        "pen", "pens", "add-pen", "highlighter", "eraser", "lasso", "text", "note", "shapes", "fill", "tape", "ruler", "insert",
         "undo", "redo",
-        "zoom", "insert-space", "page-setup", "export", "focus", "sidebar", "settings",
+        "zoom", "insert-space", "layers", "side-by-side", "page-setup", "export", "focus", "sidebar", "settings",
         "nav", "exit-focus",
         "more",
     };
@@ -230,10 +281,18 @@ public static class ToolbarLayout
         "more",
     };
 
-    public static readonly string[] Default =
+    private static readonly string[] LegacyDefaultV7 =
     {
         "pen", "highlighter", "eraser", Separator,
         "lasso", "text", "shapes", "fill", Separator,
+        "undo", "redo", Separator,
+        "more",
+    };
+
+    public static readonly string[] Default =
+    {
+        "pen", "highlighter", "eraser", Separator,
+        "lasso", "text", "note", "shapes", "fill", "insert", Separator,
         "undo", "redo", Separator,
         "more",
     };
@@ -243,9 +302,10 @@ public static class ToolbarLayout
     /// Version 2 added focus mode; version 3 separated window controls; version 4 unified pen presets and Shapes;
     /// version 5 remaps legacy "snap" toggles to exclusive "shapes" so two tools never appear active at once;
     /// version 6 groups the default dock into clean ink / structure / history clusters;
-    /// version 7 adds the fill bucket right after Shapes.
+    /// version 7 adds the fill bucket right after Shapes;
+    /// version 8 adds sticky notes after Type text, and Insert (pictures, PDF, tape, ruler, saved elements).
     /// </summary>
-    public const int CurrentVersion = 7;
+    public const int CurrentVersion = 8;
 
     /// <summary>
     /// Brings an older toolbar up to date: untouched legacy defaults adopt the current layout, while custom
@@ -255,6 +315,7 @@ public static class ToolbarLayout
     {
         var raw = items as IList<string> ?? items?.ToList();
         if (raw is not null && (
+            (version < 8 && raw.SequenceEqual(LegacyDefaultV7)) ||
             (version < 6 && raw.SequenceEqual(LegacyDefaultV5)) ||
             (version < 4 && (raw.SequenceEqual(LegacyDefaultV3) || raw.SequenceEqual(LegacyDefaultV2) || raw.SequenceEqual(LegacyDefaultV1)))))
             return new List<string>(Default);
@@ -267,6 +328,11 @@ public static class ToolbarLayout
         }
         if (version < 7 && !list.Contains("fill") && list.IndexOf("shapes") is int shapes and >= 0)
             list.Insert(shapes + 1, "fill");
+        if (version < 8 && list.IndexOf("text") is int text and >= 0)
+        {
+            if (!list.Contains("note")) list.Insert(text + 1, "note");
+            if (!list.Contains("insert")) list.Insert(System.Math.Max(list.IndexOf("note"), System.Math.Max(list.IndexOf("shapes"), list.IndexOf("fill"))) + 1, "insert");
+        }
         return Normalize(list);
     }
 

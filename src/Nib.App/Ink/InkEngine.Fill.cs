@@ -126,7 +126,7 @@ internal sealed partial class InkEngine
         page.StrokeIndex.Query(RectF.FromCenter(p.X, p.Y, 0.5f, 0.5f), hits);
         Stroke? best = null;
         foreach (var s in hits)
-            if (s.IsFill && (best is null || s.Z > best.Z) && FillShape.Contains(s, p.X, p.Y)) best = s;
+            if (s.IsFill && !s.IsTape && (best is null || s.Z > best.Z) && FillShape.Contains(s, p.X, p.Y)) best = s;
         return best;
     }
 
@@ -150,7 +150,7 @@ internal sealed partial class InkEngine
     /// <summary>A snapped closed shape from the Shapes tool, filled with the fill color (when that option is on).</summary>
     private static Stroke? ShapeFillFor(Page page, ShapeKind kind, Stroke outline, ToolState tool)
     {
-        if (!tool.FillShapes || kind is ShapeKind.None or ShapeKind.Line) return null;
+        if (!tool.FillShapes || kind is ShapeKind.None or ShapeKind.Line or ShapeKind.Arrow or >= ShapeKind.Angle) return null;
         var pts = outline.Points;
         var poly = new Vector2[pts.Length];
         for (int i = 0; i < pts.Length; i++) poly[i] = new Vector2(pts[i].X, pts[i].Y);

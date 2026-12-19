@@ -23,9 +23,11 @@ internal sealed class ExportService
     private readonly IntPtr _hwnd;
     private readonly Func<IReadOnlyDictionary<int, TagDefinition>> _tags;
     private readonly Func<AppSettings> _settings;
+    private readonly ImageStore _pictures;
 
-    public ExportService(StorageService storage, IntPtr hwnd, Func<IReadOnlyDictionary<int, TagDefinition>> tags, Func<AppSettings> settings)
+    public ExportService(StorageService storage, IntPtr hwnd, Func<IReadOnlyDictionary<int, TagDefinition>> tags, Func<AppSettings> settings, ImageStore pictures)
     {
+        _pictures = pictures;
         _storage = storage;
         _hwnd = hwnd;
         _tags = tags;
@@ -75,7 +77,7 @@ internal sealed class ExportService
         foreach (var info in s.ListPages(sectionId))
         {
             var page = s.LoadPage(info.Id);
-            if (page is not null) list.Add(new ExportPage(info.DisplayTitle, page.Layout, page.Strokes.ToArray(), page.Texts.ToArray()));
+            if (page is not null) list.Add(new ExportPage(info.DisplayTitle, page.Layout, page.Strokes.ToArray(), page.Texts.ToArray()) { Images = page.Images.ToArray() });
         }
         return list;
     }
@@ -133,7 +135,7 @@ internal sealed class ExportService
         {
             var sheets = PdfExporter.Paginate(pages[p], new PdfExportOptions());
             for (int i = 0; i < sheets.Count; i++)
-                await PngExporter.WriteSheetAsync(pages[p], sheets[i], s.ExportBackground, Math.Clamp(s.PngDpi, 48, 600), tags, pathFor((p, i, sheets.Count)));
+                await PngExporter.WriteSheetAsync(pages[p], sheets[i], s.ExportBackground, Math.Clamp(s.PngDpi, 48, 600), tags, pathFor((p, i, sheets.Count)), _pictures);
         }
     }
 
@@ -150,7 +152,7 @@ internal sealed class ExportService
                 try
                 {
                     using (var w = new StreamWriter(tmp, false, new System.Text.UTF8Encoding(false)))
-                        SvgExporter.WriteSheet(pages[p], sheets[i], s.ExportBackground, outliner, w, pages[p].Title);
+                        SvgExporter.WriteSheet(pages[p], sheets[i], s.ExportBackground, outliner, w, pages[p].Title, images: new ImageStore.Exporter(_pictures));
                     File.Move(tmp, path, overwrite: true);
                 }
                 catch
@@ -169,7 +171,7 @@ internal sealed class ExportService
         try
         {
             using (var f = File.Create(tmp))
-                PdfExporter.Export(pages, f, new PdfExportOptions { Title = title, IncludeBackground = includeBackground }, outliner);
+                PdfExporter.Export(pages, f, new PdfExportOptions { Title = title, IncludeBackground = includeBackground }, outliner, images: new ImageStore.Exporter(_pictures));
             File.Move(tmp, path, overwrite: true);
         }
         catch
@@ -181,7 +183,7 @@ internal sealed class ExportService
 
     // ---------------------------------------------------------------- backup
 
-    /// <summary>Writes every notebook to a single .nibpkg (a zip holding a consistent database snapshot).</summary>
+    /// <summary>Writes every notebook to a single .nibpkg (see <see cref="BackupArchive"/>).</summary>
     public async Task<string?> BackUpAll(InkEngine engine)
     {
         await engine.SnapshotCurrentPage(); // flush the page being edited
@@ -191,19 +193,7 @@ internal sealed class ExportService
         try
         {
             await _storage.Write(s => s.BackupTo(snapshot));
-            await Task.Run(() =>
-            {
-                string tmp = path + ".tmp";
-                if (File.Exists(tmp)) File.Delete(tmp);
-                using (var zip = ZipFile.Open(tmp, ZipArchiveMode.Create))
-                {
-                    zip.CreateEntryFromFile(snapshot, "notebooks.db", CompressionLevel.Optimal);
-                    var manifest = zip.CreateEntry("manifest.txt");
-                    using var w = new StreamWriter(manifest.Open());
-                    w.Write($"Nib backup\ncreated={DateTimeOffset.Now:O}\napp=Nib\n");
-                }
-                File.Move(tmp, path, overwrite: true);
-            });
+            await Task.Run(() => BackupPackage.Write(snapshot, path, DateTime.Now));
         }
         finally { try { File.Delete(snapshot); } catch (IOException) { } }
         return path;

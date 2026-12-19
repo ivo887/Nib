@@ -4,7 +4,18 @@ using System.Numerics;
 
 namespace Nib.Core.Ink;
 
-public enum ShapeKind : byte { None = 0, Line, Ellipse, Circle, Triangle, Rectangle, Square, Polygon }
+public enum ShapeKind : byte
+{
+    None = 0, Line, Ellipse, Circle, Triangle, Rectangle, Square, Polygon, Arrow,
+    RoundedRectangle, Diamond, Parallelogram, Trapezoid, Kite, Pentagon, Hexagon, Heptagon, Octagon, Star, Cross, BlockArrow, House, Chevron, Lightning,
+    Heart, Moon, Teardrop, HalfCircle, Pie, Leaf, Infinity, Shield, SpeechBubble, Cloud, Flower,
+    Angle, Arc, Curve, Wave, Zigzag, Spiral, Brace,
+    /// <summary>An arrow whose shaft is not one straight line: the vertices are the shaft, the head is added with <see cref="ShapeRecognizer.WithHeads"/>.</summary>
+    CurvedArrow,
+}
+
+/// <summary>Which ends of a straight line get an arrow head.</summary>
+public enum LineEnds : byte { None = 0, End = 1, Both = 2 }
 
 /// <summary>A recognized shape: its corner points (or ellipse outline samples) and whether it is closed.</summary>
 public readonly record struct ShapeResult(ShapeKind Kind, Vector2[] Vertices, bool Closed)
@@ -14,11 +25,12 @@ public readonly record struct ShapeResult(ShapeKind Kind, Vector2[] Vertices, bo
 }
 
 /// <summary>
-/// Turns a hand-drawn stroke into a clean shape ("hold at the end to snap"): straight line (with 0/45/90 degree
-/// angle snapping), circle, ellipse, triangle, rectangle or square. Pure geometry in page units, no UI.
+/// Turns a hand-drawn stroke into a clean shape ("hold at the end to snap"): lines, arrows, curves, round shapes, polygons,
+/// stars and outlines such as a heart or a cloud (see ShapeFits.cs and <see cref="ShapeCatalog"/>). Every way to read the
+/// stroke is tried, and the one that lies closest to it wins. Pure geometry in page units, no UI.
 /// A stroke that does not clearly match any shape is left alone (result <see cref="ShapeKind.None"/>).
 /// </summary>
-public static class ShapeRecognizer
+public static partial class ShapeRecognizer
 {
     /// <summary>Marks smaller than this (page units) are dots or ticks, not shapes.</summary>
     public const float MinSize = 14f;
@@ -32,8 +44,6 @@ public static class ShapeRecognizer
     private const float Deg2Rad = MathF.PI / 180f;
 
     [ThreadStatic] private static List<Vector2>? t_dedupe;
-    [ThreadStatic] private static List<Vector2>? t_ring;
-    [ThreadStatic] private static bool[]? t_keep;
 
     public static ShapeResult Recognize(ReadOnlySpan<InkPoint> points, bool snapAngles = true)
     {
@@ -47,18 +57,68 @@ public static class ShapeRecognizer
 
         float chord = Vector2.Distance(p[0], p[^1]);
         if (chord > 0.2f * length) return RecognizeOpen(p, length, chord, snapAngles);
-        return RecognizeClosed(p, length, size, snapAngles);
+        return RecognizeClosed(p, size, snapAngles);
     }
 
     // ---- open strokes: lines -------------------------------------------------------------------
 
     private static ShapeResult RecognizeOpen(List<Vector2> p, float length, float chord, bool snapAngles)
     {
-        if (chord < 0.8f * length) return ShapeResult.None;
         float dev = MaxDeviationFromChord(p);
-        if (dev > 0.09f * chord) return ShapeResult.None;
+        if (chord < 0.8f * length || dev > 0.09f * chord) return RecognizeArrow(p, snapAngles) is { IsShape: true } arrow ? arrow : RecognizeOpenPath(p, snapAngles);
+        if (dev > 0.045f * chord && ShallowArc(p, snapAngles) is { } arc) return arc;
         var end = SnapEndpoint(p[0], p[^1], snapAngles);
         return new ShapeResult(ShapeKind.Line, new[] { p[0], end }, false);
+    }
+
+    /// <summary>An arrow drawn in one go: a straight shaft to the tip, then a head that goes back on both sides of it.</summary>
+    private static ShapeResult RecognizeArrow(List<Vector2> p, bool snapAngles)
+    {
+        int tip = 0;
+        float shaft = 0;
+        for (int i = 1; i < p.Count; i++)
+        {
+            // The pen comes back to the tip between the two sides of the head: the first visit ends the shaft.
+            float d = Vector2.Distance(p[0], p[i]);
+            if (d > shaft * 1.02f) { shaft = d; tip = i; }
+        }
+        if (shaft < 2 * MinSize || tip < 2 || tip >= p.Count - 2) return ShapeResult.None;
+        var along = (p[tip] - p[0]) / shaft;
+        var side = new Vector2(-along.Y, along.X);
+        float shaftLength = 0;
+        for (int i = 1; i <= tip; i++)
+        {
+            shaftLength += Vector2.Distance(p[i - 1], p[i]);
+            if (MathF.Abs(Vector2.Dot(p[i] - p[0], side)) > 0.09f * shaft) return ShapeResult.None;
+        }
+        if (shaft < 0.9f * shaftLength) return ShapeResult.None;
+        float left = 0, right = 0;
+        for (int i = tip + 1; i < p.Count; i++)
+        {
+            var d = p[i] - p[tip];
+            if (d.Length() > 0.5f * shaft) return ShapeResult.None;
+            float s = Vector2.Dot(d, side);
+            left = MathF.Min(left, s);
+            right = MathF.Max(right, s);
+        }
+        float least = MathF.Max(3f, 0.05f * shaft);
+        if (-left < least || right < least) return ShapeResult.None;
+        return new ShapeResult(ShapeKind.Arrow, new[] { p[0], SnapEndpoint(p[0], p[tip], snapAngles) }, false);
+    }
+
+    /// <summary>The path of a line with arrow heads, drawn without lifting the pen. Heads grow with the pen but stay shorter than the line.</summary>
+    public static Vector2[] LinePath(Vector2 a, Vector2 b, LineEnds ends, float penWidth)
+    {
+        float length = Vector2.Distance(a, b);
+        if (ends == LineEnds.None || !(length > 1f)) return new[] { a, b };
+        var along = (b - a) / length;
+        float head = MathF.Min(MathF.Max(penWidth, 0f) * 3.2f + 9f, length * (ends == LineEnds.Both ? 0.4f : 0.6f));
+        var back = along * (head * 0.87f);
+        var side = new Vector2(-along.Y, along.X) * (head * 0.5f);
+        var atEnd = new[] { b, b - back + side, b, b - back - side };
+        return ends == LineEnds.Both
+            ? new[] { a + back + side, a, a + back - side, a, atEnd[0], atEnd[1], atEnd[2], atEnd[3] }
+            : new[] { a, atEnd[0], atEnd[1], atEnd[2], atEnd[3] };
     }
 
     /// <summary>Snaps the direction from <paramref name="a"/> to <paramref name="b"/> to the nearest multiple of 45 degrees when close.</summary>
@@ -80,31 +140,13 @@ public static class ShapeRecognizer
 
     // ---- closed strokes: ellipse, triangle, rectangle ------------------------------------------
 
-    private static ShapeResult RecognizeClosed(List<Vector2> p, float length, Vector2 size, bool snapAngles)
-    {
-        // A line drawn out and back is not a loop.
-        if (MathF.Min(size.X, size.Y) < 0.1f * MathF.Max(size.X, size.Y) && MathF.Min(size.X, size.Y) < 18f) return ShapeResult.None;
-
-        var ring = SimplifyRing(p, length);
-        float errPoly = ring.Count is 3 or 4 ? MeanDistanceToPolygon(p, ring) / length : float.MaxValue;
-
-        bool haveEllipse = FitEllipse(p, out var center, out float a, out float b, out float theta);
-        float errEllipse = haveEllipse ? MeanDistanceToEllipse(p, center, a, b, theta) / length : float.MaxValue;
-
-        if (ring.Count is 3 or 4 && errPoly < 0.022f && errPoly <= errEllipse * 1.1f)
-            return ring.Count == 3 ? new ShapeResult(ShapeKind.Triangle, ring.ToArray(), true) : MakeQuad(ring, snapAngles);
-
-        if (haveEllipse && errEllipse < 0.03f) return MakeEllipse(center, a, b, theta, snapAngles, Roundness(p, center) >= CircleRoundness);
-        return ShapeResult.None;
-    }
-
-    private static ShapeResult MakeQuad(List<Vector2> q, bool snapAngles)
+    private static ShapeResult MakeQuad(Vector2[] q, bool snapAngles)
     {
         // Right angles on all four corners: a rectangle (axis-aligned when close to it).
         for (int i = 0; i < 4; i++)
         {
             float angle = AngleAt(q[(i + 3) % 4], q[i], q[(i + 1) % 4]);
-            if (MathF.Abs(angle - 90f) > 22f) return new ShapeResult(ShapeKind.Polygon, q.ToArray(), true);
+            if (MathF.Abs(angle - 90f) > 22f) return ShapeResult.None;
         }
         // Mean edge direction folded to a quarter turn (circular mean of 4*angle).
         float sx = 0, sy = 0;
@@ -239,107 +281,7 @@ public static class ShapeRecognizer
         return major > 0 ? (float)Math.Sqrt(Math.Max(0, minor) / major) : 0;
     }
 
-    private static float MeanDistanceToEllipse(List<Vector2> p, Vector2 c, float a, float b, float theta)
-    {
-        (float sin, float cos) = MathF.SinCos(theta);
-        float invA2 = 1f / (a * a), invB2 = 1f / (b * b);
-        float scale = (a + b) * 0.5f, sum = 0;
-        for (int i = 0; i < p.Count; i++)
-        {
-            var pt = p[i];
-            float dx = pt.X - c.X, dy = pt.Y - c.Y;
-            float u = dx * cos + dy * sin;
-            float w = -dx * sin + dy * cos;
-            sum += MathF.Abs(MathF.Sqrt(u * u * invA2 + w * w * invB2) - 1f) * scale;
-        }
-        return sum / p.Count;
-    }
-
-    private static float MeanDistanceToPolygon(List<Vector2> p, List<Vector2> poly)
-    {
-        float sum = 0;
-        int pc = poly.Count;
-        Span<float> ex = pc <= 16 ? stackalloc float[pc] : new float[pc];
-        Span<float> ey = pc <= 16 ? stackalloc float[pc] : new float[pc];
-        Span<float> edx = pc <= 16 ? stackalloc float[pc] : new float[pc];
-        Span<float> edy = pc <= 16 ? stackalloc float[pc] : new float[pc];
-        Span<float> einv = pc <= 16 ? stackalloc float[pc] : new float[pc];
-        for (int i = 0; i < pc; i++)
-        {
-            var a = poly[i];
-            var b = poly[i + 1 < pc ? i + 1 : 0];
-            float dx = b.X - a.X, dy = b.Y - a.Y;
-            float l2 = dx * dx + dy * dy;
-            ex[i] = a.X; ey[i] = a.Y; edx[i] = dx; edy[i] = dy;
-            einv[i] = l2 >= 1e-9f ? 1f / l2 : 0f;
-        }
-        for (int k = 0; k < p.Count; k++)
-        {
-            var pt = p[k];
-            float best = float.MaxValue;
-            for (int i = 0; i < pc; i++)
-            {
-                float px = pt.X - ex[i], py = pt.Y - ey[i];
-                float invL2 = einv[i];
-                float d2;
-                if (invL2 == 0f)
-                {
-                    d2 = px * px + py * py;
-                }
-                else
-                {
-                    float t = Math.Clamp((px * edx[i] + py * edy[i]) * invL2, 0f, 1f);
-                    float rx = px - edx[i] * t, ry = py - edy[i] * t;
-                    d2 = rx * rx + ry * ry;
-                }
-                if (d2 < best) best = d2;
-            }
-            sum += MathF.Sqrt(best);
-        }
-        return sum / p.Count;
-    }
-
-    /// <summary>Corner points of a closed stroke: Ramer-Douglas-Peucker on both halves, then drop near-straight and tiny corners.</summary>
-    private static List<Vector2> SimplifyRing(List<Vector2> p, float length)
-    {
-        int pivot = 0;
-        float far = -1;
-        for (int i = 1; i < p.Count; i++)
-        {
-            float d = Vector2.DistanceSquared(p[0], p[i]);
-            if (d > far) { far = d; pivot = i; }
-        }
-        float eps = 0.03f * length;
-        float eps2 = eps * eps;
-        if (t_keep is null || t_keep.Length < p.Count) t_keep = new bool[Math.Max(p.Count, 256)];
-        var keep = t_keep;
-        Array.Clear(keep, 0, p.Count);
-        keep[0] = keep[pivot] = true;
-        Rdp(p, 0, pivot, eps2, keep);
-        Rdp(p, pivot, p.Count - 1, eps2, keep);
-        var ring = t_ring ??= new List<Vector2>(32);
-        ring.Clear();
-        for (int i = 0; i < p.Count - 1; i++) if (keep[i]) ring.Add(p[i]); // the last point closes onto the first
-
-        float tinyThresh = 0.07f * length;
-        float tinyThresh2 = tinyThresh * tinyThresh;
-        bool changed = true;
-        while (changed && ring.Count > 3)
-        {
-            changed = false;
-            for (int i = 0; i < ring.Count && ring.Count > 3; i++)
-            {
-                var prev = ring[(i + ring.Count - 1) % ring.Count];
-                var next = ring[(i + 1) % ring.Count];
-                bool straight = AngleAt(prev, ring[i], next) > 155f;
-                bool tiny = Vector2.DistanceSquared(ring[i], next) < tinyThresh2;
-                if (straight || tiny) { ring.RemoveAt(i); changed = true; break; }
-            }
-        }
-        return ring;
-    }
-
-    private static void Rdp(List<Vector2> p, int first, int last, float eps2, bool[] keep)
+    private static void Rdp(ReadOnlySpan<Vector2> p, int first, int last, float eps2, bool[] keep)
     {
         if (last <= first + 1) return;
         float best = -1; int idx = -1;
@@ -441,7 +383,7 @@ public static class ShapeRecognizer
         var verts = shape.Vertices;
         if (verts is null || verts.Length == 0) return Array.Empty<InkPoint>();
         if (!float.IsFinite(spacing) || spacing < 0.05f) spacing = 2.5f;
-        bool closeLoop = shape.Closed && shape.Kind is not (ShapeKind.Ellipse or ShapeKind.Circle);
+        bool closeLoop = shape.Closed && verts[0] != verts[^1]; // round ones repeat their start
         int segCount = closeLoop ? verts.Length : verts.Length - 1;
 
         float pressure = 0.5f, tx = 0, ty = 0, speed = 0.4f; // page units per ms

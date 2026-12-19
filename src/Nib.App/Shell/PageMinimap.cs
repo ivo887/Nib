@@ -80,22 +80,19 @@ public sealed partial class PageMinimap : UserControl
         DesignTokens.SetTabularNumbers(_caption);
         _viewportRect.RenderTransform = _viewportTransform;
         var dq = DispatcherQueue ?? DispatcherQueue.GetForCurrentThread();
-        _hideTimer = dq.CreateTimer();
-        _hideTimer.Interval = TimeSpan.FromMilliseconds(2000);
-        _hideTimer.IsRepeating = false;
-        _hideTimer.Tick += (_, _) =>
+        _hideTimer = Platform.UiTimers.Create(dq, 2000, () =>
         {
             _timerArmed = false;
             if (_hovering || _dragging) return;
             double idleMs = _lastActivityTicks != 0 ? Stopwatch.GetElapsedTime(_lastActivityTicks).TotalMilliseconds : 2000;
             if (idleMs < 1920)
             {
-                _hideTimer.Interval = TimeSpan.FromMilliseconds(Math.Max(80, 2000 - idleMs));
+                _hideTimer!.Interval = TimeSpan.FromMilliseconds(Math.Max(80, 2000 - idleMs));
                 _timerArmed = true;
                 _hideTimer.Start();
                 return;
             }
-            _hideTimer.Interval = TimeSpan.FromMilliseconds(2000);
+            _hideTimer!.Interval = TimeSpan.FromMilliseconds(2000);
             _hiding = true;
             UiAnimator.HideOverlay(this, slideY: 6f, originX: 1f, originY: 1f, scaleFromOrigin: true, onCollapsed: () =>
             {
@@ -103,7 +100,7 @@ public sealed partial class PageMinimap : UserControl
                 _hovering = false;
                 _dragging = false;
             });
-        };
+        });
 
         _canvas.Children.Add(_pageRect);
         _canvas.Children.Add(_contentRect);

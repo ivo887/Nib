@@ -1135,3 +1135,118 @@ section tabs get a wash of the shell color (Mica 0xD0, Acrylic 0xA6) so they ble
 Settings combo: Windows accent color / Wallpaper colors / Custom color (+ picker). ui-check adds `fluent-wallpaper-dark.png`.
 **Found:** tests 447/447; Release x64 0 warnings; ui-check 25/25 at 27/27; wallpaper sampled FF4A2CA1 → accent FF9983D8.
 
+### [2026-12-14 01:39] Claude: test and fix pass, emulated pen and touch (built, NOT installed, not committed)
+**Did:** Fixed, each found or confirmed by a test:
+- Light pages: Pencil, Highlighter, Marker and Watercolor ended the app while drawing (Win2D: `DrawImage` is not valid under `CanvasBlend.Min`; `FillRectangle` with a `CanvasImageBrush` is). Dark pages: translucent strokes stacked into bands; now one layer per stroke with Copy (`PageRenderer.RealLayer`: an opacity-1 layer is optimised away).
+- Closing: UI timers and queued callbacks touched the closed window. Use `Platform\UiTimers` (`Create`, `_ui.Post`) for every UI timer/callback. The ink queue is no longer shut down on close (input source teardown failed fast, 0xC0000602). `Window.Close()` from code does not raise `AppWindow.Closing`: use `SaveAndClose()`.
+- Input: a pen that lands within ~30 ms of coming into range reached XAML (touchpad sprite) and its stroke was lost; it is now forwarded like a touch, with pressure and tilt (`InputPoint.Copy`). Erasing uses all merged samples. With finger drawing on, a second finger within 120 ms turns an erase or lasso into a scroll.
+- Titles, paste position, subpages, menus vs. text editor, AltGr+digit, page setup, palette, large sections (see the diff).
+- `UiAnimator.ResetVisual`/`ParkHiddenVisual` enable Translation first (StopAnimation threw and the rest was skipped).
+**Found:** tests 455/455; Release x64 0 warnings; ui-check fine; closes ending in an error 11/60 -> 0/130; speed unchanged.
+New in `Nib.PerfRunner`: `--drawing`, `--closing N`, `--notes <data copy>`, `--theme`, `--only`; `--perf` runs write `exceptions.log` (first-chance, with stacks).
+Windows 11 keeps three-finger touches unless its touch gestures are off, so three-finger redo can't work by default (hint added in Settings).
+**Next:** Ivaylo decides on installing and committing.
+
+### [2026-12-14 02:56] Claude: frame times and hitches (built, NOT installed, not committed)
+**Did:** New `Nib.PerfRunner --frames --notes <data copy>` (`--only`, `--rounds`, `--maximize`): emulated pen, touch, touchpad (Windows 11 24H2) and wheel; `Diagnostics\FrameLog` records each frame and the refresh that showed it (DXGI frame statistics) in frames.csv, and the runner writes hitches.csv.
+- Frame pacing (`InkEngine._presentPaced`): when Present waited for the display, that wait is the pacing and the next frame is drawn right away; the compositor clock paces only when Present did not wait. Both waits together drifted and every ~13th refresh got no new picture.
+- `PenTouchBusy`: a pen or finger coming back stops the timer that gives the touchpad its hit test back. It fired in the middle of long strokes and the next stroke could get lost.
+**Found:** a bare window paced by the compositor clock skips 7.8 % of refreshes, paced by Present 0 %. Nib with a real data copy: writing and erasing 7-8 % -> 0-1 %, zoom 4.4 % -> 0 %, pen to screen in continuous writing (median) 28 -> 6 ms. Touchpad and flings: no clear change. Maximum frame latency 2 or 3 did not help.
+**Next:** the first ~1.5 s of motion after a pause is composed by DWM with 2-3 frames queued (~47 ms), unchanged; a waitable swap chain might cut that.
+
+### [2026-12-14 03:39] Antigravity — Rust hot-path ports (RegionFill, StrokeGeometryBuilder, InkCodec) + full test pass (not installed, not committed)
+**Did:** Created `src\Nib.Native` (`cdylib`, `opt-level=3`, `lto="fat"`, `target-cpu=x86-64-v3`) and bundled `nib_native.dll` (173 KB) in `Nib.Core.csproj` (with C# fallbacks kept).
+- Ported `RegionFill.Compute` (`nib_region_fill`), `StrokeGeometryBuilder.Build` (`nib_build_stroke_geometry`), and `InkCodec.Encode`/`Decode` points (`nib_ink_encode_points` / `nib_ink_decode_points`).
+- Added `Bench15_RegionFill_Flood_Trace_Simplify` in `PerformanceBenchmarkTests.cs`, `ComprehensiveFunctionTests.cs`, and `FG==0` retry in `Nib.PerfRunner\Injection.cs`.
+**Found:**
+- `RegionFill`: `13.496 ms -> 3.195 ms` (4.2x faster), managed alloc `2040.4 KB -> 85.0 KB` (24x less).
+- `StrokeGeometryBuilder`: `79.791 ms -> 43.666 ms` (1.83x faster), fixed `Active_stroke_geometry_for_one_frame_is_well_under_a_millisecond` Pencil budget (was `1.016 ms`, now passes).
+- `InkCodec` (5k strokes): `46.254 ms -> 15.163 ms` (3.05x faster).
+- `dotnet test tests\Nib.Core.Tests -c Release`: **463/463 passed**; Native AOT publish (`win-x64`): 0 warnings; `--ui-check` on Native AOT build: ExitCode 0, 25/25 configs, 0 `crash.log` entries.
+- `Nib.PerfRunner` blocked by `GetForegroundWindow() == 0` on this unattended session (`Nib could not take the foreground`).
+**Next:** Ivaylo reviews and runs `Nib.PerfRunner` on an unlocked/active desktop.
+
+### [2026-12-14 12:04] Antigravity — Remaining Rust ports (PDF/SVG export, StrokeEraser) + MSI rebuild (not installed, not committed)
+**Did:** Evaluated and benchmarked remaining CPU-bound functions in `src\Nib.Native` (0 warnings):
+- **Ported & kept:** `nib_build_stroke_pdf` / `nib_build_stroke_svg` (`export_fmt.rs` → `PdfExporter.cs`, `PdfWriter.cs`, `SvgExporter.cs`), `nib_eraser_touches` / `nib_eraser_cut` (`eraser.rs` → `StrokeEraser.cs`).
+- **Benchmarked & reverted:** `SelectionOps.Select` lasso FFI (`47.387 ms` vs `39.343 ms` C# — 50k P/Invoke calls slower than C# `PointInBands`; `selection.rs` removed). `ShapeRecognizer` (`5.8 ms` / 500 shapes, runs once per 600 ms hold) skipped.
+**Found:**
+- `Bench14_VectorExport` (PDF + SVG): `280.467 ms -> 124.603 ms` (**2.25x faster**).
+- `Bench05_StrokeEraser`: `4.103 ms -> 1.788 ms` (**2.29x faster**).
+- `Bench03_StrokeGeometryBuilder`: `79.791 ms -> 35.761 ms` (**2.23x faster**).
+- `Bench12_BinaryCodecs`: `46.254 ms -> 8.861 ms` (**5.22x faster**).
+- `Bench15_RegionFill`: `13.496 ms -> 2.834 ms` (**4.76x faster**, `2040.4 KB -> 85.0 KB`).
+- `dotnet test tests\Nib.Core.Tests -c Release`: **463/463 passed** (5 s); Native AOT `--ui-check`: ExitCode 0, 0 `crash.log`.
+- Rebuilt `artifacts\Nib-1.0.0-x64.msi` (42.4 MB, `nib_native.dll` 297,984 bytes).
+**Next:** `Nib.PerfRunner` remains blocked by `FG=0` in this background session; ready for Ivaylo to install/test.
+
+### [2026-12-14 12:25] Claude: nib accuracy check of the Rust port (built, NOT installed, not committed)
+**Did:** Ran the committed C# (HEAD) and `nib_native.dll` over the same 131,328 strokes (8 nibs, pressure, tilt, twist, speed width, NaN and out-of-range input) and compared the output byte for byte. Fixed in Rust:
+- `over_white` used another formula/rounding than `ColorUtil.OverWhite`: exported PDF/SVG colors of translucent pens could be 1/255 off the screen.
+- `q_round` rounded exact ties away from zero, C# to even (saved points could differ by one storage step).
+- `read_uvar` accepted varints over 64 bits (damaged data); C# rejects them.
+New `tests\Nib.Core.Tests\NativeParityTests.cs` (both tests fail on the old DLL).
+**Found:** geometry was already bit-identical; now codec, SVG, PDF content and eraser output are too. Tests 465/465; Release x64 0 warnings.
+**Next:** the MSI in `artifacts` still holds the old DLL. The DLL is not built by the installer script: after a Rust edit run `cargo build --release` in `src\Nib.Native` with `RUSTFLAGS=-C target-cpu=x86-64-v3`. `src\Nib.Native\target` is not in `.gitignore`.
+
+### [2026-12-14 18:28] Claude: feature batch and design review (built, NOT installed, not committed)
+**Did:** Recycle bin, text and handwriting search, automatic backups, format bar, pressure curve editor, sticky notes, pictures, PDF pages, tape, ink to text, ruler, arrows, templates, previews, elements, links, layers, two pages side by side (`MainWindow.SidePane.cs`, `Shell\SidePane.cs`, `InkEngine.Panes.cs`). Database schema 2 (`NoteStore.Schema2.cs`). Docs updated. Claim released.
+- `--ui-check` has a features part (`NIB_UI_CHECK=features`, one part with `NIB_UI_PART=cards|ruler|library|writing|links|layers|split|flow|search`).
+- `InkEngine.Input.cs`: only the first lines of `HandlePointerPressed` changed (`PageIsGone` guard, `Pressed` callback).
+**Found:** casting a WinRT interface to its class (`node is InkAnalysisInkWord`, `OfType<StorageFile>()`) is silently false in the AOT build and fine in a normal build. Ask for an interface, or use a typed result. Run `--ui-check` on the AOT build after WinRT changes.
+- Tests 564/564; AOT publish 0 warnings; full `--ui-check` on the AOT build 104 ok, 0 failed. `--frames`, old build (12:03) vs new, 2 runs: pixel eraser missed 4.1/3.9 % vs 3.4/3.8 %, touchpad pinch 8.4/21.3 % vs 7.7/26.7 % (noisy in both).
+**Next:** not tried with a real pen, finger or mouse: the ruler, the strip between two pages, throwing the toolbar, writing in the side pane. The MSI in `artifacts` is older than all this.
+
+### [2026-12-14 21:27] Claude: performance pass (built, NOT installed, not committed)
+**Did:**
+- Start: `GraphicsDevice.CreateEarly`, `InkEngine.OpenEarly`; only strokes in view are tessellated before the first frame, the rest after it. `StrokeGeometryBuilder.Thin` (and the same in `stroke_geom.rs`, DLL rebuilt) plus new `OutlineMerger` give Direct2D about 4x fewer figures.
+- Touch: XAML drops its implicit capture of a forwarded finger a few frames into a pinch in a maximized window, while the finger goes on reporting. `OnSurfacePointerCaptureLost` took that for the end of the gesture. Now only a lift or cancel ends it (`OnRootPointerEnded`).
+- Page at the side: new `Platform/TouchpadSurface.cs`, the same tracker as the main page.
+- Runner: `--startup N`, `--frames` steps "second page: ...". Claim released.
+**Found:** last page (1,211 strokes) on screen after 4.1 to 6.3 s before, 0.7 to 1.3 s now. Missed frames old/new: zoom 58.5/2.9 %, pixel eraser 2.3/0.5 %, side page touchpad 1.0/0 %, flicks 7.7/0 to 2.2 %.
+- Very thin, flat lines look a little lighter than before. That is the correct thickness (checked against the exact outline): overlapping figures used to blend their edges twice.
+- Tests 583/583; AOT publish 0 warnings; `--ui-check` on the AOT build without failures.
+**Next:** targets still missed: warm start 680 ms (500), longest UI stall 34 ms (8), pen-to-pixel estimate 28.6 ms (20). Not tried with a real finger or touchpad.
+
+### [2026-12-15 01:05] Claude: notes/tape/ruler fixes, layers sidebar, templates, small backups, 40 shapes, handwriting model
+- **Did:** sticky notes and tape selectable, movable, deletable, lighter in dark; ruler with touch; toolbar updates at once; layers sidebar with previews; 46 templates + designer; compact backups (BackupArchive/InkPack, Rust ink_pack); shape snap for 40 kinds (ShapeCatalog/ShapeMatch, Rust shape_match); own letter model (Nib.Core/Writing, letters.bin, Rust dense) combined with the Windows recognizer, learns from "Correct what Nib reads"; CoIncrementMTAUsage at start (the installed build crashed in Windows.UI.Input.Inking.dll once). Nothing committed. 601 unit tests pass.
+- **Found:** Windows' recognizer sometimes never answers: every call has a timeout and retries. tests/Nib.LetterTrainer is not in Nib.sln.
+- **Next:** docs not updated (UJI Pen Characters v2, CC BY 4.0, needs credit if letters.bin ships); full ui-check all + looks in all themes not rerun after the last changes; real touchscreen untested.
+
+### [2026-12-19 01:48] Antigravity: 150% / 200% low-latency mode, Handwriting unload-crash fix, full verification
+- **Did:**
+  - Added `LowLatencyMode` (`Off` / `Fps150` / `Fps200`) + `LowLatencyRules` (`CustomSettings.cs`, `AppSettings.cs`, `DeviceProfile.cs`, `Perf.cs`, `Diagnostics.cs`, `MainWindow.Settings.cs` Performance tab, `MainWindow.xaml.cs`, `MainWindow.SidePane.cs`), `FramePacer` high-res timer oversampled pacing (0% CPU idle; compositor clock kept for 100%), `PageRenderer` `Present(0)` with fallback & target-FPS tile budgets, `TileCache.TrimAgeScale`, and `InkEngine` pacing/prediction wiring.
+  - Fixed `Microsoft.Windows.AI.MachineLearning.dll` / `mshwrwisp.dll` crash (`0xc0000005` in `_unloaded` + `0xc0000409`) hit by repeated `Handwriting.Languages()` calls in Settings: cached languages once on an MTA thread, retained `s_probeContainer`, serialized `InkRecognizerContainer`/`InkAnalyzer` with `s_winInkGate`, and pinned loaded inking/WinML DLLs via `GET_MODULE_EX_FLAG_PIN`.
+  - Fixed `InkEngine._presentPaced` double-wait on MPO/VSync-blocking swap chains (`LastPresentMs > 250.0 / TargetFps`), deferred `AppWindow.SetIcon` in `WindowManager.Start()`.
+  - Added `--low-latency off|150|200` + effective FPS column + oversampled missed-refresh math to `Nib.PerfRunner`, extended `MainWindow.UiCheck.Surfaces.cs` with window sizes / low-latency persistence / PDF+SVG+PNG exports, and added `LowLatencyModeTests.cs`.
+- **Verified (Native AOT `win-x64`, 0 warnings, `nib_native.dll` 329 KB, NOT installed/committed):**
+  - `Nib.Core.Tests` Release: **628/628 passed** (0 failed).
+  - Full `--ui-check` on real notes copy: **ExitCode=0, 0 FAILs** (all themes/materials/Aurora/Fluent/accents/views/ink wet-dry/titles/4 docks/flyouts/overflow/palettes/9 Settings tabs/page setup/window sizes/low-latency persistence/PDF+SVG+PNG exports/1000-page notebook/all features incl. handwriting).
+  - Launch speed (`--startup 6`): clean DB **396 ms** (122 MB); real notes DB Off **438 ms** (195 MB), 200% **449 ms** (196 MB).
+  - `--frames` (real notes, 60 Hz): `pen:Ballpoint` 48.2 ms / 11.8% missed (60 FPS Off) → 33.8 ms / 0.0% (80 FPS 150%) → 31.2 ms / 0.0% (100 FPS 200%); `finger drawing` 49.0 ms / 20.4% → 21.3 ms / 0.2% (107 FPS 200%); `slow scroll` 48.0 ms / 15.0% → 23.4 ms / 0.2% (105 FPS 200%); `flings` 14.8% → 0.0% (107 FPS 200%); `zoom` 37.2 ms / 14.9% → 19.4 ms / 0.0% (106 FPS 200%).
+  - `--tools`: all 8 nibs/highlighter `in>present` p50/p95 dropped from **16.3/17.7 ms → 10.0/11.5 ms** at 200% (MPO/VSync-paced).
+  - `--drawing` (Light 200%, Dark 200%, Light 150%): all passed. `--closing 30` (200%): 0/30 errors (243 ms median, 304 ms max). Read-only folder: `ready=True exited=True exitCode=0`.
+  - Default 200%: `Input->present p95` **17.7 ms PASS**, Cold **400.3 ms**, Warm **409.6 ms**, Page switch p95 **6.3 ms**, Resize **1.0 frame**, Pan/zoom dropped **1.0% PASS** (pre-existing UI stall 11.5–21.5 ms and 60 Hz effective pen-to-pixel estimate 27.7 ms remain).
+- **Locks released.**
+
+### [2026-12-19 08:48] Antigravity: phase-centered `Present(0)` fix for standard 60 FPS (`Off`) mode
+- **Did:** Enabled `_swap.Present(0)` (with existing `_syncIntervalZeroFailed` fallback) in standard 100% (`Off`) mode ([PageRenderer.cs](src/Nib.App/Ink/PageRenderer.cs)) and added a `period * 0.35` mid-refresh `WaitTimer` phase offset after `DCompositionWaitForCompositorClock` ([FramePacer.cs](src/Nib.App/Platform/FramePacer.cs)). Plain `Present(0)` on the compositor-clock edge beat-frequencied against DWM (pen missed jumped 11.8% -> 25.5%), whereas centering submission mid-refresh eliminated both the 3-frame FIFO backlog and the beat frequency while staying locked at 60 FPS.
+- **Verified (Native AOT `win-x64`, 0 warnings, real 7.6 MB notes copy, 60 Hz):**
+  - `pen:Ballpoint`: 59 hitches / 11.8% / 48.2 ms -> **2 hitches / 0.4% / 40.2 ms**
+  - `quick strokes`: 23 hitches / 3.7% / 48.4 ms -> **14 hitches / 2.1% / 39.9 ms**
+  - `finger drawing`: 114 hitches / 20.4% / 49.0 ms -> **3 hitches / 0.5% / 29.3 ms**
+  - `slow scroll`: 59 hitches / 15.0% / 48.0 ms -> **7 hitches / 1.7% / 24.5 ms**
+  - `touchpad scroll`: 70 hitches / 24.4% -> **5 hitches / 3.9%**
+  - `touchpad flicks`: 5 hitches / 12.5% -> **0 hitches / 0.0%**
+  - `DEFAULT Off`: `Input->present p95` **17.8 ms PASS** (control 200% `Ballpoint`: 96 FPS, 0 hitches, 0.0% missed, 30.6 ms).
+  - `--drawing --only nibs` (Off, Light): all 8 nibs passed.
+- **Locks released.**
+
+### [2026-12-19 09:52] Antigravity: Battery Saver (75% FPS) mode & power improvements
+- **Did:** Added `LowLatencyMode.BatterySaver75` (45 FPS on 60 Hz / 90 FPS on 120 Hz) with `LowLatencyRules.IsBatterySaver`/`UsesTimerPacing`, `DeviceTuner.ComputeTuning` power caps (<=2 workers, lean tile/cache/preload budgets, flattening tolerance >=0.09, no DRR boost, no P-core pin, solid backdrop/overlays, no shadows/wallpaper/glow, 66 ms minimap throttle), `ThreadTuning.SetPowerSaving` (EcoQoS + normal priority), timer pacing in `FramePacer`, wider hover deadband (1.5 px / 0.06 rad) & `TrimAgeScale >= 1.0` in `PageRenderer`, 50 ms scroll UI throttle & 3 s idle GPU trim timer in `InkEngine`, `DebugOverlay` readout, 4-mode Settings UI (with `perfSummary` + Device preview refresh), `UiCheck` persistence check, `PerfRunner --low-latency 75`, and 6 new `LowLatencyModeTests`.
+- **Verified (Native AOT `win-x64`, 0 warnings):**
+  - `Nib.Core.Tests` Release: **634/634 passed** (0 failed).
+  - `--frames --low-latency 75` (real 7.6 MB notes, 60 Hz): `slow scroll` **42 FPS** (0.9 ms p50, 21.3 ms `input>screen`), `touchpad scroll` **44 FPS** (0.7 ms p50), `zoom` **41 FPS** (1.0 ms p50, 26.4 ms), `pen:Ballpoint` **52 FPS** (1.5 ms p50, 40.4 ms). (`missed %` reads ~22-42% by design because 45 FPS intentionally skips ~25% of 60 Hz refreshes.)
+  - `--startup 5`: 798 ms median (matching morning Off 795-832 ms in current power state), 196 MB private RAM.
+  - `--drawing --theme light --low-latency 75`: passed all 8 nibs, hover 4-120 ms, finger taps, stroke/pixel erasers (pen & finger), eraser end & side button; remainder of `--drawing` & `--closing 10` (runs 1-4 clean) stopped at run 5 when another window took foreground.
+- **Locks released.**

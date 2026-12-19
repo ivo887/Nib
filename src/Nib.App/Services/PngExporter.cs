@@ -22,7 +22,7 @@ internal static class PngExporter
     private const int MaxEdge = 16000;
 
     public static async Task WriteSheetAsync(ExportPage page, PdfExporter.Sheet sheet, bool includeBackground, int dpi,
-        IReadOnlyDictionary<int, TagDefinition> tags, string path)
+        IReadOnlyDictionary<int, TagDefinition> tags, string path, ImageStore? pictures = null)
     {
         // Page units are 1/96 inch. Pixels per unit = (dpi / 96) * the sheet's own scale (infinite canvases are scaled to the paper).
         float pxPerUnit = dpi / 96f * sheet.Scale;
@@ -37,6 +37,13 @@ internal static class PngExporter
         float originX = sheet.Origin.Left - sheet.MarginUnits, originY = sheet.Origin.Top - sheet.MarginUnits;
 
         var device = CanvasDevice.GetSharedDevice();
+        // Pictures first: they are decoded asynchronously, and a drawing session must not stay open across an await.
+        var bitmaps = new Dictionary<long, CanvasBitmap>();
+        foreach (var i in page.Images)
+            if (pictures is not null && i.Bounds.Intersects(sheet.Origin) &&
+                await pictures.Decode(i.AssetId, i.PageIndex, Math.Clamp((int)(i.Frame.Width / i.Crop.Width * pxPerUnit), 64, 6000)) is { } p)
+                bitmaps[i.Id] = CanvasBitmap.CreateFromBytes(device, p.Bgra, p.Width, p.Height, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized);
+
         using var target = new CanvasRenderTarget(device, w, h, 96f); // 96 dpi: one DIP is one pixel
         using (var ds = target.CreateDrawingSession())
         {
@@ -51,21 +58,10 @@ internal static class PngExporter
                 BackgroundPattern.Emit(page.Layout, sheet.Origin, pxPerUnit, bg);
             }
 
-            var builder = new StrokeGeometryBuilder();
-            foreach (var s in page.Strokes)
-                if (s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
-
-            var shapes = new Win2DShapeCanvas { Session = ds };
-            foreach (var t in page.Texts)
-            {
-                if (!t.Bounds.Intersects(sheet.Origin)) continue;
-                using var visual = new TextVisual(device, t);
-                visual.Draw(ds, static c => c, shapes, tags);
-            }
-
-            foreach (var s in page.Strokes)
-                if (!s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(ds, device, builder, s);
+            new PaintOrder().Paint(page.Layout, page.Strokes, page.Texts, page.Images,
+                new Painter { Session = ds, Device = device, Area = sheet.Origin, Tags = tags, Bitmaps = bitmaps, PixelsPerUnit = pxPerUnit });
         }
+        foreach (var b in bitmaps.Values) b.Dispose();
         string tmp = path + ".tmp";
         try
         {
@@ -76,6 +72,37 @@ internal static class PngExporter
         {
             try { if (System.IO.File.Exists(tmp)) System.IO.File.Delete(tmp); } catch { }
             throw;
+        }
+    }
+
+    private sealed class Painter : IPagePainter
+    {
+        public required CanvasDrawingSession Session;
+        public required CanvasDevice Device;
+        public required Nib.Core.Geometry.RectF Area;
+        public required IReadOnlyDictionary<int, TagDefinition> Tags;
+        public required Dictionary<long, CanvasBitmap> Bitmaps;
+        public required float PixelsPerUnit;
+        private readonly StrokeGeometryBuilder _builder = new();
+
+        public void Stroke(Stroke s)
+        {
+            if (s.Bounds.Intersects(Area)) DrawStroke(Session, Device, _builder, s);
+        }
+
+        public void Text(TextContainer t)
+        {
+            if (!t.Bounds.Intersects(Area)) return;
+            using var visual = new TextVisual(Device, t);
+            if (t.IsNote) CardArt.NotePaper(Session, t.WithMeasuredHeight(visual.Height).NoteRect, t.Paper, dark: false);
+            visual.Draw(Session, static c => c, new Win2DShapeCanvas { Session = Session }, Tags);
+        }
+
+        public void Image(ImageItem i)
+        {
+            if (!i.Bounds.Intersects(Area)) return;
+            if (Bitmaps.TryGetValue(i.Id, out var b)) CardArt.Picture(Session, i, b);
+            else CardArt.Placeholder(Session, i, dark: false, failed: true, 1f / PixelsPerUnit);
         }
     }
 

@@ -89,7 +89,7 @@
                             HorizontalAlignment="Center" VerticalAlignment="Center" HorizontalContentAlignment="Stretch" VerticalContentAlignment="Stretch"
                             Background="Transparent" BorderThickness="0" Click="QuickSwitchButton_Click"
                             PointerEntered="QuickSwitchButton_PointerEntered" PointerExited="QuickSwitchButton_PointerExited"
-                            ToolTipService.ToolTip="Search pages, tags, recent, favorites &amp; commands (Ctrl+K)" AutomationProperties.Name="Search and quick switch">
+                            ToolTipService.ToolTip="Search notes, tags, recent, favorites &amp; commands (Ctrl+K)" AutomationProperties.Name="Search and quick switch">
                         <Grid Height="32">
                             <Border x:Name="SearchPillSurface" CornerRadius="8" BorderThickness="1" Padding="10,0,7,0">
                                 <Grid x:Name="SearchPillInnerGrid" ColumnSpacing="7">
@@ -100,11 +100,11 @@
                                     </Grid.ColumnDefinitions>
                                     <FontIcon x:Name="SearchPillIcon" Grid.Column="0" Glyph="&#xE721;" FontSize="12.5" Opacity="0.62"
                                               VerticalAlignment="Center" HorizontalAlignment="Center" />
-                                    <TextBlock x:Name="QuickSwitchLabel" Grid.Column="1" Text="Search pages, tags &amp; commands"
+                                    <TextBlock x:Name="QuickSwitchLabel" Grid.Column="1" Text="Search notes, tags &amp; commands"
                                                FontSize="12.5" Opacity="0.64" TextTrimming="CharacterEllipsis" VerticalAlignment="Center" />
                                     <Border x:Name="QuickSwitchHintBadge" Grid.Column="2" CornerRadius="4" BorderThickness="1,1,1,2" Padding="5,1,5,1.5"
                                             VerticalAlignment="Center" Opacity="0.72" BorderBrush="{ThemeResource DividerStrokeColorDefaultBrush}">
-                                        <TextBlock Text="Ctrl K" FontSize="10.5" />
+                                        <TextBlock x:Name="QuickSwitchHintText" Text="Ctrl K" FontSize="10.5" />
                                     </Border>
                                 </Grid>
                             </Border>
@@ -154,17 +154,28 @@
             </Grid.ColumnDefinitions>
 
             <Grid x:Name="ContentColumn" Grid.Column="1">
+                <!-- The layers panel stands beside the page, across from the navigator (MainWindow.Layers.cs). -->
+                <Grid.ColumnDefinitions>
+                    <ColumnDefinition x:Name="LayersLeftCol" Width="0" />
+                    <ColumnDefinition Width="*" />
+                    <ColumnDefinition x:Name="LayersRightCol" Width="0" />
+                </Grid.ColumnDefinitions>
                 <Grid.RowDefinitions>
                     <RowDefinition Height="Auto" />
                     <RowDefinition Height="*" />
                 </Grid.RowDefinitions>
 
                 <!-- Optional section tabs bar (hidden by default; toggleable in View menu / Settings). -->
-                <shell:SectionTabs x:Name="TabsControl" Grid.Row="0" Visibility="Collapsed" />
+                <shell:SectionTabs x:Name="TabsControl" Grid.Row="0" Grid.ColumnSpan="3" Visibility="Collapsed" />
 
                 <!-- Page surface + floating overlays (flush edge-to-edge so DXGI SwapChainPanel never bleeds past rounded borders). -->
-                <Border x:Name="PageCard" Grid.Row="1" CornerRadius="0" BorderThickness="0" Margin="0">
+                <Border x:Name="PageCard" Grid.Row="1" Grid.Column="1" CornerRadius="0" BorderThickness="0" Margin="0">
                     <Grid x:Name="PageHost">
+                        <!-- The second column is the page at the side (MainWindow.SidePane.cs). The toolbar and the bars float over both. -->
+                        <Grid.ColumnDefinitions>
+                            <ColumnDefinition x:Name="MainPaneCol" Width="*" />
+                            <ColumnDefinition x:Name="SidePaneCol" Width="0" />
+                        </Grid.ColumnDefinitions>
                         <!-- The page surface. SurfaceHost takes the page's mouse input in XAML and carries the composition visual Windows'
                              touchpad tracker listens on (TouchpadGestureBridge); a transparent background keeps it hit-testable. -->
                         <shell:CanvasSurfaceHost x:Name="SurfaceHost" Background="Transparent">
@@ -189,26 +200,33 @@
                                            Margin="16,16,18,20" Canvas.ZIndex="15" />
 
                         <!-- Translucent edge snap guide shown while dragging the floating toolbar. -->
-                        <Border x:Name="DockSnapPreview" Visibility="Collapsed" IsHitTestVisible="False"
+                        <Border x:Name="DockSnapPreview" Grid.ColumnSpan="2" Visibility="Collapsed" IsHitTestVisible="False"
                                 CornerRadius="12" BorderThickness="2" Margin="12" Canvas.ZIndex="18"
                                 Background="#262B6CB0" BorderBrush="#992B6CB0" />
 
                         <!-- Floating, edge-draggable toolbar dock over the canvas (zero canvas reflow). -->
-                        <ContentControl x:Name="EdgeToolbarHost" HorizontalAlignment="Center" VerticalAlignment="Top"
+                        <ContentControl x:Name="EdgeToolbarHost" Grid.ColumnSpan="2" HorizontalAlignment="Center" VerticalAlignment="Top"
                                         IsTabStop="False" Margin="14" Canvas.ZIndex="20" />
 
-                        <Border x:Name="SelectionBar" Visibility="Collapsed" CornerRadius="10" Padding="6,4"
+                        <Border x:Name="SelectionBar" Grid.ColumnSpan="2" Visibility="Collapsed" CornerRadius="10" Padding="6,4"
                                 BorderThickness="1"
                                 HorizontalAlignment="Left" VerticalAlignment="Top" Canvas.ZIndex="25">
                             <StackPanel x:Name="SelectionBarItems" Orientation="Horizontal" Spacing="2" />
                         </Border>
-                        <Border x:Name="Toast" Visibility="Collapsed" CornerRadius="8" Padding="14,8" Margin="0,0,0,26"
+                        <Border x:Name="FormatBar" Grid.ColumnSpan="2" Visibility="Collapsed" CornerRadius="10" Padding="6,4" BorderThickness="1"
+                                HorizontalAlignment="Left" VerticalAlignment="Top" Canvas.ZIndex="26" />
+                        <Border x:Name="Toast" Grid.ColumnSpan="2" PointerEntered="Toast_PointerEntered" PointerExited="Toast_PointerExited" Visibility="Collapsed" CornerRadius="8" Padding="14,8" Margin="0,0,0,26"
                                 HorizontalAlignment="Center" VerticalAlignment="Bottom" IsHitTestVisible="False"
                                 BorderThickness="1" Canvas.ZIndex="30">
                             <!-- Long messages (export paths, storage warnings) wrap at a readable measure instead of running off a
                                  narrow window; short ones still size to their text. -->
-                            <TextBlock x:Name="ToastText" FontSize="13" MaxWidth="440" TextWrapping="WrapWholeWords"
-                                       TextAlignment="Center" MaxLines="3" TextTrimming="CharacterEllipsis" />
+                            <StackPanel Orientation="Horizontal" Spacing="10">
+                                <TextBlock x:Name="ToastText" FontSize="13" MaxWidth="440" TextWrapping="WrapWholeWords" VerticalAlignment="Center"
+                                           TextAlignment="Center" MaxLines="3" TextTrimming="CharacterEllipsis"
+                                           AutomationProperties.LiveSetting="Polite" />
+                                <Button x:Name="ToastAction" Visibility="Collapsed" Click="ToastAction_Click" FontSize="13" FontWeight="SemiBold"
+                                        Background="Transparent" BorderThickness="0" CornerRadius="6" Padding="10,0" Height="32" Margin="0,-4,-8,-4" />
+                            </StackPanel>
                         </Border>
                         <!-- Bottom-left: the only corner no other floating chrome claims. Top-right sat on top of the toolbar's
                              right end (export/search buttons slid under it); insets mirror the minimap in the opposite corner. -->

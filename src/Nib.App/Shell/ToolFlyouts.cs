@@ -54,6 +54,7 @@ internal static class ToolFlyouts
         int idx = presets.Count == 0 ? 0 : Math.Clamp(activeIndex, 0, presets.Count - 1);
         var current = presets.Count == 0 ? PenPreset.DefaultFavorites()[0] : presets[idx];
         var root = new StackPanel { Spacing = 10, Width = 304 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
 
         var preview = new CanvasControl
         {
@@ -67,7 +68,7 @@ internal static class ToolFlyouts
         Slider? widthSlider = null, thinSlider = null, tiltSlider = null, stabSlider = null;
         TextBlock? tiltNote = null;
         ToggleSwitch? pressureSwitch = null;
-        ComboBox? curveBox = null;
+        Action<PressureCurve>? showCurve = null;
         VariableSizedWrapGrid? kindsGrid = null;
         var swatches = new List<(Button Button, uint Color, FontIcon Check)>();
         var thickButtons = new List<(Button Button, Microsoft.UI.Xaml.Shapes.Ellipse Dot, float Width)>();
@@ -126,8 +127,7 @@ internal static class ToolFlyouts
                 widthSlider.Value = Math.Clamp(current.Width, lo, hi);
             }
             if (pressureSwitch is not null) pressureSwitch.IsOn = current.Dynamics.PressureEnabled;
-            if (curveBox is not null)
-                curveBox.SelectedIndex = current.Dynamics.Curve.Kind switch { PressureCurveKind.Soft => 1, PressureCurveKind.Firm => 2, _ => 0 };
+            showCurve?.Invoke(current.Dynamics.Curve);
             if (thinSlider is not null) thinSlider.Value = current.Dynamics.MinWidthRatio * 100;
             if (tiltSlider is not null)
             {
@@ -348,17 +348,7 @@ internal static class ToolFlyouts
         pressureSwitch.Toggled += (_, _) => { if (!syncing) Update(current with { Dynamics = Clone(current.Dynamics, pressureEnabled: pressureSwitch.IsOn) }); };
         dynamicsPanel.Children.Add(pressureSwitch);
 
-        curveBox = new ComboBox { Header = "Pressure curve", HorizontalAlignment = HorizontalAlignment.Stretch };
-        curveBox.Items.Add("Linear"); curveBox.Items.Add("Soft (light touch)"); curveBox.Items.Add("Firm");
-        curveBox.SelectedIndex = current.Dynamics.Curve.Kind switch { PressureCurveKind.Soft => 1, PressureCurveKind.Firm => 2, _ => 0 };
-        curveBox.SelectionChanged += (_, _) =>
-        {
-            if (syncing) return;
-            var kind = curveBox.SelectedIndex switch { 1 => PressureCurveKind.Soft, 2 => PressureCurveKind.Firm, _ => PressureCurveKind.Linear };
-            var c = PressureCurve.FromKind(kind).WithCalibration(current.Dynamics.Curve.InputMin, current.Dynamics.Curve.InputMax);
-            Update(current with { Dynamics = Clone(current.Dynamics, curve: c) });
-        };
-        dynamicsPanel.Children.Add(curveBox);
+        dynamicsPanel.Children.Add(CurveSection(current.Dynamics.Curve, v => Update(current with { Dynamics = Clone(current.Dynamics, curve: v) }), out showCurve));
 
         dynamicsPanel.Children.Add(LabeledSliderWithReadout("Thinnest line", "{0:0}%", 0, 100, current.Dynamics.MinWidthRatio * 100, 1,
             v => { if (!syncing) Update(current with { Dynamics = Clone(current.Dynamics, minWidth: (float)(v / 100)) }); }, out thinSlider));
@@ -409,6 +399,20 @@ internal static class ToolFlyouts
         Opacity = 0.72,
     };
 
+    /// <summary>A grid of color swatches with the current one marked (the text format bar uses it too).</summary>
+    public static FrameworkElement Palette(uint[] colors, uint now, Action<uint> choose)
+    {
+        var palette = new VariableSizedWrapGrid { Orientation = Orientation.Horizontal, MaximumRowsOrColumns = 6, ItemWidth = 48, ItemHeight = 38 };
+        foreach (uint c in colors)
+        {
+            uint color = c;
+            var (b, check) = ColorSwatch(color, () => choose(color));
+            if (color == now) check.Visibility = Visibility.Visible;
+            palette.Children.Add(b);
+        }
+        return palette;
+    }
+
     private static (Button Button, FontIcon Check) ColorSwatch(uint color, Action clicked)
     {
         float lum = (((color >> 16) & 0xFF) * 0.299f + ((color >> 8) & 0xFF) * 0.587f + (color & 0xFF) * 0.114f) / 255f;
@@ -438,6 +442,10 @@ internal static class ToolFlyouts
         var sink = new Win2DRunSink(ds);
         new StrokeGeometryBuilder().Build(current.Kind, current.Color, current.Width, current.Dynamics, StrokeFlags.HasPressure | StrokeFlags.HasTilt, pts, sink);
         var visual = sink.TakeVisual();
+        // Like the page renderer: on dark paper the runs of a translucent stroke replace each other where they overlap.
+        bool asOnePiece = darkPages && visual.Runs.Length > 1 && visual.Runs[0].Multiply;
+        var layer = asOnePiece ? ds.CreateLayer(PageRenderer.RealLayer) : null;
+        if (asOnePiece) ds.Blend = Microsoft.Graphics.Canvas.CanvasBlend.Copy;
         for (int i = 0; i < visual.Geometries.Length; i++)
         {
             var run = visual.Runs[i];
@@ -461,6 +469,8 @@ internal static class ToolFlyouts
                 ds.FillGeometry(visual.Geometries[i], Colors2D.From(c));
             }
         }
+        if (asOnePiece) ds.Blend = Microsoft.Graphics.Canvas.CanvasBlend.SourceOver;
+        layer?.Dispose();
         visual.Dispose();
     }
 
@@ -469,6 +479,7 @@ internal static class ToolFlyouts
     {
         var current = preset;
         var root = new StackPanel { Spacing = 10, Width = 280 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
         var preview = new CanvasControl
         {
             Height = 64,
@@ -479,7 +490,7 @@ internal static class ToolFlyouts
 
         bool syncing = false; // true while the flyout itself moves the sliders (a nib change), so they don't echo back
         Slider? widthSlider = null, thinSlider = null, tiltSlider = null, stabSlider = null;
-        ComboBox? curveBox = null;
+        Action<PressureCurve>? showCurve = null;
         TextBlock? tiltNote = null;
         ToggleSwitch? pressureSwitch = null;
         void Update(PenPreset p)
@@ -497,8 +508,7 @@ internal static class ToolFlyouts
                 widthSlider.Minimum = lo; widthSlider.Maximum = hi;
                 widthSlider.Value = Math.Clamp(current.Width, lo, hi);
             }
-            if (curveBox is not null)
-                curveBox.SelectedIndex = current.Dynamics.Curve.Kind switch { PressureCurveKind.Soft => 1, PressureCurveKind.Firm => 2, _ => 0 };
+            showCurve?.Invoke(current.Dynamics.Curve);
             if (thinSlider is not null) thinSlider.Value = current.Dynamics.MinWidthRatio * 100;
             if (tiltSlider is not null)
             {
@@ -592,18 +602,7 @@ internal static class ToolFlyouts
         pressure.Toggled += (_, _) => { if (!syncing) Update(current with { Dynamics = Clone(current.Dynamics, pressureEnabled: pressure.IsOn) }); };
         root.Children.Add(pressure);
 
-        var curve = new ComboBox { Header = "Pressure curve", HorizontalAlignment = HorizontalAlignment.Stretch };
-        curveBox = curve;
-        curve.Items.Add("Linear"); curve.Items.Add("Soft (light touch)"); curve.Items.Add("Firm");
-        curve.SelectedIndex = current.Dynamics.Curve.Kind switch { PressureCurveKind.Soft => 1, PressureCurveKind.Firm => 2, _ => 0 };
-        curve.SelectionChanged += (_, _) =>
-        {
-            if (syncing) return;
-            var kind = curve.SelectedIndex switch { 1 => PressureCurveKind.Soft, 2 => PressureCurveKind.Firm, _ => PressureCurveKind.Linear };
-            var c = PressureCurve.FromKind(kind).WithCalibration(current.Dynamics.Curve.InputMin, current.Dynamics.Curve.InputMax);
-            Update(current with { Dynamics = Clone(current.Dynamics, curve: c) });
-        };
-        root.Children.Add(curve);
+        root.Children.Add(CurveSection(current.Dynamics.Curve, v => Update(current with { Dynamics = Clone(current.Dynamics, curve: v) }), out showCurve));
 
         root.Children.Add(LabeledSliderWithReadout("Thinnest line", "{0:0}%", 0, 100, current.Dynamics.MinWidthRatio * 100, 1,
             v => { if (!syncing) Update(current with { Dynamics = Clone(current.Dynamics, minWidth: (float)(v / 100)) }); }, out thinSlider));
@@ -635,6 +634,7 @@ internal static class ToolFlyouts
     public static Flyout ForEraser(EraserMode mode, float size, Action<EraserMode, float> changed)
     {
         var root = new StackPanel { Spacing = 10, Width = 252 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
         var radio = new RadioButtons { Header = "Eraser" };
         radio.Items.Add("Whole strokes");
         radio.Items.Add("Precise (pixel)");
@@ -676,6 +676,7 @@ internal static class ToolFlyouts
     public static Flyout ForFill(uint color, float gapDips, Action<uint> colorChanged, Action<float> gapChanged, Action pickFromPage)
     {
         var root = new StackPanel { Spacing = 10, Width = 288 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
         root.Children.Add(new TextBlock
         {
             Text = "Tap inside a closed area to fill it. Fills sit under your ink, and tapping a filled area again recolors it.",
@@ -731,16 +732,86 @@ internal static class ToolFlyouts
         return flyout;
     }
 
-    public static Flyout ForShapes(bool snapAngles, bool penHoldSnap, int holdMs, Action<bool, bool, int> changed, bool fillShapes = false, Action<bool>? fillChanged = null)
+    public static Flyout ForNote(uint color, Action<uint> choose)
+    {
+        var root = new StackPanel { Spacing = 10, Width = 288 };
+        root.Children.Add(Explain("Tap the page to put a note there, and tap a note to write in it. Use the lasso to move, resize or recolor one."));
+        root.Children.Add(SectionLabel("Color"));
+        var flyout = new Flyout { Content = root };
+        root.Children.Add(Palette(TextContainer.NoteColors, color, c => { choose(c); flyout.Hide(); }));
+        return flyout;
+    }
+
+    public static Flyout ForTape(uint color, float width, Action<uint> choose, Action<float> widthChanged, Action<bool> liftAll)
+    {
+        var root = new StackPanel { Spacing = 10, Width = 288 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
+        root.Children.Add(Explain("Drag over words or a drawing to cover them. Tap the tape to peek, and tap again to cover it."));
+        root.Children.Add(SectionLabel("Color"));
+        var flyout = new Flyout { Content = root };
+        root.Children.Add(Palette(TapeStrip.Colors, color, c => { choose(c); flyout.Hide(); }));
+        root.Children.Add(LabeledSliderWithReadout("Width", "{0:0}", 12, 80, width, 2, v => widthChanged((float)v), out _));
+        var both = new Grid { ColumnSpacing = 8 };
+        both.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        both.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        var lift = new Button { Content = "Peek under all", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(6) };
+        var cover = new Button { Content = "Cover all", HorizontalAlignment = HorizontalAlignment.Stretch, CornerRadius = new CornerRadius(6) };
+        lift.Click += (_, _) => liftAll(true);
+        cover.Click += (_, _) => liftAll(false);
+        UiAnimator.AttachPressFeedback(lift);
+        UiAnimator.AttachPressFeedback(cover);
+        Grid.SetColumn(cover, 1);
+        both.Children.Add(lift);
+        both.Children.Add(cover);
+        root.Children.Add(both);
+        root.Loaded += (_, _) => DesignTokens.ApplyDynamicAccentResources(root, root.ActualTheme == ElementTheme.Dark);
+        return flyout;
+    }
+
+    private static TextBlock Explain(string text) => new() { Text = text, FontSize = 12, Opacity = 0.78, TextWrapping = TextWrapping.Wrap };
+
+    public static Flyout ForShapes(bool snapAngles, bool penHoldSnap, int holdMs, Action<bool, bool, int> changed, bool fillShapes = false, Action<bool>? fillChanged = null,
+        LineEnds lineEnds = LineEnds.None, Action<LineEnds>? lineEndsChanged = null)
     {
         var root = new StackPanel { Spacing = 10, Width = 264 };
+        DesignTokens.ApplyDynamicAccentResources(root); // before the controls load: they resolve their colors only once
         root.Children.Add(new TextBlock
         {
-            Text = "Shapes automatically recognizes lines, circles, ellipses, triangles, and rectangles using your active pen color.",
+            Text = "Draw a shape roughly and it becomes a clean one, in the color of your pen: lines, arrows, curves, circles, polygons, stars, hearts, clouds and more.",
             FontSize = 12,
             Opacity = 0.78,
             TextWrapping = TextWrapping.Wrap,
         });
+        if (lineEndsChanged is not null)
+        {
+            root.Children.Add(SectionLabel("Line ends"));
+            var row = new Grid { ColumnSpacing = 6 };
+            var made = new List<ToggleButton>();
+            foreach (var (value, name) in new[] { (LineEnds.None, "Plain line"), (LineEnds.End, "Arrow"), (LineEnds.Both, "Arrow on both ends") })
+            {
+                row.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var path = ShapeRecognizer.LinePath(new System.Numerics.Vector2(3, 8), new System.Numerics.Vector2(45, 8), value, 1f);
+                var line = new Microsoft.UI.Xaml.Shapes.Polyline { StrokeThickness = 1.75, Width = 48, Height = 16, StrokeLineJoin = PenLineJoin.Round, StrokeStartLineCap = PenLineCap.Round, StrokeEndLineCap = PenLineCap.Round };
+                foreach (var v in path) line.Points.Add(new Windows.Foundation.Point(v.X, v.Y));
+                var b = new ToggleButton { Content = line, IsChecked = value == lineEnds, Height = 40, HorizontalAlignment = HorizontalAlignment.Stretch, Padding = new Thickness(0), CornerRadius = new CornerRadius(8) };
+                void Ink() => line.Stroke = DesignTokens.PrimaryText(b.ActualTheme == ElementTheme.Dark);
+                DesignTokens.ApplySubtleToggleResources(b, dark: false); // both themes are in it; the colors are resolved once, on load
+                b.Loaded += (_, _) => Ink();
+                b.ActualThemeChanged += (_, _) => Ink();
+                b.Click += (_, _) =>
+                {
+                    foreach (var o in made) o.IsChecked = ReferenceEquals(o, b);
+                    lineEndsChanged(value);
+                };
+                ToolTipService.SetToolTip(b, name);
+                Microsoft.UI.Xaml.Automation.AutomationProperties.SetName(b, name);
+                UiAnimator.AttachPressFeedback(b);
+                Grid.SetColumn(b, made.Count);
+                made.Add(b);
+                row.Children.Add(b);
+            }
+            root.Children.Add(row);
+        }
         var angles = new ToggleSwitch { Header = "Lock angles to 0° / 45° / 90°", IsOn = snapAngles };
         var holdInPen = new ToggleSwitch { Header = "Also hold-to-snap when using Pen", IsOn = penHoldSnap };
         int delay = holdMs;
@@ -802,6 +873,53 @@ internal static class ToolFlyouts
         TiltSensitivity = tilt ?? d.TiltSensitivity,
         SpeedSensitivity = d.SpeedSensitivity,
     };
+
+    /// <summary>The ready-made pressure curves and the graph to shape your own; moving a point turns the choice into "Custom".</summary>
+    private static StackPanel CurveSection(PressureCurve curve, Action<PressureCurve> changed, out Action<PressureCurve> show)
+    {
+        var current = curve;
+        bool syncing = false;
+        var box = new ComboBox { Header = "Pressure curve", HorizontalAlignment = HorizontalAlignment.Stretch };
+        box.Items.Add("Linear"); box.Items.Add("Soft (light touch)"); box.Items.Add("Firm"); box.Items.Add("Custom");
+        PressureCurveEditor? editor = null;
+        void Mark()
+        {
+            syncing = true;
+            box.SelectedIndex = (int)current.Kind;
+            syncing = false;
+        }
+        editor = new PressureCurveEditor(current, c => { current = c; Mark(); changed(c); });
+        Mark();
+        box.SelectionChanged += (_, _) =>
+        {
+            if (syncing || box.SelectedIndex < 0) return;
+            var kind = (PressureCurveKind)box.SelectedIndex;
+            current = kind == PressureCurveKind.Custom
+                ? PressureCurveEdit.AsCustom(current)
+                : PressureCurve.FromKind(kind).WithCalibration(current.InputMin, current.InputMax);
+            editor.Show(current);
+            changed(current);
+        };
+        show = c =>
+        {
+            current = c;
+            editor.Show(c);
+            Mark();
+        };
+        var labels = new Grid();
+        labels.Children.Add(new TextBlock { Text = "Light touch", FontSize = 11, Opacity = 0.68 });
+        labels.Children.Add(new TextBlock { Text = "Hard press", FontSize = 11, Opacity = 0.68, HorizontalAlignment = HorizontalAlignment.Right });
+        var root = new StackPanel { Spacing = 6 };
+        root.Children.Add(box);
+        root.Children.Add(editor);
+        root.Children.Add(labels);
+        root.Children.Add(new TextBlock
+        {
+            Text = "Higher means a thicker line. Drag a point, press on the line to add one, double-tap a point to remove it.",
+            FontSize = 11, Opacity = 0.7, TextWrapping = TextWrapping.Wrap,
+        });
+        return root;
+    }
 
     private static StackPanel LabeledSliderWithReadout(
         string label,

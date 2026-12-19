@@ -35,6 +35,8 @@ public sealed class AppSettings
     public bool PerformanceModeWhileWriting { get; set; } = true;
     /// <summary>Overall speed and resource budget: Auto (hardware-tuned), Balanced, or UltraFast (lowest CPU/GPU/RAM).</summary>
     public PerformanceProfile PerformanceProfile { get; set; } = PerformanceProfile.Auto;
+    /// <summary>Lower-latency frame pacing mode: Off (100% display Hz), Fps150 (150%), or Fps200 (200%).</summary>
+    public LowLatencyMode LowLatencyMode { get; set; } = LowLatencyMode.Off;
 
     /// <summary>Palm rejection: touch is ignored while the pen is near and for this long after it leaves (ms).</summary>
     public int PalmRejectionMs { get; set; } = 450;
@@ -56,6 +58,13 @@ public sealed class AppSettings
     public float FillGapDips { get; set; } = 4f;
     /// <summary>Closed shapes snapped by the Shapes tool are also filled with <see cref="FillColor"/>.</summary>
     public bool FillShapes { get; set; }
+    /// <summary>Arrow heads on straight lines of the Shapes tool.</summary>
+    public Nib.Core.Ink.LineEnds LineEnds { get; set; }
+    /// <summary>Paper of the next sticky note.</summary>
+    public uint NoteColor { get; set; } = 0xFFFFF1A6;
+    /// <summary>Color and width (page units) of the next strip of tape.</summary>
+    public uint TapeColor { get; set; } = 0xFFFFE08A;
+    public float TapeWidth { get; set; } = 28f;
     /// <summary>Custom colors picked recently (color picker or eyedropper), newest first; shared by every tool.</summary>
     public List<uint> RecentColors { get; set; } = new();
 
@@ -70,6 +79,21 @@ public sealed class AppSettings
     public bool AskExportLocation { get; set; } = true;
     /// <summary>Default export folder; null uses the Documents folder.</summary>
     public string? ExportFolder { get; set; }
+
+    /// <summary>Read handwriting in the background, on this computer, so that the search finds it.</summary>
+    public bool ReadHandwriting { get; set; } = true;
+    /// <summary>Name of the installed Windows recognizer to read with; null follows the language of Windows.</summary>
+    public string? HandwritingLanguage { get; set; }
+
+    // Backups and the recycle bin
+    /// <summary>Save a backup of every notebook once a day while Nib is used.</summary>
+    public bool AutoBackup { get; set; } = true;
+    /// <summary>How many automatic backups to keep; older ones are deleted.</summary>
+    public int AutoBackupKeep { get; set; } = 7;
+    /// <summary>Where automatic backups go; null uses the "backups" folder next to the notebooks.</summary>
+    public string? AutoBackupFolder { get; set; }
+    /// <summary>Things in the recycle bin for longer than this many days are deleted for good; 0 keeps them forever.</summary>
+    public int RecycleBinDays { get; set; } = 60;
 
     /// <summary>Pen tilt: on/off, dead zone and axis inversion.</summary>
     public TiltSettings Tilt { get; set; } = new();
@@ -88,10 +112,16 @@ public sealed class AppSettings
     public DockSide ToolbarDock { get; set; } = DockSide.Top;
     public bool SidebarOnRight { get; set; }
     public bool SidebarCollapsed { get; set; }
+    /// <summary>The layers panel beside the page is open.</summary>
+    public bool LayersOpen { get; set; }
     /// <summary>Single collapsible tree navigator state (overlay by default so opening never reflows the canvas).</summary>
     public bool NavigatorOpen { get; set; }
     /// <summary>When true (and window >= 900 DIPs), pins the navigator beside the canvas instead of overlaying it.</summary>
     public bool NavigatorPinned { get; set; }
+    /// <summary>The page list shows a small picture of every page.</summary>
+    public bool PageThumbnails { get; set; }
+    /// <summary>Share of the width the left page gets when two pages are side by side.</summary>
+    public double SplitRatio { get; set; } = 0.5;
     /// <summary>Optional horizontal section tab bar above the canvas (off by default).</summary>
     public bool ShowSectionTabs { get; set; }
     /// <summary>Compact page boundary & viewport minimap overlay when the page is zoomed or larger than the viewport.</summary>

@@ -3,7 +3,7 @@
 A pen-first note-taking app for Windows 11. Nib is built around two promises: **ink that keeps up with the pen**,
 and **a calm, native-feeling interface that stays out of the way**.
 
-C# 14 · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Native AOT
+C# 14 · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Rust (`nib_native.dll`) · Native AOT
 
 ## Contents
 
@@ -21,19 +21,29 @@ C# 14 · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Native
 - [How it works](#how-it-works)
 - [Testing](#testing)
 - [Known limitations](#known-limitations)
+- [Acknowledgments](#acknowledgments)
 - [Further documents](#further-documents)
 
 ## Highlights
 
-- **Low-latency ink.** Nib has its own ink engine. The pen is read on a dedicated input thread and drawn straight
-  into a Win2D swap chain with pointer prediction, so the UI thread never sits between the pen and the pixels.
+- **Low-latency ink & Rust acceleration.** Nib has its own ink engine. The pen is read on a dedicated input thread and drawn straight
+  into a Win2D swap chain with pointer prediction and phase-centered `Present(0)` pacing, so the UI thread never sits between the pen
+  and the pixels. Heavy inner loops (stroke outlines, outline merging, fills, erasing, codec, shape matching, PDF/SVG export and
+  handwriting inference) run in a bundled Rust library (`nib_native.dll`) with full C# fallbacks.
+- **Selectable frame-rate & power modes.** Choose Battery saver (75%), Standard (100%), Low latency (150%) or Ultra-low latency (200%)
+  relative to your display refresh rate — all keeping 0% CPU usage when idle.
 - **Seven nibs and a highlighter, with real pen physics.** Ballpoint, fountain, pencil, brush, calligraphy, marker
   and watercolor, reacting to pressure, tilt and (for calligraphy) barrel twist.
-- **Everything you need on one floating toolbar.** Pen, highlighter, eraser, lasso, text, shapes, fill bucket,
-  undo and redo. Drag it to any edge of the page, for either hand.
+- **Everything you need on one floating toolbar.** Pen, highlighter, eraser, lasso, text, sticky notes, shapes (40 snap shapes and arrows),
+  fill bucket, undo and redo. Drag or throw it to any edge of the page, for either hand.
+- **More than ink on a page.** Pictures, PDF pages to write on, sticky notes, tape that hides answers, links, layers,
+  46 built-in templates and a template designer, and reusable elements.
+- **On-device handwriting search & learning.** Windows handwriting recognition is paired with Nib's own English letter model
+  that learns from your corrections — everything stays local on your PC.
+- **Two pages side by side.** Read one page while you write on the other.
 - **A two-column side menu.** A rail with your notebooks, Recent, Starred, Tags and sections, next to the page
   list of the section you're browsing. Pin it beside the page or let it float over the page.
-- **Search everything with Ctrl+K.** Pages across all notebooks, recent pages, starred pages, tags and commands.
+- **Search everything with Ctrl+K.** Typed text, handwriting and page titles across all notebooks, recent pages, starred pages, tags and commands.
 - **Two visual styles.** Fluent, the Windows 11 look with Mica, and Aurora, floating glass with depth and a
   pointer-tracked light. Both follow your accent color, your wallpaper or a color you pick.
 - **Tuned to the hardware.** Performance profiles adjust worker threads, the tile cache and visual effects to
@@ -88,6 +98,13 @@ dotnet publish src\Nib.App -c Release -r win-x64 -p:Platform=x64 -p:NibCpu=lunar
 
 The AOT link step needs `vswhere` on PATH: add `C:\Program Files (x86)\Microsoft Visual Studio\Installer`.
 
+**Optional — rebuild the Rust native library (`src\Nib.Native`):** a prebuilt `nib_native.dll` is bundled by `Nib.Core.csproj` (with automatic C# fallbacks if absent). To rebuild it yourself with Rust installed:
+
+```powershell
+$env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
+cargo build --release --manifest-path src\Nib.Native\Cargo.toml
+```
+
 In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** as the startup project and press F5.
 
 ## Using Nib
@@ -111,15 +128,23 @@ In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** a
 | 2 | **Highlighter** | Sits behind the ink. |
 | 3 | **Eraser** | Stroke or pixel erasing, with an adjustable size. The pen's tail eraser always works. |
 | 4 | **Lasso** | Select ink and text, then move, resize, rotate, recolor, cut, copy, paste or delete. A selection bar floats next to the selection. |
-| 5 | **Text** | Text boxes with headings, bullets, numbering, bold, italic, underline and spell check. |
-| 6 | **Shapes** | Draw a line, circle, ellipse, triangle or rectangle and hold the pen still for a moment to snap it clean. Lines and boxes lock to horizontal, vertical and 45° when close. Optionally fills closed shapes. |
+| 5 | **Text** | Text boxes with headings, bullets, numbering and spell check. A format bar has font, size, color, highlight, strikethrough, indent, links and clear formatting. |
+| 6 | **Shapes** | Draw any of 40 shapes (lines, arrows, polygons, ellipses, stars, brackets and more) and hold the pen still for a moment to snap it clean. Lines and boxes lock to horizontal, vertical and 45° when close. Optionally fills closed shapes. |
 | 7 | **Fill bucket** | Fills an enclosed area under the ink. Small gaps still count as closed. |
+| | **Sticky note** | Tap the page for a note and type or write on it. Notes have their own colors. |
+| | **Tape** | Cover an answer with a strip of tape; tap it to peek. |
+| | **Ruler** | Ink snaps to its edge. Turn it with two fingers or the mouse wheel. |
 | | **Insert space** | Drag down or right to push content away, up or left to pull it back (add it to the toolbar). |
 
 **Nibs:** Ballpoint (even line, ignores tilt), Fountain (flat nib), Pencil (lean it to shade), Brush (press to
 spread the bristles, lean to lay them flat), Calligraphy (a crisp chisel that turns with tilt and barrel twist),
 Marker (a translucent felt tip that broadens when leaned), Watercolor (a pale wash under your ink: press for
 pigment, lean to spread it). The highlighter has its own tool.
+
+**Lasso extras:** turn handwriting into text (with Windows handwriting recognition, on this PC), or save the selection
+as an element and put it on any page from the Insert menu.
+
+**Pressure:** each pen has a pressure curve you can drag into shape.
 
 **Colors:** every color popover (pen, highlighter, fill, selection) has the palette, up to six recent colors
 shared by all tools, an eyedropper that picks a color from the page, and "More colors" for a full picker with
@@ -135,6 +160,16 @@ Tags view in the side menu lists tagged items across notebooks.
 - Backgrounds: blank, lined, squares, dot grid, graph paper and Cornell notes, with adjustable spacing, paper
   color, line color and margin line. Set them per page, or as defaults for a section or notebook (Page setup).
 - Undo and redo per page (1,000 steps, kept for the 32 most recently left pages).
+
+- **Pictures and PDFs:** insert, paste or drop pictures; crop, turn and write over them. A PDF comes in as pages to
+  write on.
+- **Templates:** 46 built-in templates (to-do list, meeting notes, day and week plan, music, storyboard and more), a template designer, and saving any page of your own as a template.
+- **Layers:** hide, lock or reorder them from the Layers panel.
+- **Links:** to websites and to other pages. Right-click a page to copy its link.
+- **Two pages side by side:** right-click a page and choose *Open at the side*, or use the page menu. Drag the strip
+  between the pages, or double-click it for equal widths.
+- **Deleting:** pages, sections and notebooks go to the recycle bin (bottom of the side menu). *Undo* in the message
+  brings them straight back.
 
 ### Pen, touch and touchpad
 
@@ -157,6 +192,7 @@ any notebook, or run commands such as new page, background, toolbar position, fo
   **PNG** (96 to 600 dpi) or **SVG**, with or without the paper pattern. Exports either ask where to save or go
   straight to a folder (Settings › Saving & Export).
 - Back up all notebooks to one `.nibpkg` file and restore from it.
+- An automatic backup once a day keeps the last 7 (Settings › Saving & Export).
 - Move the notebook folder to another drive or OneDrive. Network drives are refused, because the database can be
   damaged there.
 
@@ -210,19 +246,30 @@ Mica, and puts accent indicators where Windows does.
 | **Immersive** | Balanced's ink and cache budgets, every translucent surface kept on (even on battery saver), and the Aurora style under Automatic. |
 
 *Boost while writing* raises the display refresh rate and pins ink to the performance cores while the pen is
-near. Stroke prediction adapts to the display's refresh rate automatically, or you can set a fixed horizon.
+near. Stroke prediction adapts to the display's refresh rate and frame-rate mode automatically, or you can set a fixed horizon.
+
+### Frame rate & power modes
+
+**Settings › Performance › Frame rate / power mode.** Every mode stays at **0% CPU when idle**.
+
+| Mode | Target FPS (60 / 120 Hz) | What it does |
+|---|---|---|
+| **Battery saver (75%)** | 45 / 90 FPS | High-resolution timer pacing, Windows EcoQoS + normal ink-thread priority, no 120 Hz DRR boost, no P-core pinning, wider hover deadband (1.5 px), 50 ms scroll UI throttle, 3 s idle GPU surface trim, solid backdrop/overlays, lean tile/cache budgets (≤ 2 workers, no shadows/wallpaper/glow, ~15 Hz minimap). |
+| **Standard (100%)** | 60 / 120 Hz | Default. Compositor-clock pacing with a mid-refresh phase offset and `Present(0)` to eliminate 3-frame FIFO backlog and VBlank drift slips. |
+| **Low latency (150%)** | 90 / 180 FPS | Oversampled high-resolution timer pacing with `Present(0)` so DWM always scans out the freshest frame before VBlank. |
+| **Ultra-low latency (200%)** | 120 / 240 FPS | Maximum responsiveness for fast ink, erase, pan and zoom on active frames; zero overhead while idle. |
 
 ## Settings
 
 | Section | What's there |
 |---|---|
-| **Performance** | Profile, boost while writing, stroke prediction, debug overlay. |
-| **Pen & Tilt** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips. |
+| **Performance** | Profile, boost while writing, frame rate / power mode (75% / 100% / 150% / 200%), stroke prediction, debug overlay. |
+| **Pen & Tilt** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips, handwriting search and its language. |
 | **Pointer** | Style (nib outline, dot, crosshair, ring, none), size, color, opacity, thickness, center dot, show while drawing, and the Windows cursor over the page. |
 | **Touch** | Draw with finger, palm rejection delay and size, two- and three-finger taps. |
 | **Workspace** | Toolbar position, button size, buttons and their order, side menu side, pinned side menu, section tabs, minimap. |
 | **Appearance** | Theme, accent color, visual style, window material, dark pages, animations (see [Appearance](#appearance)). |
-| **Saving & Export** | Notebook folder, backup and restore, export format, PNG resolution, paper pattern, save location. |
+| **Saving & Export** | Notebook folder, backup and restore, automatic backups, how long the recycle bin keeps things, export format, PNG resolution, paper pattern, save location. |
 | **Shortcuts** | Click a box and press the new key combination; duplicates are refused. |
 | **Device** | The detected display, pen and CPU, the active tuning and the prediction horizon. |
 
@@ -274,6 +321,7 @@ The installed app is in `%LOCALAPPDATA%\Programs\Nib`. Uninstalling or upgrading
 ```
 src/Nib.Core          platform-independent engine: ink, geometry, model, editing, layout, codec, PDF/SVG export, perf
 src/Nib.Storage       SQLite (the OS's winsqlite3), schema, background reader/writer, autosave
+src/Nib.Native        Rust library for the heavy inner loops (stroke outlines, fills, codec, export); C# fallbacks exist
 src/Nib.App           WinUI 3 app: ink engine, Win2D rendering, shell (toolbar, side menu, palette, menus), windowing
 tests/Nib.Core.Tests  xUnit tests, including CPU budgets and WCAG contrast checks
 tests/Nib.PerfRunner  launches the AOT build, injects pen/touch/keys, enforces the perf targets
@@ -284,16 +332,25 @@ docs/                 architecture, roadmap, OneNote parity, test checklist, Yog
 
 ## How it works
 
-- **Threads.** The UI thread runs XAML and never touches ink or pixels. A dedicated **ink thread** takes pen,
-  touch and mouse input from the swap chain panel, builds the wet stroke and renders. A **pacer** thread asks
-  for one frame per display refresh, and a **touchpad** thread reads the Precision Touchpad directly for 1:1
-  gestures.
-- **Rendering.** Pages are drawn in 512 × 512 tiles that are cached on the GPU; only new ink and the wet stroke
-  are drawn each frame. Predicted points are drawn as a tail that's replaced every frame, never stored.
+- **Threads.** The UI thread runs XAML and never touches ink or pixels. A dedicated **ink thread** takes pen and
+  touch input from the swap chain panel, builds the wet stroke and renders. A **pacer** thread sleeps when idle and
+  wakes either on the compositor clock (phase-centered mid-refresh for 100% mode) or a high-resolution waitable timer
+  (for 75%, 150% and 200% modes). Precision Touchpad pan and pinch run through Windows' `InteractionTracker` for 1:1
+  responsiveness without blocking on Nib.
+- **Fast launch & rendering.** The graphics device and last-opened page load in parallel with window creation
+  (`CreateEarly` / `OpenEarly`). Pages render into 512 × 512 GPU-cached tiles using `Present(0)` (with fallback to
+  `Present()`) so superseded frames are replaced instead of queued. `OutlineMerger` reduces Direct2D figure count, and
+  predicted points draw as a live tail that's never stored.
+- **Native acceleration.** `src/Nib.Native` (`nib_native.dll`, compiled with `opt-level = 3`, fat LTO and
+  `x86-64-v3`) accelerates stroke geometry, region fills, eraser math, NIB1 codec, `InkPack`, shape matching, PDF/SVG
+  stroke emitters and dense neural inference, with matching C# fallbacks and parity tests.
 - **Pen models.** One geometry builder turns points into filled outlines for every nib, shared by the screen
   renderer and the PDF/SVG exporters, so exports match what you see.
 - **Storage.** The custom **NIB1** stroke format takes about 6 bytes per point (8 with tilt) and keeps pressure,
-  tilt, twist, timing and the pen's dynamics with every stroke. SQLite saves run on their own writer thread.
+  tilt, twist, timing and the pen's dynamics with every stroke. SQLite saves run on their own writer thread, and
+  automatic backups pack ink compactly with `InkPack`.
+- **Handwriting safety.** Windows recognizer enumeration is cached once on an MTA thread, serialized with active
+  recognition, and the underlying inking/WinML DLLs are pinned against premature unload in Native AOT builds.
 - **Shell styling.** `Shell\DesignTokens.cs` holds every surface, border and accent brush and restyles them in
   place when the theme, accent or style changes. `Shell\UiAnimator.cs` runs all UI motion on the compositor,
   interruptibly and with no layout passes. `Shell\GlassEffects.cs` adds Aurora's light, edges and depth.
@@ -303,13 +360,21 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 ## Testing
 
 ```powershell
-# Unit tests: core, storage and export, including CPU budgets and contrast checks
+# Unit tests: core, storage, native parity and export (634 tests), including CPU budgets and contrast checks
 dotnet test tests\Nib.Core.Tests -c Release
 
 # Full performance gate: unit tests, AOT publish and an automated perf run; exit code 0 means every target was met
 .\perf\run-perf.ps1 -Label "my device"
 
-# Visual check without touching your real notebooks
+# Targeted PerfRunner checks (frame pacing, launch speed, drawing accuracy, per-tool cost, repeated closing)
+$runner = "tests\Nib.PerfRunner\bin\Release\net10.0-windows\Nib.PerfRunner.exe"
+& $runner --app <Nib.exe> --frames --notes <notes-copy> --low-latency 75|off|150|200 --out <out>
+& $runner --app <Nib.exe> --startup 6 --notes <notes-copy> --low-latency off --out <out>
+& $runner --app <Nib.exe> --drawing --theme dark --low-latency 200 --out <out>
+& $runner --app <Nib.exe> --tools --low-latency 200 --out <out>
+& $runner --app <Nib.exe> --closing 30 --low-latency 200 --out <out>
+
+# Visual check without touching your real notebooks (covers themes, materials, Aurora/Fluent, window sizes, exports & features)
 Copy-Item "$env:LOCALAPPDATA\Nib\notebooks.db*" C:\Temp\nib-data\
 .\src\Nib.App\bin\x64\Release\net10.0-windows10.0.22621.0\win-x64\Nib.exe --data C:\Temp\nib-data --ui-check C:\Temp\nib-ui
 ```
@@ -321,9 +386,14 @@ display pipeline.
 ## Known limitations
 
 - Text is exported to PDF as glyph outlines: it looks exact, but it can't be selected or searched in the PDF.
-- Image and PDF backgrounds (printouts), Ink to Text/Shape/Math, print and import are on the roadmap.
+- Ink to Math, tables, printing and importing from OneNote are on the roadmap.
+- Handwriting search needs a handwriting language installed in Windows. Text inside pictures and PDFs isn't searched.
 - Page content isn't exposed to Narrator yet; the toolbar, side menu and dialogs are.
 - The installer is unsigned.
+
+## Acknowledgments
+
+- Nib's on-device English letter model (`src/Nib.Core/Writing/letters.bin`) was trained using **UJI Pen Characters v2** (licensed under [CC BY 4.0](https://creativecommons.org/licenses/by/4.0/)).
 
 ## Further documents
 

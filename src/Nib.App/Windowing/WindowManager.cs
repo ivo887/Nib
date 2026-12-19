@@ -61,12 +61,6 @@ internal sealed unsafe class WindowManager : IDisposable
         _hwnd = WinRT.Interop.WindowNative.GetWindowHandle(window);
         _appWindow = AppWindow.GetFromWindowId(Win32Interop.GetWindowIdFromWindow(_hwnd));
         s_instance = this;
-        try
-        {
-            string icon = System.IO.Path.Combine(AppContext.BaseDirectory, "Nib.ico");
-            if (System.IO.File.Exists(icon)) _appWindow.SetIcon(icon);
-        }
-        catch (Exception) { /* cosmetic only */ }
     }
 
     // ------------------------------------------------------------------ placement
@@ -114,6 +108,12 @@ internal sealed unsafe class WindowManager : IDisposable
 
     public void Start()
     {
+        try
+        {
+            string icon = System.IO.Path.Combine(AppContext.BaseDirectory, "Nib.ico");
+            if (System.IO.File.Exists(icon)) _appWindow.SetIcon(icon);
+        }
+        catch (Exception) { /* cosmetic only */ }
         _appWindow.Changed += OnAppWindowChanged;
         // Taskbar moved / resized / auto-hide toggled, resolution change: Windows broadcasts these.
         _subclassed = Win32.SetWindowSubclass(_hwnd, &SubclassProc, 1, 0);

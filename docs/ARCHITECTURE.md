@@ -22,11 +22,13 @@ Nib.sln
 │                        ink processing and geometry, page model, undo, eraser/lasso/insert-space math,
 │                        gestures, palm rejection, view/zoom math, layout (work area, docking), tile math,
 │                        backgrounds, NIB1 codec, JSON, PDF writer/exporter, perf counters and verdicts.
+├─ src/Nib.Native        Rust cdylib (`nib_native.dll`) for the hot loops: stroke outlines, region fill, NIB1 points,
+│                        eraser, PDF/SVG paths, dark PDF pictures. Every function has a C# fallback.
 ├─ src/Nib.Storage       net10.0. SQLite P/Invoke wrapper, NoteStore (schema, queries), StorageService
 │                        (one writer thread + one reader thread), AutosaveTracker.
 ├─ src/Nib.App           WinUI 3 shell (AssemblyName "Nib"). Ink engine, Win2D renderers, text editor
 │                        overlay, toolbar, sidebar, dialogs, window/work-area manager, diagnostics.
-├─ tests/Nib.Core.Tests  xUnit: 127 tests incl. CPU budget tests for the hot paths.
+├─ tests/Nib.Core.Tests  xUnit: 560+ tests incl. CPU budget tests for the hot paths.
 └─ tests/Nib.PerfRunner  Launches the AOT app, injects synthetic pen/touch/keys, reads the app's
                          measurements and fails the run if any target is missed.
 ```
@@ -39,12 +41,17 @@ Nib.sln
 | | `InkProcessor` | Raw samples → `InkPoint`s: One-Euro stabilizer, pressure curve, speed fallback. Predicted positions from `PointerPredictor` are never added to the stroke: the renderer draws them as a tail that is replaced each frame. |
 | | `PalmRejection`, `TouchGestures` | Touch is ignored while the pen is in range and for 450 ms after it leaves. Contacts > 34 DIP count as palms. Two-finger pan/pinch, 2-/3-finger taps, inertia. |
 | Geometry | `StrokeGeometryBuilder`, `NibModel` | Points → filled outline per pen model (see §5). Output goes through `IStrokeRunSink`, so screen (Win2D) and PDF share one implementation. |
+| | `OutlineMerger` | Joins the overlapping pieces of a stroke (one nib shape per sample and the quads between them) into one outline where the filled area stays the same, and leaves the rest in pieces. Direct2D tessellates that about ten times faster. |
 | Rendering | `PageRenderer`, `TileCache`, `Win2DRunSink`, `TextVisual` | Tiles, wet layer, overlays, text layout. |
 | Model | `Page`, `Stroke`, `TextContainer`, `RichText`, `PageLayout`, `BackgroundSpec`, `TagDefinition` | Strokes, text and layouts are immutable, so an edit creates a new instance with the same id, and autosave and export threads can hold them without copying. `Page` is the mutable container, and only the ink thread changes it. |
 | Editing | `UndoStack`, `StrokeEraser`, `SelectionOps`, `TagOps` | Per-page undo (1,000 steps per page; kept for the 32 most recently left pages); stroke and pixel erase; lasso transform/recolor/copy; tags. |
 | Spatial | `SpatialGrid` | Uniform grid over page units. Eraser, lasso, hit tests and tile queries are O(nearby strokes). |
 | Storage | `NoteStore`, `StorageService`, `AutosaveTracker` | Schema, incremental saves, background reads. |
 | Shell | `MainWindow` (+ `.Notebooks`, `.Dialogs`), `Toolbar`, `ToolFlyouts`, `Sidebar`, `TextEditorOverlay` | XAML UI. |
+| Side by side | `MainWindow.SidePane`, `SidePane`, `TouchpadSurface`, `InkEngine.Panes` | The page at the side has an ink engine of its own. A page is live in one engine at a time: changing places releases it in one (saved, with its undo history) and takes it over in the other, one hand-over after the other. Commands go to `Acting`, the engine of the page in use. |
+| Page items | `ImageItem`, `TextContainer` (notes), `TapeStrip`, `PageLayers`, `PaintOrder` | Pictures and notes are immutable like strokes. `PaintOrder` is the one place that decides what is drawn over what, for the screen, exports and previews. |
+| Library | `PagePictures`, `NoteStore.Snippets`, `PageTemplates` | Page previews, saved elements and templates, drawn on a graphics device of their own. |
+| Reading ink | `Handwriting`, `HandwritingIndex`, `InkWords` | Windows handwriting recognition in the background; the words and where they are go into `page_ink`, which the search reads. |
 | Window | `WindowManager`, `WindowLayout` | Work area, auto-hide taskbar strip, touch keyboard occlusion, per-monitor placement, focus mode, docking. |
 | Export | `PdfWriter`, `PdfExporter`, `PageBreaker`, `GlyphOutliner` | Vector PDF with smart page breaks. Text is written as glyph outlines. |
 | Diagnostics | `NibEventSource`, `PerfCounters`, `PerfVerdict`, `UiStallWatchdog`, `DebugOverlay`, `PerfHarness` | ETW events, histograms, pass/fail logic, the hidden overlay, and the harness for automated runs. |
@@ -117,6 +124,12 @@ Each frame, in order:
    current nib), and the insert-space guide.
 5. **Present.** When a zoom gesture ends, the view settles to the nearest tile zoom level, so tiles are
    shown pixel-exact and crisp.
+
+**Opening a page.** Geometry for every stroke is built at once (tens of milliseconds), but Direct2D's
+tessellation is slow and runs under one lock, so more threads don't help. Only the strokes in the view the
+page opens on are tessellated before it is shown; the others follow in the background once the first frame
+is out, and neighbouring pages are prepared ahead. At app start the graphics device and the last page are
+started on worker threads before the window is built (`GraphicsDevice.CreateEarly`, `InkEngine.OpenEarly`).
 
 Dark mode maps colors at draw time. Lightness is inverted and hue is kept, so black ink on white paper
 becomes light ink on dark paper and colored ink stays recognizable. The stored colors and exports are
@@ -213,6 +226,10 @@ Text containers use a sibling format (TextCodec v1): position, width, measured h
 (kind, indent, checked, tag ids, runs with text, flags, size, color, highlight and font). Layouts and
 defaults are JSON from a source-generated serializer, so they are AOT-safe.
 
+**Schema 2** adds `assets` (picture and PDF data, stored once by content), `images`, `snippets` and `snippet_items`
+(saved elements and templates), `page_ink` (words read from handwriting) and `thumbs` (page previews). Deleting sets
+`deleted` on the page, section or notebook; the recycle bin restores it or purges it after the chosen number of days.
+
 ## 8. Window, work area and layout
 
 * All layout is computed against a **safe area**: the monitor work area, minus the strip an auto-hide
@@ -237,6 +254,9 @@ defaults are JSON from a source-generated serializer, so they are AOT-safe.
 * `NibEventSource` ("Nib-Performance") emits ETW events for input→present, frames (interval and
   render time), UI stalls, page switches, startup milestones, autosaves and tile rasterization.
   `perf/Nib.wprp` records them alongside CPU and GPU stacks for Windows Performance Analyzer.
+* `StartupClock` marks the start-up milestones; in perf mode they go to `startup.txt`. `Nib.PerfRunner --startup N`
+  starts the app N times and prints the median of each. `--frames` drives single steps (pen, scroll, pinch, the
+  page at the side) and counts the refreshes that got no new picture.
 * `PerfCounters` keeps allocation-free histograms in the app. `PerfVerdict` turns them into pass/fail
   against `perf/perf-targets.json`.
 * Pen-to-pixel can't be measured from software alone, because the display scan-out happens after

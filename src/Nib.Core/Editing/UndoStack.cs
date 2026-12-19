@@ -142,6 +142,32 @@ public sealed class TextCommand : IUndoCommand
     }
 }
 
+/// <summary>Adds, changes or deletes a picture.</summary>
+public sealed class ImageCommand : IUndoCommand
+{
+    public string Name { get; }
+    public ImageItem? Old { get; }
+    public ImageItem? New { get; }
+
+    public ImageCommand(string name, ImageItem? oldImage, ImageItem? newImage)
+    {
+        if (oldImage is null && newImage is null) throw new ArgumentException("Nothing to do.");
+        Name = name; Old = oldImage; New = newImage;
+    }
+
+    public void Do(Page page)
+    {
+        if (New is not null) page.PutImage(New);
+        else page.RemoveImage(Old!.Id);
+    }
+
+    public void Undo(Page page)
+    {
+        if (Old is not null) page.PutImage(Old);
+        else page.RemoveImage(New!.Id);
+    }
+}
+
 public sealed class LayoutCommand : IUndoCommand
 {
     public string Name => "Page setup";

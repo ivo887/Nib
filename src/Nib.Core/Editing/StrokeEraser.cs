@@ -28,16 +28,21 @@ public sealed class StrokeEraser
         for (int i = 0; i < _candidates.Count; i++)
         {
             var s = _candidates[i];
-            if (Touches(s, ax, ay, bx, by, radius)) results.Add(s);
+            if (page.IsEditable(s.Layer) && Touches(s, ax, ay, bx, by, radius) && !page.IsCovered(s.Z, s.Layer, bx, by)) results.Add(s);
         }
     }
 
     /// <summary>True if the stroke's ink (centerline plus local nib radius) intersects the capsule.</summary>
-    public static bool Touches(Stroke s, float ax, float ay, float bx, float by, float radius)
+    public static unsafe bool Touches(Stroke s, float ax, float ay, float bx, float by, float radius)
     {
         if (!(radius >= 0f) || !float.IsFinite(radius)) return false;
         if (s.IsFill) return TouchesFill(s, ax, ay, bx, by, radius);
         var pts = s.Points;
+        if (Native.NibNative.IsAvailable)
+        {
+            fixed (InkPoint* pPts = pts)
+                return Native.NibNative.nib_eraser_touches(pPts, pts.Length, s.Width, ax, ay, bx, by, radius) != 0;
+        }
         float nib = s.Width * 0.5f;
         float reach = radius + nib;
         var cap = new Capsule(ax, ay, bx, by, reach);
@@ -61,7 +66,8 @@ public sealed class StrokeEraser
     private static bool TouchesFill(Stroke s, float ax, float ay, float bx, float by, float radius)
     {
         var b = s.Bounds;
-        float margin = MathF.Min(radius * 0.5f, 0.25f * MathF.Min(b.Width, b.Height));
+        // Tape is no background of something else: touching it anywhere is enough.
+        float margin = s.IsTape ? 0f : MathF.Min(radius * 0.5f, 0.25f * MathF.Min(b.Width, b.Height));
         // Sample the sweep so a fast eraser stroke across a fill still counts.
         float len = MathF.Sqrt((bx - ax) * (bx - ax) + (by - ay) * (by - ay));
         int steps = Math.Clamp((int)(len / MathF.Max(radius, 0.5f)) + 1, 1, 64);
@@ -79,11 +85,28 @@ public sealed class StrokeEraser
     /// of the capsule, or null if the stroke is untouched. Pieces get fresh ids and keep the original Z.
     /// A fill is never cut into pieces: when touched it is removed whole (an empty list).
     /// </summary>
-    public List<Stroke>? Cut(Stroke s, float ax, float ay, float bx, float by, float radius)
+    public unsafe List<Stroke>? Cut(Stroke s, float ax, float ay, float bx, float by, float radius)
     {
         if (!(radius >= 0f) || !float.IsFinite(radius)) return null;
         if (s.IsFill) return TouchesFill(s, ax, ay, bx, by, radius) ? new List<Stroke>(0) : null;
         var pts = s.Points;
+        if (Native.NibNative.IsAvailable)
+        {
+            fixed (InkPoint* pPts = pts)
+            {
+                var res = Native.NibNative.nib_eraser_cut(pPts, pts.Length, s.Width, ax, ay, bx, by, radius);
+                if (res.Untouched != 0) return null;
+                var outPieces = new List<Stroke>(res.PieceCount);
+                for (int i = 0; i < res.PieceCount; i++)
+                {
+                    ref readonly var pc = ref res.Pieces[i];
+                    var arr = new InkPoint[pc.Count];
+                    new ReadOnlySpan<InkPoint>(res.Points + pc.Start, pc.Count).CopyTo(arr);
+                    outPieces.Add(s.WithPoints(arr, IdGenerator.Next()));
+                }
+                return outPieces;
+            }
+        }
         var cap = new Capsule(ax, ay, bx, by, radius);
         bool any = false;
         for (int i = 0; i < pts.Length; i++)

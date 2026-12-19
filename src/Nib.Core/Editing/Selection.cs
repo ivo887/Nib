@@ -14,7 +14,10 @@ public sealed class Selection
 {
     public List<Stroke> Strokes { get; } = new();
     public List<TextContainer> Texts { get; } = new();
-    public bool IsEmpty => Strokes.Count == 0 && Texts.Count == 0;
+    public List<ImageItem> Images { get; } = new();
+    public bool IsEmpty => Strokes.Count == 0 && Texts.Count == 0 && Images.Count == 0;
+    /// <summary>Set when the selection is exactly one picture.</summary>
+    public ImageItem? SingleImage => Images.Count == 1 && Strokes.Count == 0 && Texts.Count == 0 ? Images[0] : null;
 
     public RectF Bounds
     {
@@ -23,11 +26,12 @@ public sealed class Selection
             var r = RectF.Empty;
             foreach (var s in Strokes) r = r.Union(s.Bounds);
             foreach (var t in Texts) r = r.Union(t.Bounds);
+            foreach (var i in Images) r = r.Union(i.Bounds);
             return r;
         }
     }
 
-    public void Clear() { Strokes.Clear(); Texts.Clear(); }
+    public void Clear() { Strokes.Clear(); Texts.Clear(); Images.Clear(); }
 
     /// <summary>Re-resolves selected items against the page after an edit (same ids, new instances).</summary>
     public void Refresh(Page page)
@@ -41,6 +45,11 @@ public sealed class Selection
         {
             var t = page.FindText(Texts[i].Id);
             if (t is null) Texts.RemoveAt(i); else Texts[i] = t;
+        }
+        for (int i = Images.Count - 1; i >= 0; i--)
+        {
+            var m = page.FindImage(Images[i].Id);
+            if (m is null) Images.RemoveAt(i); else Images[i] = m;
         }
     }
 }
@@ -100,6 +109,7 @@ public static class SelectionOps
             for (int si = 0; si < strokes.Count; si++)
             {
                 var s = strokes[si];
+                if (!page.IsEditable(s.Layer)) continue;
                 var pts = s.Points;
                 int step = Math.Max(1, pts.Length / 64); // sample long strokes
                 int totalTests = (pts.Length - 1) / step + 1;
@@ -126,6 +136,7 @@ public static class SelectionOps
             for (int ti = 0; ti < texts.Count; ti++)
             {
                 var t = texts[ti];
+                if (!page.IsEditable(t.Layer)) continue;
                 var b = t.Bounds;
                 float cx = b.CenterX, cy = b.CenterY;
                 if (cx >= bLeft && cx <= bRight && cy >= bTop && cy <= bBottom)
@@ -136,6 +147,8 @@ public static class SelectionOps
                     if (hit) into.Texts.Add(t);
                 }
             }
+            foreach (var i in page.Images)
+                if (!i.Locked && page.IsEditable(i.Layer) && PointInPolygon(lasso, i.Bounds.CenterX, i.Bounds.CenterY)) into.Images.Add(i);
         }
         finally
         {
@@ -259,23 +272,38 @@ public static class SelectionOps
             for (int i = 0; i < moved.Length; i++) moved[i] = sel.Strokes[i].Transformed(m);
             cmd.Add(new StrokesCommand(name, sel.Strokes.ToArray(), moved));
         }
-        float scale = MathF.Sqrt(MathF.Abs(m.M11 * m.M22 - m.M12 * m.M21));
-        bool preserveHeight = MathF.Abs(scale - 1f) < 1e-4f;
-        foreach (var t in sel.Texts)
-        {
-            // Text containers move with the selection; resize scales their wrap width. Text is not rotated.
-            var corner = Vector2.Transform(new Vector2(t.X, t.Y), m);
-            var moved = new TextContainer(t.Id, t.Z, corner.X, corner.Y, t.Width * scale, t.Text, preserveHeight ? t.MeasuredHeight : 0);
-            cmd.Add(new TextCommand(name, t, moved));
-        }
+        foreach (var t in sel.Texts) cmd.Add(new TextCommand(name, t, Transformed(t, m)));
+        foreach (var i in sel.Images) cmd.Add(new ImageCommand(name, i, i.Transformed(m)));
         return cmd;
     }
 
-    public static IUndoCommand Recolor(Selection sel, uint color)
+    /// <summary>Colors the ink of the selection; with <paramref name="tape"/> set its tape instead.</summary>
+    public static IUndoCommand Recolor(Selection sel, uint color, bool tape = false)
     {
-        var recolored = new Stroke[sel.Strokes.Count];
-        for (int i = 0; i < recolored.Length; i++) recolored[i] = sel.Strokes[i].WithColor(color);
-        return new StrokesCommand("Recolor", sel.Strokes.ToArray(), recolored);
+        var old = sel.Strokes.FindAll(s => s.IsTape == tape);
+        return new StrokesCommand(tape ? "Tape color" : "Recolor", old.ToArray(), old.ConvertAll(s => s.WithColor(color)).ToArray());
+    }
+
+    /// <summary>The writing on a sticky note: it moves and goes away with the note.</summary>
+    public static List<Stroke> WritingOn(Page page, TextContainer note)
+    {
+        var hits = new List<Stroke>();
+        if (!note.IsNote) return hits;
+        var paper = note.NoteRect;
+        page.StrokeIndex.Query(paper, hits);
+        hits.RemoveAll(s => s.Z < note.Z || s.Layer != note.Layer || !paper.Contains(s.Bounds.CenterX, s.Bounds.CenterY)
+            || s.Bounds.Width > paper.Width * 1.2f || s.Bounds.Height > paper.Height * 1.2f);
+        hits.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        return hits;
+    }
+
+    /// <summary>Everything on the page that can be changed.</summary>
+    public static void SelectAll(Page page, Selection into)
+    {
+        into.Clear();
+        foreach (var s in page.Strokes) if (page.IsEditable(s.Layer)) into.Strokes.Add(s);
+        foreach (var t in page.Texts) if (page.IsEditable(t.Layer)) into.Texts.Add(t);
+        foreach (var i in page.Images) if (!i.Locked && page.IsEditable(i.Layer)) into.Images.Add(i);
     }
 
     public static IUndoCommand Delete(Selection sel)
@@ -283,24 +311,116 @@ public static class SelectionOps
         var cmd = new CompositeCommand("Delete");
         if (sel.Strokes.Count > 0) cmd.Add(new StrokesCommand("Delete", sel.Strokes.ToArray(), null));
         foreach (var t in sel.Texts) cmd.Add(new TextCommand("Delete", t, null));
+        foreach (var i in sel.Images) cmd.Add(new ImageCommand("Delete", i, null));
         return cmd;
     }
 
-    /// <summary>Copies of the selection with fresh ids, new Z on top, offset by (dx, dy). Used by paste and duplicate.</summary>
-    public static IUndoCommand PasteCopies(Page page, IReadOnlyList<Stroke> strokes, IReadOnlyList<TextContainer> texts, float dx, float dy)
+    /// <summary>Text under a move, resize or turn: the corner follows, the box and its note grow, the letters keep their size.</summary>
+    public static TextContainer Transformed(TextContainer t, Matrix3x2 m)
     {
-        var cmd = new CompositeCommand("Paste");
+        float scale = MathF.Sqrt(MathF.Abs(m.M11 * m.M22 - m.M12 * m.M21));
+        bool sameSize = MathF.Abs(scale - 1f) < 1e-4f;
+        if (!t.IsNote)
+        {
+            var at = Vector2.Transform(new Vector2(t.X, t.Y), m);
+            return t.With(at.X, at.Y, t.Width * scale, measuredHeight: sameSize ? t.MeasuredHeight : 0);
+        }
+        // The paper scales, not the margin inside it.
+        var r = t.NoteRect;
+        var corner = Vector2.Transform(new Vector2(r.Left, r.Top), m);
+        float w = MathF.Max(r.Width * scale, 72f), h = MathF.Max((t.MinHeight + 2 * TextContainer.NotePadY) * scale, 56f);
+        return t.With(corner.X + TextContainer.NotePadX, corner.Y + TextContainer.NotePadY, w - 2 * TextContainer.NotePadX,
+            measuredHeight: sameSize ? t.MeasuredHeight : 0, minHeight: h - 2 * TextContainer.NotePadY);
+    }
+
+    /// <summary>Puts the selection above or below everything else on the page; imported PDF pages stay at the very back.</summary>
+    public static IUndoCommand? Restack(Page page, Selection sel, bool front)
+    {
+        if (sel.IsEmpty) return null;
+        var all = new List<(long Z, object Item)>();
+        foreach (var s in sel.Strokes) all.Add((s.Z, s));
+        foreach (var t in sel.Texts) all.Add((t.Z, t));
+        foreach (var i in sel.Images) all.Add((i.Z, i));
+        all.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        long low = long.MaxValue, floor = long.MinValue;
+        foreach (var s in page.Strokes) low = Math.Min(low, s.Z);
+        foreach (var t in page.Texts) low = Math.Min(low, t.Z);
+        foreach (var i in page.Images) if (!i.Locked) low = Math.Min(low, i.Z); else floor = Math.Max(floor, i.Z);
+        // Equal z is fine: pictures and notes cover ink of the same z, and locked pages are painted first.
+        long z = low - all.Count;
+        var cmd = new CompositeCommand(front ? "Bring to front" : "Send to back");
+        foreach (var (_, item) in all)
+        {
+            long to = front ? page.NextZ() : Math.Max(z++, floor == long.MinValue ? long.MinValue : floor);
+            cmd.Add(item switch
+            {
+                Stroke s => new StrokesCommand(cmd.Name, new[] { s }, new[] { s.WithZ(to) }),
+                TextContainer t => new TextCommand(cmd.Name, t, t.With(z: to)),
+                _ => new ImageCommand(cmd.Name, (ImageItem)item, ((ImageItem)item).With(z: to)),
+            });
+        }
+        return cmd;
+    }
+
+    /// <summary>Moves the selection to another layer; it keeps its look and its order within the layer.</summary>
+    public static IUndoCommand ToLayer(Selection sel, int layer)
+    {
+        var cmd = new CompositeCommand("Move to layer");
+        if (sel.Strokes.Count > 0) cmd.Add(new StrokesCommand("Move to layer", sel.Strokes.ToArray(), sel.Strokes.ConvertAll(s => s.WithLayer(layer))));
+        foreach (var t in sel.Texts) cmd.Add(new TextCommand("Move to layer", t, t.With(layer: layer)));
+        foreach (var i in sel.Images) cmd.Add(new ImageCommand("Move to layer", i, i.With(layer: layer)));
+        return cmd;
+    }
+
+    /// <summary>Copies of the selection with fresh ids on the active layer, new Z on top, offset by (dx, dy). Used by paste and duplicate.</summary>
+    public static IUndoCommand PasteCopies(Page page, IReadOnlyList<Stroke> strokes, IReadOnlyList<TextContainer> texts, float dx, float dy,
+        IReadOnlyList<ImageItem>? images = null, string name = "Paste")
+    {
+        var cmd = new CompositeCommand(name);
+        int layer = page.ActiveLayer;
+        foreach (var i in images ?? Array.Empty<ImageItem>())
+            cmd.Add(new ImageCommand(name, null, i.With(frame: i.Frame.Offset(dx, dy), id: IdGenerator.Next(), z: page.NextZ(), layer: layer)));
         var m = Matrix3x2.CreateTranslation(dx, dy);
         if (strokes.Count > 0)
         {
             var copies = new Stroke[strokes.Count];
             for (int i = 0; i < copies.Length; i++)
-                copies[i] = strokes[i].Transformed(m, IdGenerator.Next(), page.NextZ());
-            cmd.Add(new StrokesCommand("Paste", null, copies));
+                copies[i] = strokes[i].Transformed(m, IdGenerator.Next(), page.NextZ()).WithLayer(layer);
+            cmd.Add(new StrokesCommand(name, null, copies));
         }
         foreach (var t in texts)
-            cmd.Add(new TextCommand("Paste", null, new TextContainer(IdGenerator.Next(), page.NextZ(), t.X + dx, t.Y + dy, t.Width, t.Text, t.MeasuredHeight)));
+            cmd.Add(new TextCommand(name, null, t.With(t.X + dx, t.Y + dy, id: IdGenerator.Next(), z: page.NextZ(), layer: layer)));
         return cmd;
+    }
+
+    /// <summary>Distance between copies pasted on the same spot, so that each one stays visible.</summary>
+    public const float PasteStep = 16f;
+
+    /// <summary>
+    /// How far to move the copied ink (whose bounds are <paramref name="bounds"/>) to paste it at <paramref name="at"/>:
+    /// one step further for each repeat, and never exactly on top of the original.
+    /// </summary>
+    public static Vector2 PasteOffset(RectF bounds, Vector2 at, int repeat)
+    {
+        var d = new Vector2(at.X - bounds.Left, at.Y - bounds.Top);
+        if (MathF.Abs(d.X) < PasteStep * 0.5f && MathF.Abs(d.Y) < PasteStep * 0.5f) repeat++;
+        return d + new Vector2(PasteStep * Math.Max(repeat, 0));
+    }
+
+    /// <summary>
+    /// <paramref name="last"/> if it is in view (NaN: there is none), else a point near the top left of the part of the page
+    /// that is in view.
+    /// </summary>
+    public static Vector2 InsertionPoint(Vector2 last, RectF visible, PageLayout layout)
+    {
+        if (visible.Contains(last.X, last.Y)) return last;
+        var area = visible;
+        if (layout.Mode == PageMode.Fixed)
+        {
+            var onSheet = visible.Intersect(layout.Bounds);
+            if (!onSheet.IsEmpty) area = onSheet;
+        }
+        return new Vector2(area.Left + MathF.Min(96f, area.Width * 0.15f), area.Top + MathF.Min(96f, area.Height * 0.15f));
     }
 
     /// <summary>
@@ -316,12 +436,20 @@ public static class SelectionOps
             float earliest = float.PositiveInfinity;
             foreach (var s in page.Strokes)
             {
+                if (!page.IsEditable(s.Layer)) continue;
                 float start = vertical ? s.Bounds.Top : s.Bounds.Left;
                 if (start >= at && start < earliest) earliest = start;
             }
             foreach (var t in page.Texts)
             {
+                if (!page.IsEditable(t.Layer)) continue;
                 float start = vertical ? t.Y : t.X;
+                if (start >= at && start < earliest) earliest = start;
+            }
+            foreach (var i in page.Images)
+            {
+                if (i.Locked || !page.IsEditable(i.Layer)) continue;
+                float start = vertical ? i.Bounds.Top : i.Bounds.Left;
                 if (start >= at && start < earliest) earliest = start;
             }
             if (!float.IsFinite(earliest)) return null;
@@ -335,7 +463,7 @@ public static class SelectionOps
         foreach (var s in page.Strokes)
         {
             float start = vertical ? s.Bounds.Top : s.Bounds.Left;
-            if (start < at) continue;
+            if (start < at || !page.IsEditable(s.Layer)) continue;
             movedOld.Add(s);
             movedNew.Add(s.Transformed(m));
         }
@@ -344,8 +472,13 @@ public static class SelectionOps
         foreach (var t in page.Texts)
         {
             float start = vertical ? t.Y : t.X;
-            if (start < at) continue;
+            if (start < at || !page.IsEditable(t.Layer)) continue;
             cmd.Add(new TextCommand("Insert space", t, vertical ? t.MovedTo(t.X, t.Y + delta) : t.MovedTo(t.X + delta, t.Y)));
+        }
+        foreach (var i in page.Images)
+        {
+            if (i.Locked || (vertical ? i.Bounds.Top : i.Bounds.Left) < at || !page.IsEditable(i.Layer)) continue;
+            cmd.Add(new ImageCommand("Insert space", i, i.Transformed(m)));
         }
         return cmd.Count > 0 ? cmd : null;
     }

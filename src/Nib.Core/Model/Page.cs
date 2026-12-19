@@ -14,6 +14,7 @@ public interface IPageObserver
     void OnTextChanged(Page page, TextContainer? oldText, TextContainer? newText);
     void OnLayoutChanged(Page page, PageLayout oldLayout);
     void OnTitleChanged(Page page);
+    void OnImageChanged(Page page, ImageItem? oldImage, ImageItem? newImage) { }
 }
 
 /// <summary>
@@ -27,6 +28,8 @@ public sealed class Page
     private readonly Dictionary<long, Stroke> _strokesById = new();
     private readonly List<TextContainer> _texts = new();
     private readonly Dictionary<long, TextContainer> _textsById = new();
+    private readonly List<ImageItem> _images = new();
+    private readonly Dictionary<long, ImageItem> _imagesById = new();
     private readonly List<IPageObserver> _observers = new(2);
     private static readonly IReadOnlyList<Stroke> NoStrokes = Array.Empty<Stroke>();
     private long _maxZ;
@@ -37,6 +40,8 @@ public sealed class Page
     public PageLayout Layout { get; private set; }
     public IReadOnlyList<Stroke> Strokes => _strokes;
     public IReadOnlyList<TextContainer> Texts => _texts;
+    /// <summary>Pictures and PDF pages in paint order. A page holds few of them, so they need no spatial index.</summary>
+    public IReadOnlyList<ImageItem> Images => _images;
     public SpatialGrid<Stroke> StrokeIndex { get; } = new(256f);
     public SpatialGrid<TextContainer> TextIndex { get; } = new(512f);
     /// <summary>Undo history. Settable so the history survives the page being evicted from memory and reloaded.</summary>
@@ -52,7 +57,7 @@ public sealed class Page
     }
 
     /// <summary>Builds a page from storage in one pass (no observer notifications, single sort).</summary>
-    public static Page Load(long id, long sectionId, string title, PageLayout layout, IEnumerable<Stroke> strokes, IEnumerable<TextContainer> texts)
+    public static Page Load(long id, long sectionId, string title, PageLayout layout, IEnumerable<Stroke> strokes, IEnumerable<TextContainer> texts, IEnumerable<ImageItem>? images = null)
     {
         var p = new Page(id, title, layout) { SectionId = sectionId };
         if (strokes is IReadOnlyCollection<Stroke> strokeColl)
@@ -90,6 +95,16 @@ public sealed class Page
             if (t.Z > p._maxZ) p._maxZ = t.Z;
         }
         if (!textsSorted) p._texts.Sort(static (a, b) => a.Z.CompareTo(b.Z));
+        if (images is not null)
+        {
+            foreach (var i in images)
+            {
+                if (!p._imagesById.TryAdd(i.Id, i)) continue;
+                p._images.Insert(InsertionIndex(p._images, i.Z), i);
+                if (i.Z > p._maxZ) p._maxZ = i.Z;
+            }
+        }
+        if (layout.Layers is not null) p.SetActiveLayer(Editing.LayerOps.Default(layout));
         return p;
     }
 
@@ -101,6 +116,53 @@ public sealed class Page
 
     public Stroke? FindStroke(long id) => _strokesById.TryGetValue(id, out var s) ? s : null;
     public TextContainer? FindText(long id) => _textsById.TryGetValue(id, out var t) ? t : null;
+
+    public ImageItem? FindImage(long id) => _imagesById.TryGetValue(id, out var i) ? i : null;
+
+    /// <summary>The topmost picture at a point that can be picked up (visible, not locked, on an editable layer).</summary>
+    public ImageItem? ImageAt(float x, float y, bool includeLocked = false)
+    {
+        ImageItem? best = null;
+        int bestLayer = -1;
+        foreach (var i in _images)
+        {
+            if (i.Locked && !includeLocked || !IsEditable(i.Layer) || !i.Contains(x, y)) continue;
+            int layer = PageLayers.IndexOf(Layout, i.Layer);
+            if (layer >= bestLayer) { best = i; bestLayer = layer; }
+        }
+        return best;
+    }
+
+    /// <summary>Whether a picture or sticky note that is newer, or on a higher layer, hides the page at this point from an item.</summary>
+    public bool IsCovered(long z, int layer, float x, float y)
+    {
+        if (_images.Count == 0 && _texts.Count == 0) return false;
+        int at = PageLayers.IndexOf(Layout, layer);
+        foreach (var i in _images)
+            if (Above(i.Z, i.Layer) && i.Contains(x, y)) return true;
+        foreach (var t in _texts)
+            if (t.IsNote && Above(t.Z, t.Layer) && t.NoteRect.Contains(x, y)) return true;
+        return false;
+
+        bool Above(long otherZ, int otherLayer)
+        {
+            if (!IsVisible(otherLayer)) return false;
+            int o = PageLayers.IndexOf(Layout, otherLayer);
+            return o > at || (o == at && otherZ > z);
+        }
+    }
+
+    // ---- Layers ----
+
+    /// <summary>Layer that new content goes to. A view choice of this session: not saved and not undone.</summary>
+    public int ActiveLayer { get; private set; }
+
+    public void SetActiveLayer(int id) => ActiveLayer = PageLayers.Of(Layout)[PageLayers.IndexOf(Layout, id)].Id;
+
+    public bool IsVisible(int layer) => Layout.Layers is null || !PageLayers.Of(Layout)[PageLayers.IndexOf(Layout, layer)].Hidden;
+
+    /// <summary>Visible and not locked: erasers, lasso and taps may change it.</summary>
+    public bool IsEditable(int layer) => Layout.Layers is null || PageLayers.Of(Layout)[PageLayers.IndexOf(Layout, layer)] is { Hidden: false, Locked: false };
 
     /// <summary>Runs a command and records it for undo.</summary>
     public void Execute(IUndoCommand cmd)
@@ -119,6 +181,7 @@ public sealed class Page
             var r = RectF.Empty;
             for (int i = 0; i < _strokes.Count; i++) r = r.Union(_strokes[i].Bounds);
             for (int i = 0; i < _texts.Count; i++) r = r.Union(_texts[i].Bounds);
+            for (int i = 0; i < _images.Count; i++) r = r.Union(_images[i].Bounds);
             return r;
         }
     }
@@ -398,6 +461,26 @@ public sealed class Page
         for (int i = 0; i < _observers.Count; i++) _observers[i].OnTextChanged(this, old, null);
     }
 
+    internal void PutImage(ImageItem image)
+    {
+        _imagesById.TryGetValue(image.Id, out var old);
+        if (old is not null) _images.Remove(old);
+        _imagesById[image.Id] = image;
+        _images.Insert(InsertionIndex(_images, image.Z), image);
+        if (image.Z > _maxZ) _maxZ = image.Z;
+        Version++;
+        for (int i = 0; i < _observers.Count; i++) _observers[i].OnImageChanged(this, old, image);
+        GrowSheetsFor(image.Bounds.Bottom, image.Locked);
+    }
+
+    internal void RemoveImage(long id)
+    {
+        if (!_imagesById.Remove(id, out var old)) return;
+        _images.Remove(old);
+        Version++;
+        for (int i = 0; i < _observers.Count; i++) _observers[i].OnImageChanged(this, old, null);
+    }
+
     /// <summary>
     /// Records a renderer-measured height without creating an undo step (it is derived data).
     /// </summary>
@@ -420,6 +503,7 @@ public sealed class Page
         if (layout == Layout) return;
         var old = Layout;
         Layout = layout;
+        SetActiveLayer(ActiveLayer); // its layer may be gone
         Version++;
         for (int i = 0; i < _observers.Count; i++) _observers[i].OnLayoutChanged(this, old);
     }
@@ -432,8 +516,9 @@ public sealed class Page
         for (int i = 0; i < _observers.Count; i++) _observers[i].OnTitleChanged(this);
     }
 
-    private void GrowSheetsFor(float bottom)
+    private void GrowSheetsFor(float bottom, bool covers = false)
     {
+        if (covers) return; // an imported PDF page fills its sheet: no empty sheet after it
         if (Layout.Mode != PageMode.Fixed || float.IsInfinity(bottom)) return;
         var grown = Layout.EnsureSheetsFor(bottom);
         if (!ReferenceEquals(grown, Layout)) SetLayout(grown);
@@ -474,6 +559,7 @@ public sealed class Page
     {
         Stroke s => s.Z,
         TextContainer t => t.Z,
+        ImageItem i => i.Z,
         _ => 0,
     };
 }

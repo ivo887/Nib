@@ -68,41 +68,48 @@ indent, clear formatting; these are stored and rendered already, and pasting kee
 groups in the sidebar (storage supports them), custom tag editor (storage supports it), ruler, and page
 thumbnails.
 
+## Added in December 2026
+
+- Recycle bin with Undo after deleting, search in typed text and handwriting, automatic daily backups.
+- Text format bar, pressure curve editor, ink to text, arrows, ruler.
+- Sticky notes, tape, pictures, PDF pages to write on, links to pages and websites.
+- Page templates, page previews, saved elements, layers, two pages side by side.
+
+Left out on request: audio synced to ink, and sync through a folder for now.
+
 ## v1: everyday parity
 
 **Pens and ink**
-- Custom pressure-curve editor (drag points) and a calibration screen that records the lightest and
+- ~~Custom pressure-curve editor~~ (done). A calibration screen that records the lightest and
   firmest press.
-- ~~Shape recognition~~ (done: hold at stroke end snaps to line, circle, ellipse, triangle, rectangle or square; arrows still to do).
-- Ruler: two-finger rotate, snaps ink to its edge.
-- Ink-to-text (Windows handwriting recognition, offline) on a lasso selection.
+- ~~Shape recognition~~ (done: hold at stroke end snaps to line, circle, ellipse, triangle, rectangle, square or arrow).
+- ~~Ruler~~ (done).
+- ~~Ink-to-text on a lasso selection~~ (done).
 - Ink-to-math: handwriting → LaTeX (stored as an equation object, editable as LaTeX).
 - Delegated ink trail (Windows 11 24H2+) as an optional "zero frame" wet-ink path, if measurements show
   it beats the swap chain path with `SwapChainPanel`.
 
 **Text**
-- Format bar: font, size, color, highlight, strikethrough, indent, clear formatting.
+- ~~Format bar~~ (done).
 - Tables (insert, add/remove rows and columns, Tab navigation).
 - Find on page (Ctrl+F) and find & replace.
-- Links: web URLs (auto-detected), links to notebooks, sections, pages and paragraphs (Copy link),
-  `[[page]]` wiki links, Ctrl+K.
+- Links to web addresses and pages (done). Still to do: links to notebooks, sections and paragraphs,
+  `[[page]]` wiki links.
 
 **Content**
-- Images: paste, drag in, insert. Move, resize, crop, and pen-annotate on top.
-- File attachments, and PDF printouts (each PDF page becomes a page background, so you can write on it).
-- Audio recording synced to ink: tap a stroke to play from that moment.
-- Page templates: save a page as a template, then use it per section or notebook.
-- Backgrounds from a custom image or a PDF page. Custom paper sizes.
+- ~~Images: paste, drag in, insert, crop, write on top~~ (done).
+- File attachments. PDF pages to write on are done.
+- Page templates are done; a default template per section or notebook is still to do.
+- Custom paper sizes.
 
 **Organization**
 - Section groups in the sidebar. Drag pages and sections between sections and notebooks.
-- Page thumbnails in the page list (rendered off-thread from the tile cache).
-- Search (Ctrl+E) with page, section, notebook or all scopes: titles, typed text, handwriting
-  (InkAnalyzer, recognized in the background on idle cores), and OCR of images and PDF printouts.
-  Ranked results with highlight-in-page.
+- ~~Page thumbnails in the page list~~ (done).
+- Search in titles, typed text and handwriting is done. Still to do: page, section and notebook scopes, and
+  OCR of images and PDF pages.
 - Custom tags (name, symbol, color, shortcut). Tag summary filters.
 - Quick Note: a global shortcut opens a small always-on-top page in the Unfiled section.
-- Recycle bin (pages and sections, kept for 60 days; soft delete is already in the MVP schema).
+- ~~Recycle bin~~ (done).
 
 **Export and import**
 - Export PNG (per page, chosen DPI), SVG, and Markdown (text only, ink as embedded SVG).

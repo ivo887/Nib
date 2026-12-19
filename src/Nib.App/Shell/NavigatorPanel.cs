@@ -69,6 +69,7 @@ public sealed partial class NavigatorPanel : UserControl
     private readonly TextBlock _nbBadgeText = new() { FontSize = 10.5, FontWeight = FontWeights.SemiBold, HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center };
     private readonly TextBlock _nbName = new() { FontSize = 12, LineHeight = 14, FontWeight = FontWeights.SemiBold, TextWrapping = TextWrapping.Wrap, MaxLines = 2, TextTrimming = TextTrimming.CharacterEllipsis, VerticalAlignment = VerticalAlignment.Center };
     private readonly ListView _railList = new() { SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true, Padding = new Thickness(0, 2, 0, 4) };
+    private readonly Button _binButton = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Height = 28, Padding = new Thickness(8, 0, 6, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(0), Background = s_transparentBrush, Opacity = 0.8 };
     private readonly Button _addSectionButton = new() { HorizontalAlignment = HorizontalAlignment.Stretch, HorizontalContentAlignment = HorizontalAlignment.Left, Height = 28, Padding = new Thickness(8, 0, 6, 0), CornerRadius = new CornerRadius(6), BorderThickness = new Thickness(0), Background = s_transparentBrush };
 
     // Pages
@@ -111,6 +112,9 @@ public sealed partial class NavigatorPanel : UserControl
     public event Action<PageInfo, string>? PageCommand;
     public event Action<bool>? PinToggled;
     public event Action? CloseRequested;
+    public event Action? RecycleBinRequested;
+    public event Action<bool>? ThumbnailsToggled;
+    public event Action<long?>? TemplateRequested;
 #pragma warning disable CS0067 // kept for the window's wiring; the two-column layout has no collapsible tree or notebook drag
     public event Action<List<long>, List<long>>? CollapseStateChanged;
     public event Action<List<long>>? NotebooksReordered;
@@ -129,10 +133,7 @@ public sealed partial class NavigatorPanel : UserControl
         var dq = DispatcherQueue ?? Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         if (dq is not null)
         {
-            _filterDebounce = dq.CreateTimer();
-            _filterDebounce.Interval = TimeSpan.FromMilliseconds(40);
-            _filterDebounce.IsRepeating = false;
-            _filterDebounce.Tick += (_, _) => RebuildPages(animate: false);
+            _filterDebounce = Platform.UiTimers.Create(dq, 40, () => RebuildPages(animate: false));
         }
         _filterBox.Padding = new Thickness(28, 5, 26, 0); // text box content ignores vertical centering; 5 px centers 12.5 px text in 30
         _filterBox.TextChanged += (_, _) =>
@@ -220,6 +221,7 @@ public sealed partial class NavigatorPanel : UserControl
         rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
         rail.RowDefinitions.Add(new RowDefinition { Height = new GridLength(1, GridUnitType.Star) });
         rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
+        rail.RowDefinitions.Add(new RowDefinition { Height = GridLength.Auto });
 
         // Notebook switcher: the notebook's badge and name; opens a menu of notebooks and the notebook's own commands.
         _nbBadge.Child = _nbBadgeText;
@@ -258,11 +260,22 @@ public sealed partial class NavigatorPanel : UserControl
         _addSectionButton.Opacity = 0.8;
         _addSectionButton.Click += (_, _) => CreateSectionRequested?.Invoke(_viewNotebookId != 0 ? _viewNotebookId : null);
         UiAnimator.AttachPressFeedback(_addSectionButton, 0.96f);
-        ToolTipService.SetToolTip(_addSectionButton, MenuKit.Shortcut("NewSection") is { } k ? $"New section ({k})" : "New section");
         AutomationProperties.SetName(_addSectionButton, "New section");
         _ghostButtons.Add(_addSectionButton);
         Grid.SetRow(_addSectionButton, 2);
         rail.Children.Add(_addSectionButton);
+
+        var bin = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        bin.Children.Add(new FontIcon { Glyph = "\uE74D", FontSize = 11, VerticalAlignment = VerticalAlignment.Center });
+        bin.Children.Add(new TextBlock { Text = "Recycle bin", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
+        _binButton.Content = bin;
+        _binButton.Click += (_, _) => RecycleBinRequested?.Invoke();
+        UiAnimator.AttachPressFeedback(_binButton, 0.96f);
+        AutomationProperties.SetName(_binButton, "Recycle bin");
+        ToolTipService.SetToolTip(_binButton, "Restore deleted pages, sections and notebooks");
+        _ghostButtons.Add(_binButton);
+        Grid.SetRow(_binButton, 3);
+        rail.Children.Add(_binButton);
 
         _railHost.Child = rail;
         return _railHost;
@@ -278,10 +291,30 @@ public sealed partial class NavigatorPanel : UserControl
         var header = new Grid { Height = 32, Padding = new Thickness(6, 0, 4, 0), ColumnSpacing = 7 };
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        header.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
         header.Children.Add(_pagesDot);
+        Grid.SetColumn(_thumbsButton, 2);
+        header.Children.Add(_thumbsButton);
+        UiAnimator.AttachPressFeedback(_thumbsButton, 0.94f);
+        _thumbsButton.Click += (_, _) => { SetThumbnails(_thumbsButton.IsChecked == true); ThumbnailsToggled?.Invoke(_thumbnails); };
+        ToolTipService.SetToolTip(_thumbsButton, "Page previews");
+        AutomationProperties.SetName(_thumbsButton, "Page previews");
         var titles = new StackPanel { Orientation = Orientation.Horizontal, VerticalAlignment = VerticalAlignment.Center, Spacing = 6 };
         titles.Children.Add(_pagesTitle);
         titles.Children.Add(_pagesCount);
+        // A horizontal StackPanel never limits its children, so a long section name ran under the edge instead of ending in "…".
+        void FitTitle()
+        {
+            double room = header.ActualWidth - header.Padding.Left - header.Padding.Right - _pagesCount.ActualWidth - titles.Spacing
+                - (_thumbsButton.Visibility == Visibility.Visible ? _thumbsButton.ActualWidth + header.ColumnSpacing : 0)
+                - (_pagesDot.Visibility == Visibility.Visible ? _pagesDot.ActualWidth + header.ColumnSpacing : 0);
+            double max = Math.Max(48, Math.Floor(room));
+            if (Math.Abs(_pagesTitle.MaxWidth - max) > 0.5) _pagesTitle.MaxWidth = max;
+        }
+        header.SizeChanged += (_, _) => FitTitle();
+        _pagesCount.SizeChanged += (_, _) => FitTitle();
+        _pagesDot.SizeChanged += (_, _) => FitTitle();
+        _thumbsButton.SizeChanged += (_, _) => FitTitle();
         Grid.SetColumn(titles, 1);
         header.Children.Add(titles);
         _pagesHost.Children.Add(header);
@@ -298,24 +331,34 @@ public sealed partial class NavigatorPanel : UserControl
         Grid.SetRow(_pagesList, 1);
         _pagesHost.Children.Add(_pagesList);
 
-        var newMenu = new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedRight };
-        MenuKit.Item(newMenu, "New page", "\uE7C3", () => CreatePageRequested?.Invoke(TargetSectionForNewPage(), 0), "NewPage");
-        MenuKit.Item(newMenu, "New subpage", "\uE8A5", () => CreatePageRequested?.Invoke(TargetSectionForNewPage(), 1), "NewSubpage");
-        MenuKit.Separator(newMenu);
-        MenuKit.Item(newMenu, "New section", "\uE8F1", () => CreateSectionRequested?.Invoke(_viewNotebookId != 0 ? _viewNotebookId : null), "NewSection");
-        MenuKit.Item(newMenu, "New notebook", "\uE82D", () => CreateNotebookRequested?.Invoke());
         var newContent = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center };
         newContent.Children.Add(new FontIcon { Glyph = "\uE710", FontSize = 12, VerticalAlignment = VerticalAlignment.Center });
         newContent.Children.Add(new TextBlock { Text = "New page", FontSize = 12.5, VerticalAlignment = VerticalAlignment.Center });
         _newPageButton.Content = newContent;
-        _newPageButton.Flyout = newMenu;
         _newPageButton.Click += (_, _) => CreatePageRequested?.Invoke(TargetSectionForNewPage(), 0);
-        ToolTipService.SetToolTip(_newPageButton, MenuKit.Shortcut("NewPage") is { } keys ? $"New page ({keys})" : "New page");
         AutomationProperties.SetName(_newPageButton, "New page; more create options");
         _newPageButton.Margin = new Thickness(0, 3, 0, 0);
         Grid.SetRow(_newPageButton, 2);
         _pagesHost.Children.Add(_newPageButton);
         return _pagesHost;
+    }
+
+    /// <summary>
+    /// Tooltips and the New menu with the current shortcuts. The window calls it once the key map is loaded (this panel is
+    /// built before that, so the menu used to show none) and again when shortcuts change.
+    /// </summary>
+    public void RefreshShortcuts()
+    {
+        var newMenu = new MenuFlyout { Placement = FlyoutPlacementMode.TopEdgeAlignedRight };
+        MenuKit.Item(newMenu, "New page", "\uE7C3", () => CreatePageRequested?.Invoke(TargetSectionForNewPage(), 0), "NewPage");
+        MenuKit.Item(newMenu, "Page from a template…", "\uE7C3", () => TemplateRequested?.Invoke(TargetSectionForNewPage()));
+        MenuKit.Item(newMenu, "New subpage", "\uE8A5", () => CreatePageRequested?.Invoke(TargetSectionForNewPage(), 1), "NewSubpage");
+        MenuKit.Separator(newMenu);
+        MenuKit.Item(newMenu, "New section", "\uE8F1", () => CreateSectionRequested?.Invoke(_viewNotebookId != 0 ? _viewNotebookId : null), "NewSection");
+        MenuKit.Item(newMenu, "New notebook", "\uE82D", () => CreateNotebookRequested?.Invoke());
+        _newPageButton.Flyout = newMenu;
+        ToolTipService.SetToolTip(_newPageButton, MenuKit.WithShortcut("New page", "NewPage"));
+        ToolTipService.SetToolTip(_addSectionButton, MenuKit.WithShortcut("New section", "NewSection"));
     }
 
     /// <summary>New pages go to the section on show (so browsing a section and pressing New page puts it there).</summary>
@@ -442,6 +485,11 @@ public sealed partial class NavigatorPanel : UserControl
     /// <summary>For the --ui-check run only: types into the search box.</summary>
     internal void UiCheckSearch(string text) => _filterBox.Text = text;
 
+    internal void UiCheckRebuild() => RebuildPages(animate: false);
+
+    internal string UiCheckScroll() =>
+        FindScroller(_pagesList) is { } sv ? $"scrolled to {sv.VerticalOffset:0} of {sv.ScrollableHeight:0}, selected row {_pagesList.SelectedIndex}" : "no scroller";
+
     internal string UiCheckState() =>
         $"view={_activeView} notebook={_viewNotebookId} section={_viewSectionId} activePage={_activePageId} header='{_pagesTitle.Text}' rail={_railList.Items.Count} pages={_pagesList.Items.Count} railSel={_railList.SelectedIndex} pageSel={_pagesList.SelectedIndex}";
 
@@ -519,6 +567,8 @@ public sealed partial class NavigatorPanel : UserControl
     private void RebuildRail()
     {
         _suppressSelection = true;
+        double offset = _shownRailNotebook == _viewNotebookId ? FindScroller(_railList)?.VerticalOffset ?? 0 : 0;
+        _shownRailNotebook = _viewNotebookId;
         try
         {
             ClearList(_railList);
@@ -544,7 +594,28 @@ public sealed partial class NavigatorPanel : UserControl
             }
         }
         finally { _suppressSelection = false; }
+        RestoreScroll(_railList, offset);
         SelectRailRow();
+    }
+
+    private (NavigatorView View, long Section, string Query) _shownPages;
+    private long _shownRailNotebook, _scrolledToPage;
+
+    private static ScrollViewer? FindScroller(DependencyObject root)
+    {
+        for (int i = 0, n = VisualTreeHelper.GetChildrenCount(root); i < n; i++)
+        {
+            var child = VisualTreeHelper.GetChild(root, i);
+            if (child is ScrollViewer sv || (sv = FindScroller(child)!) is not null) return sv;
+        }
+        return null;
+    }
+
+    private static void RestoreScroll(ListView list, double offset)
+    {
+        if (offset <= 0 || FindScroller(list) is not { } sv) return;
+        list.UpdateLayout(); // the extent of the new rows has to exist before it can be scrolled
+        sv.ChangeView(null, offset, null, disableAnimation: true);
     }
 
     private void AddSmartRow(NavigatorView view, string label, string glyph)
@@ -578,11 +649,25 @@ public sealed partial class NavigatorPanel : UserControl
     private void RebuildPages(bool animate)
     {
         _suppressSelection = true;
+        string q = _filterBox.Text?.Trim() ?? "";
+        // The same list again (a rename, a star, a new page): stay where it was scrolled to.
+        var shown = (_activeView, _viewSectionId, q);
+        double offset = shown == _shownPages ? FindScroller(_pagesList)?.VerticalOffset ?? 0 : 0;
+        bool same = shown == _shownPages;
+        _shownPages = shown;
+        // Only a section's own list has previews.
+        _thumbsButton.Visibility = q.Length == 0 && _activeView == NavigatorView.Notebooks ? Visibility.Visible : Visibility.Collapsed;
+        if (same && q.Length == 0 && _activeView == NavigatorView.Notebooks && TryUpdateSectionPages())
+        {
+            _suppressSelection = false;
+            SelectActivePageRow();
+            return;
+        }
+        _sectionRows.Clear();
         try
         {
             ClearList(_pagesList);
             _activePageRow = null;
-            string q = _filterBox.Text?.Trim() ?? "";
             if (q.Length > 0) BuildSearchResults(q);
             else switch (_activeView)
             {
@@ -593,6 +678,7 @@ public sealed partial class NavigatorPanel : UserControl
             }
         }
         finally { _suppressSelection = false; }
+        RestoreScroll(_pagesList, offset);
         SelectActivePageRow();
         if (animate) UiAnimator.RevealPane(_pagesList, offsetX: 10f, offsetY: 0f); // content arrives from the rail's side
     }
@@ -626,10 +712,43 @@ public sealed partial class NavigatorPanel : UserControl
             if (_pages[i].SectionId != sec.Id) continue;
             count++;
             AddItem(_pagesList, BuildPageRow(_pages[i], canReorder: true));
+            _sectionRows.Add(_pages[i]);
         }
         SetPagesHeader(sec.Name, CountLabel(count, "page", "pages"), sec.Color);
         if (count == 0) AddEmptyHint(_pagesList, Lines("No pages yet", "Press New page to start writing"), "\uE7C3");
     }
+
+    /// <summary>The pages whose rows the list shows, in order; empty while it shows anything other than a section's pages.</summary>
+    private readonly List<PageInfo> _sectionRows = new();
+
+    /// <summary>
+    /// The same section again (a rename, a star, a new or moved page): only the rows that differ are replaced. Rebuilding
+    /// every row took most of a second in a section with 1000 pages.
+    /// </summary>
+    private bool TryUpdateSectionPages()
+    {
+        var sec = _sections.FirstOrDefault(s => s.Id == _viewSectionId);
+        if (sec is null || _sectionRows.Count == 0 || _pagesList.Items.Count != _sectionRows.Count) return false;
+        var now = new List<PageInfo>(_sectionRows.Count + 1);
+        foreach (var p in _pages) if (p.SectionId == sec.Id) now.Add(p);
+        if (now.Count == 0) return false;
+
+        int head = 0, tail = 0;
+        while (head < now.Count && head < _sectionRows.Count && now[head] == _sectionRows[head]) head++;
+        while (tail < now.Count - head && tail < _sectionRows.Count - head && now[^(tail + 1)] == _sectionRows[^(tail + 1)]) tail++;
+        for (int i = _sectionRows.Count - tail - 1; i >= head; i--)
+        {
+            ForgetRow(_pagesList.Items[i]);
+            _pagesList.Items.RemoveAt(i);
+        }
+        for (int i = head; i < now.Count - tail; i++) InsertItem(_pagesList, i, BuildPageRow(now[i], canReorder: true));
+        _sectionRows.Clear();
+        _sectionRows.AddRange(now);
+        SetPagesHeader(sec.Name, CountLabel(now.Count, "page", "pages"), sec.Color);
+        return true;
+    }
+
+    private const int MaxSearchRows = 100;
 
     private void BuildSearchResults(string q)
     {
@@ -646,20 +765,21 @@ public sealed partial class NavigatorPanel : UserControl
                 {
                     if (page.SectionId != sec.Id) continue;
                     if (!secMatch && !page.DisplayTitle.Contains(q, StringComparison.OrdinalIgnoreCase)) continue;
+                    if (++count > MaxSearchRows) continue; // counted, not built: one letter can match every page there is
                     if (!headerAdded)
                     {
-                        var hdr = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 6, Margin = new Thickness(8, count == 0 ? 2 : 10, 8, 2) };
-                        hdr.Children.Add(new Ellipse { Width = 7, Height = 7, Fill = new SolidColorBrush(Colors2D.From(sec.Color)), VerticalAlignment = VerticalAlignment.Center });
-                        hdr.Children.Add(new TextBlock { Text = $"{SanitizeSingleLine(nb.Name)} › {SanitizeSingleLine(sec.Name)}", FontSize = 11.5, Opacity = 0.65, TextTrimming = TextTrimming.CharacterEllipsis });
+                        var hdr = DotLine(sec.Color, 7, 6, new TextBlock { Text = $"{SanitizeSingleLine(nb.Name)} › {SanitizeSingleLine(sec.Name)}", FontSize = 11.5, Opacity = 0.65, TextTrimming = TextTrimming.CharacterEllipsis });
+                        hdr.Margin = new Thickness(8, count == 1 ? 2 : 10, 8, 2);
                         AddNonSelectable(_pagesList, hdr, RowKind.Header);
                         headerAdded = true;
                     }
-                    count++;
                     AddItem(_pagesList, BuildPageRow(page, canReorder: false));
                 }
             }
         }
         SetPagesHeader("Results", CountLabel(count, "page", "pages"), null);
+        if (count > MaxSearchRows)
+            AddNonSelectable(_pagesList, new TextBlock { Text = $"Showing the first {MaxSearchRows}. Type more to narrow it down.", FontSize = 11.5, Opacity = 0.65, TextWrapping = TextWrapping.Wrap, Margin = new Thickness(12, 10, 8, 8) }, RowKind.Header);
         if (count == 0) AddEmptyHint(_pagesList, $"Nothing matches “{q}”", "\uE721");
     }
 
@@ -693,7 +813,7 @@ public sealed partial class NavigatorPanel : UserControl
         if (items.Count == 0)
         {
             if (_awaitingQuickLists) return;
-            AddEmptyHint(_pagesList, Lines("No tags yet", "Ctrl+1 To-Do · Ctrl+2 Important", "Ctrl+3 Question"), "\uE8EC");
+            AddEmptyHint(_pagesList, Lines("No tags yet", $"{MenuKit.Shortcut("Tag1")} To-Do", $"{MenuKit.Shortcut("Tag2")} Important", $"{MenuKit.Shortcut("Tag3")} Question"), "\uE8EC");
             return;
         }
         bool dark = ActualTheme == ElementTheme.Dark;
@@ -735,6 +855,7 @@ public sealed partial class NavigatorPanel : UserControl
         var g = TwoLineRow(SanitizeSingleLine(page.DisplayTitle), null, null, page.Favorite, string.IsNullOrWhiteSpace(page.Title),
             Math.Clamp(page.Level, 0, PageInfo.MaxLevel), out var title);
         ToolTipService.SetToolTip(g, Lines(SanitizeSingleLine(page.DisplayTitle), "Edited " + RelativeDate(page.Modified)));
+        if (_thumbnails) AddThumbnail(g, title, page);
         var row = new Row { Kind = RowKind.Page, Page = page, TitleText = title };
         if (page.Id == _activePageId) _activePageRow = row;
         return (WrapDraggableRow(g, row, canReorder), row);
@@ -755,10 +876,7 @@ public sealed partial class NavigatorPanel : UserControl
         text.Children.Add(title);
         if (subtitle is not null)
         {
-            var sub = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 5 };
-            if (dotColor is { } c) sub.Children.Add(new Ellipse { Width = 6, Height = 6, Fill = new SolidColorBrush(Colors2D.From(c)), VerticalAlignment = VerticalAlignment.Center });
-            sub.Children.Add(new TextBlock { Text = subtitle, FontSize = 11, Opacity = 0.6, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis });
-            text.Children.Add(sub);
+            text.Children.Add(DotLine(dotColor, 6, 5, new TextBlock { Text = subtitle, FontSize = 11, Opacity = 0.6, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis }));
         }
         g.Children.Add(text);
         if (favorite)
@@ -768,6 +886,18 @@ public sealed partial class NavigatorPanel : UserControl
             g.Children.Add(star);
         }
         return g;
+    }
+
+    /// <summary>A color dot and one line of text that ends in "…" when it does not fit.</summary>
+    private static Grid DotLine(uint? dot, double size, double gap, TextBlock text)
+    {
+        var line = new Grid { ColumnSpacing = dot is null ? 0 : gap };
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = GridLength.Auto });
+        line.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        if (dot is { } c) line.Children.Add(new Ellipse { Width = size, Height = size, Fill = new SolidColorBrush(Colors2D.From(c)), VerticalAlignment = VerticalAlignment.Center });
+        Grid.SetColumn(text, 1);
+        line.Children.Add(text);
+        return line;
     }
 
     private static string RelativeDate(DateTimeOffset when)
@@ -791,20 +921,24 @@ public sealed partial class NavigatorPanel : UserControl
 
     private void ClearList(ListView list)
     {
-        for (int i = 0; i < list.Items.Count; i++)
-        {
-            if (list.Items[i] is not ListViewItem lvi) continue;
-            _rowLookup.Remove(lvi);
-            if (lvi.Content is DependencyObject c)
-            {
-                _rowLookup.Remove(c);
-                if (ReferenceEquals(_dropHighlightTarget, c)) ClearDropHighlight();
-            }
-        }
+        for (int i = 0; i < list.Items.Count; i++) ForgetRow(list.Items[i]);
         list.Items.Clear();
     }
 
-    private void AddItem(ListView list, (FrameworkElement Element, Row Row) pair)
+    private void ForgetRow(object item)
+    {
+        if (item is not ListViewItem lvi) return;
+        _rowLookup.Remove(lvi);
+        if (lvi.Content is DependencyObject c)
+        {
+            _rowLookup.Remove(c);
+            if (ReferenceEquals(_dropHighlightTarget, c)) ClearDropHighlight();
+        }
+    }
+
+    private void AddItem(ListView list, (FrameworkElement Element, Row Row) pair) => InsertItem(list, list.Items.Count, pair);
+
+    private void InsertItem(ListView list, int index, (FrameworkElement Element, Row Row) pair)
     {
         var lvi = new ListViewItem
         {
@@ -817,7 +951,7 @@ public sealed partial class NavigatorPanel : UserControl
         };
         _rowLookup[lvi] = pair.Row;
         _rowLookup[pair.Element] = pair.Row;
-        list.Items.Add(lvi);
+        list.Items.Insert(index, lvi);
     }
 
     private void AddNonSelectable(ListView list, FrameworkElement el, RowKind kind)
@@ -869,6 +1003,12 @@ public sealed partial class NavigatorPanel : UserControl
                 if ((r.Page?.Id ?? r.QuickPageId) == _activePageId) { idx = i; _activePageRow = r; break; }
             }
             _pagesList.SelectedIndex = idx;
+            // Opening another page (Ctrl+PageDown, the palette, a new page) brings its row into view; a rebuild does not move the list.
+            if (idx >= 0 && _scrolledToPage != _activePageId)
+            {
+                _scrolledToPage = _activePageId;
+                _pagesList.ScrollIntoView(_pagesList.Items[idx]);
+            }
         }
         finally { _suppressSelection = false; }
     }
@@ -1048,17 +1188,33 @@ public sealed partial class NavigatorPanel : UserControl
     private void AddPageContextMenu(MenuFlyout menu, PageInfo page)
     {
         MenuKit.Item(menu, page.Favorite ? "Remove from Starred" : "Add to Starred", page.Favorite ? "\uE8D9" : "\uE734", () => PageCommand?.Invoke(page, "favorite"));
+        MenuKit.Item(menu, "Open at the side", "\uE89F", () => PageCommand?.Invoke(page, "open-side"));
         MenuKit.Item(menu, "New subpage", "\uE710", () => PageCommand?.Invoke(page, "subpage"));
         MenuKit.Separator(menu);
         MenuKit.Item(menu, "Rename", "\uE8AC", () => PageCommand?.Invoke(page, "rename"));
         MenuKit.Item(menu, "Move to section…", "\uE8DE", () => PageCommand?.Invoke(page, "move"));
+        MenuKit.Item(menu, "Copy link to page", "\uE71B", () => PageCommand?.Invoke(page, "copy-link"));
+        MenuKit.Item(menu, "Save as template…", "\uE74E", () => PageCommand?.Invoke(page, "template"));
         MenuKit.Separator(menu);
-        if (page.Level < PageInfo.MaxLevel) MenuKit.Item(menu, "Make subpage", "\uE76C", () => PageCommand?.Invoke(page, "demote"));
+        if (CanDemote(page)) MenuKit.Item(menu, "Make subpage", "\uE76C", () => PageCommand?.Invoke(page, "demote"));
         if (page.Level > 0) MenuKit.Item(menu, "Promote subpage", "\uE76B", () => PageCommand?.Invoke(page, "promote"));
         MenuKit.Item(menu, "Move up", "\uE70E", () => PageCommand?.Invoke(page, "move-up"));
         MenuKit.Item(menu, "Move down", "\uE70D", () => PageCommand?.Invoke(page, "move-down"));
         MenuKit.Separator(menu);
         MenuKit.Item(menu, "Delete page", "\uE74D", () => PageCommand?.Invoke(page, "delete"));
+    }
+
+    /// <summary>A page can go one level below the page above it, so the first page of a section can't become a subpage.</summary>
+    private bool CanDemote(PageInfo page)
+    {
+        PageInfo? above = null;
+        for (int i = 0; i < _pages.Count; i++)
+        {
+            if (_pages[i].SectionId != page.SectionId) continue;
+            if (_pages[i].Id == page.Id) return above is not null && page.Level < Math.Min(PageInfo.MaxLevel, above.Level + 1);
+            above = _pages[i];
+        }
+        return false;
     }
 
     // ================================================================ drag and drop
@@ -1208,6 +1364,7 @@ public sealed partial class NavigatorPanel : UserControl
         bool dark = ActualTheme == ElementTheme.Dark;
         DesignTokens.ApplyDynamicAccentResources(_border, dark);
         DesignTokens.ApplySubtleToggleResources(_pinButton, dark);
+        DesignTokens.ApplySubtleToggleResources(_thumbsButton, dark);
         foreach (var b in _ghostButtons) DesignTokens.ApplyGhostButtonResources(b, dark);
         _border.BorderBrush = DesignTokens.SubtleBorder(dark);
         _filterBox.BorderBrush = DesignTokens.SubtleBorder(dark);

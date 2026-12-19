@@ -10,9 +10,18 @@
     <RootNamespace>Nib.Core</RootNamespace>
     <IsAotCompatible>true</IsAotCompatible>
     <IsTrimmable>true</IsTrimmable>
+    <AllowUnsafeBlocks>true</AllowUnsafeBlocks>
   </PropertyGroup>
   <ItemGroup>
+    <Content Include="..\Nib.Native\target\release\nib_native.dll" Link="nib_native.dll" CopyToOutputDirectory="PreserveNewest" CopyToPublishDirectory="PreserveNewest" Condition="Exists('..\Nib.Native\target\release\nib_native.dll')" />
+  </ItemGroup>
+  <ItemGroup>
+    <EmbeddedResource Include="Writing\letters.bin" LogicalName="letters.bin" Condition="Exists('Writing\letters.bin')" />
+  </ItemGroup>
+  <ItemGroup>
     <InternalsVisibleTo Include="Nib.Core.Tests" />
+    <InternalsVisibleTo Include="Nib.LetterTrainer" />
+    <InternalsVisibleTo Include="ev" />
     <InternalsVisibleTo Include="Nib" />
   </ItemGroup>
 </Project>

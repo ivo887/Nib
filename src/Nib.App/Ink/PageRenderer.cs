@@ -7,6 +7,7 @@ using Microsoft.Graphics.Canvas;
 using Microsoft.Graphics.Canvas.Geometry;
 using Nib.Core.Device;
 using Nib.Core.Diagnostics;
+using Nib.Core.Editing;
 using Nib.Core.Geometry;
 using Nib.Core.Input;
 using Nib.Core.Ink;
@@ -34,13 +35,16 @@ internal sealed class WetInk
 /// predicted tail, and overlays (lasso, handles, cursors). Committed ink is never redrawn per frame,
 /// so a page with 10,000+ strokes pans as fast as an empty one.
 /// </summary>
-internal sealed class PageRenderer : IPageObserver, IDisposable
+internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDisposable
 {
     private float _fineBudgetMs = 4f;
     private float _tileBudgetScale = 1f;
     private int _workerParallelism = 4;
     private bool _skipPaperShadow;
     private bool _simplePointerHalo;
+    private bool _syncIntervalZeroFailed;
+    public LowLatencyMode LowLatencyMode { get; set; } = LowLatencyMode.Off;
+    public double TargetFps { get; set; } = 60.0;
     private const float PageSwitchBudgetMs = 60f;
     private const int CoarseKeyDelta = 64; // 4× lower resolution fallback tiles
     // While the view is moving, new tiles per frame are also capped by count: the time budgets only see the CPU side of a
@@ -51,6 +55,9 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
 
     private CanvasDevice _device;
     private CanvasSwapChain? _swap;
+    internal CanvasSwapChain? SwapChain => _swap;
+    /// <summary>How long handing over the last frame took: a few tenths of a millisecond, or most of a refresh when it waited for the display.</summary>
+    internal float LastPresentMs { get; private set; }
     private readonly TileCache _tiles;
     private readonly StrokeGeometryBuilder _builder = new();
     private readonly WetStrokeGeometryBuilder _wetBuilder = new();
@@ -62,6 +69,11 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     private readonly List<Stroke> _query = new(512);
     private readonly List<TextContainer> _textQuery = new(32);
     private readonly HashSet<long> _hidden = new();
+    private readonly PaintOrder _order = new();
+    /// <summary>Pictures and PDF pages in view.</summary>
+    public ImageCache Images { get; }
+    /// <summary>Strips of tape the user has lifted: what is under them shows. Lasts until another page is opened.</summary>
+    public readonly HashSet<long> Lifted = new();
     private static readonly Comparison<Stroke> ByZ = static (a, b) => a.Z.CompareTo(b.Z);
     private static readonly Comparison<TextContainer> TextByZ = static (a, b) => a.Z.CompareTo(b.Z);
     private CanvasRenderTarget? _wet;
@@ -69,8 +81,14 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     private CanvasDrawingSession? _wetLiveSession;
     private bool _wetClearWhite;
     private bool _wetHasBaked;
-    private const int DarkTranslucentMaxLiveSegments = 256;
-    private const int DarkTranslucentBakeChunk = 192;
+    /// <summary>
+    /// Opacity for a layer that has to be a surface of its own. Direct2D turns a fully opaque layer with a straight clip into
+    /// just the clip, and the Copy blend inside it would then cut through the page. Too close to 1 to change any pixel.
+    /// </summary>
+    internal const float RealLayer = 0.9995f;
+    private RectF _wetPointBounds;
+    /// <summary><see cref="_wet"/> as a brush; dropped together with it.</summary>
+    private Microsoft.Graphics.Canvas.Brushes.CanvasImageBrush? _wetBrush;
     /// <summary>The part of the wet layer (DIPs) the active stroke has drawn into since the layer was cleared.</summary>
     private RectF _wetDirty = RectF.Empty;
     private CanvasStrokeStyle? _dash;
@@ -100,6 +118,12 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     public RectF SelectionBounds = RectF.Empty;
     public Matrix3x2 SelectionTransform = Matrix3x2.Identity;
     public IReadOnlyList<Stroke>? SelectionStrokes;
+    public IReadOnlyList<TextContainer>? SelectionTexts;
+    public IReadOnlyList<ImageItem>? SelectionImages;
+    /// <summary>The picture being cropped, as it will look, and null otherwise. Drawn over the page with the rest of it dimmed.</summary>
+    public ImageItem? Cropping;
+    /// <summary>Tape being pulled over the page.</summary>
+    public Stroke? TapePreview;
     public Vector2? Hover;
     /// <summary>User-chosen pointer look. Written and read on the ink thread.</summary>
     public PointerSettings Pointer = new();
@@ -132,12 +156,15 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     {
         _device = device;
         _tiles = new TileCache(device);
+        Images = new ImageCache(device) { PostToInk = a => PostToInk?.Invoke(a), Loaded = OnPictureLoaded };
         _wetSink = new Win2DRunSink(device) { Immediate = DrawWetRun, TrackBounds = true };
         _wetLiveSink = new Win2DRunSink(device) { Immediate = DrawWetLiveRun, TrackBounds = false };
     }
 
     private uint _deskLight = 0xFFF1F2F5u, _deskDark = 0xFF15161Au, _paperDark = 0xFF1C1C21u;
     private uint _accentLight = 0xFF2B6CB0u, _accentDark = 0xFF6EB3FFu;
+
+    private uint MapOnNote(uint c) => NotePaper.TextForDisplay(Map(c), DarkMode);
 
     private uint Map(uint c)
     {
@@ -159,6 +186,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         _accentDark = accentDark;
         if (deskChanged)
         {
+            ApplyPictureLook();
             _tiles.Clear();
             _forceComplete = true;
         }
@@ -208,6 +236,8 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         _tiles.TrimPool();
         if (Wet is null && _wet is not null)
         {
+            _wetBrush?.Dispose();
+            _wetBrush = null;
             _wet.Dispose();
             _wet = null;
         }
@@ -230,6 +260,9 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         _page = page;
         page.AddObserver(this);
         _hidden.Clear();
+        Lifted.Clear();
+        Cropping = null;
+        TapePreview = null;
         _settledKey = int.MinValue;
         _forceComplete = true;
         ResetWet();
@@ -243,6 +276,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         if (dark == DarkMode && trueBlack == TrueBlack) return;
         DarkMode = dark;
         TrueBlack = trueBlack;
+        ApplyPictureLook();
         _tiles.Clear();
         if (_page is not null)
             foreach (var t in _page.Texts) { (t.RenderCache as IDisposable)?.Dispose(); t.RenderCache = null; }
@@ -257,35 +291,51 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         _wetSink = new Win2DRunSink(device) { Immediate = DrawWetRun, TrackBounds = true };
         _wetLiveSink = new Win2DRunSink(device) { Immediate = DrawWetLiveRun, TrackBounds = false };
         _tiles.ResetDevice(device);
+        Images.ResetDevice(device);
         _lassoGeom?.Dispose(); _lassoGeom = null; _lassoGeomCount = 0;
         _wetSession?.Dispose(); _wetSession = null;
         _wetLiveSession = null;
         _wetHasBaked = false;
         _wetDirty = RectF.Empty;
+        _wetBrush?.Dispose();
+        _wetBrush = null;
         _wet?.Dispose(); _wet = null;
         _swap = null;
         _forceComplete = true;
     }
 
-    public void Hide(IEnumerable<Stroke> strokes)
+    /// <summary>Takes the selection out of the tiles while it is dragged (the overlay draws it meanwhile).</summary>
+    public void Hide(Selection sel)
     {
         if (_page is null) return;
-        foreach (var s in strokes)
+        foreach (var s in sel.Strokes)
             if (_hidden.Add(s.Id)) _tiles.Invalidate(_page.Id, s.Bounds);
+        foreach (var t in sel.Texts)
+            if (_hidden.Add(t.Id)) InvalidateText(t);
+        foreach (var i in sel.Images) Hide(i);
+    }
+
+    public void Hide(ImageItem i)
+    {
+        if (_page is not null && _hidden.Add(i.Id)) _tiles.Invalidate(_page.Id, i.Bounds.Inflate(1));
     }
 
     public void UnhideAll()
     {
         if (_page is null) return;
         foreach (var id in _hidden)
+        {
             if (_page.FindStroke(id) is { } s) _tiles.Invalidate(_page.Id, s.Bounds);
+            else if (_page.FindText(id) is { } t) InvalidateText(t);
+            else if (_page.FindImage(id) is { } i) _tiles.Invalidate(_page.Id, i.Bounds.Inflate(1));
+        }
         _hidden.Clear();
     }
 
     public void InvalidateText(TextContainer? t)
     {
         if (t is null || _page is null) return;
-        _tiles.Invalidate(_page.Id, t.Bounds.Inflate(4));
+        _tiles.Invalidate(_page.Id, t.Bounds.Inflate(t.IsNote ? CardArt.Shadow : 4));
         if (t.RenderCache is TextVisual v) _tiles.Invalidate(_page.Id, RectF.FromXYWH(t.X - TextContainer.TagGutter, t.Y, t.Width + TextContainer.TagGutter, v.Height).Inflate(4));
     }
 
@@ -297,7 +347,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         {
             // A fill paints underneath the ink, so it can't simply be drawn over the tiles: repaint what it covers.
             foreach (var s in added)
-                if (s.IsFill) _tiles.Invalidate(page.Id, s.Bounds);
+                if (s.IsFill || !IsOnTop(page, s)) _tiles.Invalidate(page.Id, s.Bounds);
                 else _tiles.AppendStroke(page.Id, s);
             return;
         }
@@ -317,6 +367,45 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         }
         for (int i = 0; i < removed.Count; i++) _tiles.Invalidate(page.Id, removed[i].Bounds);
         for (int i = 0; i < added.Count; i++) _tiles.Invalidate(page.Id, added[i].Bounds);
+    }
+
+    /// <summary>Whether a stroke that joins the page is above everything there, so it can be drawn over the finished tiles.</summary>
+    private static bool IsOnTop(Page page, Stroke s)
+    {
+        if (page.Layout.Layers is not null)
+        {
+            if (!page.IsVisible(s.Layer)) return false;
+            var layers = PageLayers.Of(page.Layout);
+            for (int l = PageLayers.IndexOf(page.Layout, s.Layer) + 1; l < layers.Count; l++) if (!layers[l].Hidden) return false;
+        }
+        foreach (var i in page.Images) if (i.Z > s.Z) return false;
+        if (page.Texts.Count > 0 && page.Texts[^1].Z > s.Z)
+            foreach (var t in page.Texts) if (t.IsNote && t.Z > s.Z && t.NoteRect.Intersects(s.Bounds)) return false;
+        return true;
+    }
+
+    public void OnImageChanged(Page page, ImageItem? oldImage, ImageItem? newImage)
+    {
+        if (oldImage is not null) _tiles.Invalidate(page.Id, oldImage.Bounds.Inflate(1));
+        if (newImage is not null) _tiles.Invalidate(page.Id, newImage.Bounds.Inflate(1));
+    }
+
+    private void OnPictureLoaded(string asset, int pdfPage)
+    {
+        if (_page is null) return;
+        foreach (var i in _page.Images)
+            if (i.AssetId == asset && i.PageIndex == pdfPage) _tiles.Invalidate(_page.Id, i.Bounds.Inflate(1));
+        NeedFrame?.Invoke();
+    }
+
+    /// <summary>PDF pages turn dark together with the paper.</summary>
+    private void ApplyPictureLook() => Images.SetLook(DarkMode, Map(0xFFFFFFFFu), Map(0xFF000000u));
+
+    /// <summary>Lifts a strip of tape, or puts it back.</summary>
+    public void ToggleTape(Stroke tape)
+    {
+        if (!Lifted.Remove(tape.Id)) Lifted.Add(tape.Id);
+        if (_page is not null) _tiles.Invalidate(_page.Id, tape.Bounds.Inflate(1));
     }
 
     public void OnTextChanged(Page page, TextContainer? oldText, TextContainer? newText)
@@ -484,7 +573,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             {
                 var s = strokes[i];
                 if (s.RenderCache is not null) return;
-                s.RenderCache = BuildVisualOnWorker(device, s);
+                s.RenderCache = BuildVisualOnWorker(device, s, warm: false);
             });
             return;
         }
@@ -495,10 +584,28 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             if (s.RenderCache is not null) continue;
             seqSink.Reset();
             builder.Build(s, seqSink);
-            var visual = seqSink.TakeVisual();
-            visual.Warm();
-            s.RenderCache = visual;
+            s.RenderCache = seqSink.TakeVisual();
         }
+    }
+
+    /// <summary>
+    /// Tessellates prepared strokes, on one worker thread: Direct2D does this under a lock, so more threads only wait for each
+    /// other and for the ink thread. Strokes that were drawn, erased or released meanwhile are skipped.
+    /// </summary>
+    public static void Warm(IReadOnlyList<StrokeVisual> visuals)
+    {
+        for (int i = 0; i < visuals.Count; i++) visuals[i].Warm();
+    }
+
+    /// <summary>The prepared strokes of a page not yet shown, split into those touching <paramref name="first"/> and the rest.</summary>
+    public static (List<StrokeVisual> Near, List<StrokeVisual> Far) Split(Page page, RectF first)
+    {
+        var strokes = page.Strokes;
+        var near = new List<StrokeVisual>(strokes.Count);
+        var rest = new List<StrokeVisual>();
+        foreach (var s in strokes)
+            if (s.RenderCache is StrokeVisual v) (s.Bounds.Intersects(first) ? near : rest).Add(v);
+        return (near, rest);
     }
 
     public TextVisual GetTextVisual(TextContainer t)
@@ -517,17 +624,34 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     private void DrawStroke(CanvasDrawingSession ds, Stroke s, bool allowTessellate, ref CanvasBlend activeBlend)
     {
         var v = GetVisual(s);
+        // On dark pages translucent ink is drawn with alpha. A stroke whose strength follows the pen is several runs that overlap
+        // where they meet; composited one by one those overlaps showed as brighter bands across the stroke. In a layer of its
+        // own each run replaces what it covers instead, so the stroke reaches the page as one piece.
+        bool asOnePiece = DarkMode && v.Geometries.Length > 1 && v.Runs[0].Multiply;
+        Microsoft.Graphics.Canvas.CanvasActiveLayer? layer = null;
+        if (asOnePiece)
+        {
+            if (activeBlend != CanvasBlend.SourceOver) { ds.Blend = CanvasBlend.SourceOver; activeBlend = CanvasBlend.SourceOver; }
+            var b = s.Bounds.Inflate(1f);
+            layer = ds.CreateLayer(RealLayer, new Rect(b.Left, b.Top, b.Width, b.Height));
+        }
         for (int i = 0; i < v.Geometries.Length; i++)
         {
             var cached = (allowTessellate && !IsErasing) ? v.TryFill(i) : v.PeekFill(i);
             ref readonly var run = ref v.Runs[i];
-            CanvasBlend needed = (run.Multiply && !DarkMode) ? CanvasBlend.Min : CanvasBlend.SourceOver;
+            CanvasBlend needed = asOnePiece ? CanvasBlend.Copy : (run.Multiply && !DarkMode) ? CanvasBlend.Min : CanvasBlend.SourceOver;
             if (activeBlend != needed) { ds.Blend = needed; activeBlend = needed; }
             uint fill = run.Multiply
                 ? (DarkMode ? ((ColorUtil.ToDarkMode(run.BaseColor, TrueBlack) & 0x00FFFFFF) | ((uint)(run.Strength * 200) << 24)) : run.FillColor)
                 : Map(run.FillColor);
             if (cached is not null) ds.DrawCachedGeometry(cached, Colors2D.From(fill));
             else ds.FillGeometry(v.Geometries[i], Colors2D.From(fill));
+        }
+        if (layer is not null)
+        {
+            ds.Blend = CanvasBlend.SourceOver;
+            activeBlend = CanvasBlend.SourceOver;
+            layer.Dispose();
         }
     }
 
@@ -571,13 +695,17 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         using var ds = entry.Target.CreateDrawingSession();
         // A patch (an eraser sweep) repaints only its own pixels: clip to them and look up only what touches them.
         RectF? patch = entry.Dirty ? entry.DirtyRect : null;
+        // Cleared first: measuring a text for the first time can add a sheet and mark this very tile again.
+        entry.Dirty = false;
+        entry.DirtyRect = null;
+        entry.PendingAdds = null;
         Microsoft.Graphics.Canvas.CanvasActiveLayer? clip = null;
         if (patch is { } pr)
         {
             float ox = key.X * (float)TileMath.TileSize, oy = key.Y * (float)TileMath.TileSize;
             float x0 = MathF.Max(0, MathF.Floor(pr.Left * ppu - ox) - 1), y0 = MathF.Max(0, MathF.Floor(pr.Top * ppu - oy) - 1);
             float x1 = MathF.Min(TileMath.TileSize, MathF.Ceiling(pr.Right * ppu - ox) + 1), y1 = MathF.Min(TileMath.TileSize, MathF.Ceiling(pr.Bottom * ppu - oy) + 1);
-            if (x1 <= x0 || y1 <= y0) { entry.Dirty = false; entry.DirtyRect = null; return; }
+            if (x1 <= x0 || y1 <= y0) return;
             clip = ds.CreateLayer(1f, new Windows.Foundation.Rect(x0, y0, x1 - x0, y1 - y0));
             rect = RectF.FromXYWH((x0 + ox) / ppu, (y0 + oy) / ppu, (x1 - x0) / ppu, (y1 - y0) / ppu);
         }
@@ -613,49 +741,101 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             }
         }
 
-        var activeBlend = CanvasBlend.SourceOver;
         _query.Clear();
         page.StrokeIndex.Query(rect, _query);
         if (_query.Count > 1) _query.Sort(ByZ);
-        bool hasFg = false;
-        for (int i = 0; i < _query.Count; i++)
-        {
-            var s = _query[i];
-            if (_hidden.Contains(s.Id)) continue;
-            if (s.IsBackground) DrawStroke(ds, s, allowTessellate, ref activeBlend);
-            else hasFg = true;
-        }
-        if (activeBlend != CanvasBlend.SourceOver) { ds.Blend = CanvasBlend.SourceOver; activeBlend = CanvasBlend.SourceOver; }
-
+        _textQuery.Clear();
         if (page.Texts.Count > 0)
         {
-            _textQuery.Clear();
             page.TextIndex.Query(rect.Inflate(TextContainer.TagGutter), _textQuery);
             if (_textQuery.Count > 1) _textQuery.Sort(TextByZ);
-            for (int i = 0; i < _textQuery.Count; i++)
-            {
-                var t = _textQuery[i];
-                bool editing = t.Id == EditingTextId;
-                var tv = GetTextVisual(t);
-                tv.Draw(ds, Map, _shapes, Tags, drawText: !editing);
-                if (!ReferenceEquals(t.RenderCache, tv) && !ReferenceEquals(page.FindText(t.Id)?.RenderCache, tv)) tv.Dispose();
-            }
         }
-
-        if (hasFg)
-        {
-            for (int i = 0; i < _query.Count; i++)
-            {
-                var s = _query[i];
-                if (!s.IsBackground && !_hidden.Contains(s.Id)) DrawStroke(ds, s, allowTessellate, ref activeBlend);
-            }
-            if (activeBlend != CanvasBlend.SourceOver) ds.Blend = CanvasBlend.SourceOver;
-        }
+        _paintTo = ds;
+        _paintRect = rect;
+        _paintPpu = ppu;
+        _paintTessellate = allowTessellate;
+        _paintBlend = CanvasBlend.SourceOver;
+        _order.Paint(layout, _query, _textQuery, page.Images, this);
+        ResetPaintBlend();
+        _paintTo = null;
 
         clip?.Dispose();
-        entry.Dirty = false;
-        entry.DirtyRect = null;
-        entry.PendingAdds = null;
+        if (entry.Dirty) _markedWhilePainting = true;
+    }
+
+    /// <summary>A tile went stale while it was painted: the frame has to be followed by another.</summary>
+    private bool _markedWhilePainting;
+
+    // ---- IPagePainter: called by _order while a tile is painted ----
+
+    private CanvasDrawingSession? _paintTo;
+    private RectF _paintRect;
+    private float _paintPpu;
+    private bool _paintTessellate;
+    private CanvasBlend _paintBlend;
+
+    private void ResetPaintBlend()
+    {
+        if (_paintBlend == CanvasBlend.SourceOver) return;
+        _paintTo!.Blend = CanvasBlend.SourceOver;
+        _paintBlend = CanvasBlend.SourceOver;
+    }
+
+    void IPagePainter.Stroke(Stroke s)
+    {
+        if (_hidden.Contains(s.Id)) return;
+        if (s.IsTape) { ResetPaintBlend(); DrawTape(_paintTo!, s); }
+        else DrawStroke(_paintTo!, s, _paintTessellate, ref _paintBlend);
+    }
+
+    void IPagePainter.Text(TextContainer t)
+    {
+        if (_hidden.Contains(t.Id)) return;
+        ResetPaintBlend();
+        DrawText(_paintTo!, t);
+    }
+
+    void IPagePainter.Image(ImageItem i)
+    {
+        if (_hidden.Contains(i.Id) || !i.Bounds.Intersects(_paintRect)) return;
+        ResetPaintBlend();
+        DrawPicture(_paintTo!, i, _paintPpu);
+    }
+
+    private void DrawText(CanvasDrawingSession ds, TextContainer t)
+    {
+        bool editing = t.Id == EditingTextId;
+        var tv = GetTextVisual(t);
+        if (t.IsNote)
+        {
+            // While it is typed in, a note has its light paper in every look, like the editor's own card: all text colors stay readable.
+            var note = editing && tv.Height != t.MeasuredHeight ? t.WithMeasuredHeight(tv.Height) : t;
+            CardArt.NotePaper(ds, note.NoteRect, editing ? t.Paper : NotePaper.ForDisplay(t.Paper, DarkMode, TrueBlack), DarkMode);
+        }
+        tv.Draw(ds, editing && t.IsNote ? static c => c : t.IsNote ? MapOnNote : Map, _shapes, Tags, drawText: !editing);
+        if (!ReferenceEquals(t.RenderCache, tv) && !ReferenceEquals(_page?.FindText(t.Id)?.RenderCache, tv)) tv.Dispose();
+    }
+
+    private void DrawPicture(CanvasDrawingSession ds, ImageItem i, float pixelsPerUnit)
+    {
+        if (Images.Get(i, pixelsPerUnit, out bool failed) is { } b) CardArt.Picture(ds, i, b);
+        else CardArt.Placeholder(ds, i, DarkMode, failed, 1f / pixelsPerUnit);
+    }
+
+    private void DrawTape(CanvasDrawingSession ds, Stroke s)
+    {
+        var v = GetVisual(s);
+        bool lifted = Lifted.Contains(s.Id);
+        uint color = NotePaper.TapeForDisplay(s.Color, DarkMode, TrueBlack);
+        for (int i = 0; i < v.Geometries.Length; i++)
+        {
+            if (lifted)
+            {
+                ds.FillGeometry(v.Geometries[i], Colors2D.From((color & 0x00FFFFFFu) | 0x38000000u));
+                ds.DrawGeometry(v.Geometries[i], Colors2D.From((color & 0x00FFFFFFu) | 0xB0000000u), 0.75f);
+            }
+            else ds.FillGeometry(v.Geometries[i], Colors2D.From(color));
+        }
     }
 
     private void ApplyPendingAdds(TileKey key, TileEntry entry)
@@ -687,9 +867,10 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         if (visible.IsEmpty) return false;
 
         TileMath.TileRange(visible, ppu, out int tx0, out int ty0, out int tx1, out int ty1);
-        float frameMs = (float)(1000.0 / Math.Max(PerfCounters.Instance.RefreshHz, 30.0));
+        float targetFps = (float)Math.Max(TargetFps > 1 ? TargetFps : PerfCounters.Instance.RefreshHz, 30.0);
+        float frameMs = 1000.0f / targetFps;
         float refreshCap = PanGestureActive ? frameMs * 0.30f : frameMs * 0.45f;
-        float budget = _forceComplete ? PageSwitchBudgetMs : MathF.Min(_fineBudgetMs, refreshCap);
+        float budget = _forceComplete ? PageSwitchBudgetMs : MathF.Max(1.5f, MathF.Min(_fineBudgetMs, refreshCap));
         float coarseBudget = _forceComplete
             ? PageSwitchBudgetMs
             : (PanGestureActive ? MathF.Max(budget * 1.35f, frameMs * 0.50f) : MathF.Max(budget * 1.55f, frameMs * 0.72f));
@@ -738,8 +919,11 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             DrawTileImage(ds, view, entry.Target, tileRect);
         }
         ds.Antialiasing = CanvasAntialiasing.Antialiased;
+        _tiles.TrimAgeScale = Math.Max(1.0, LowLatencyRules.Multiplier(LowLatencyMode));
         if (!pending && !ZoomGestureActive) _tiles.TrimZoomLevels(page.Id, key, coarse);
         _forceComplete = false;
+        pending |= _markedWhilePainting;
+        _markedWhilePainting = false;
         return pending;
     }
 
@@ -807,7 +991,14 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
 
     private void DrawTileImage(CanvasDrawingSession ds, ViewState view, CanvasRenderTarget rt, RectF pageRect) =>
         ds.DrawImage(rt, ScreenRect(view, pageRect), new Rect(0, 0, TileMath.TileSize, TileMath.TileSize),
-            1f, ZoomGestureActive ? CanvasImageInterpolation.Linear : CanvasImageInterpolation.NearestNeighbor);
+            1f, ZoomGestureActive || !TilesFitPixels(view) ? CanvasImageInterpolation.Linear : CanvasImageInterpolation.NearestNeighbor);
+
+    /// <summary>At any other zoom copying tiles pixel by pixel would skip or repeat lines of small text.</summary>
+    private bool TilesFitPixels(ViewState v)
+    {
+        float ppu = v.Zoom * _scale;
+        return MathF.Abs(TileMath.PixelsPerUnit(TileMath.ZoomKey(ppu)) / ppu - 1f) < 2e-4f;
+    }
 
     /// <summary>Page rect → DIP rect: snapped to device pixels at settled 1:1 zoom, or exact continuous float edges during live zoom so tiles never breathe by ±1 px.</summary>
     private Rect ScreenRect(ViewState v, RectF r)
@@ -837,6 +1028,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         _wetClearWhite = wet.Kind.IsMultiplyInk() && !DarkMode;
         _wetHasBaked = false;
         _wetDirty = RectF.Empty;
+        _wetPointBounds = RectF.Empty;
         _wetSink.TakeBounds(); // drop anything left from an earlier stroke
         _wetBuilder.Begin(wet.Kind, wet.Color, wet.Width, wet.Dynamics, wet.Flags);
     }
@@ -861,6 +1053,8 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             _wetDirty = RectF.Empty;
             if (_wet is not null && (Math.Abs(_wet.Size.Width - _w) > 0.5 || Math.Abs(_wet.Size.Height - _h) > 0.5 || _wet.Dpi != 96f * _scale))
             {
+                _wetBrush?.Dispose();
+                _wetBrush = null;
                 _wet.Dispose();
                 _wet = null;
             }
@@ -870,6 +1064,8 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     private void EnsureWetTarget()
     {
         if (_wet is not null && Math.Abs(_wet.Size.Width - _w) < 0.5 && Math.Abs(_wet.Size.Height - _h) < 0.5 && _wet.Dpi == 96f * _scale) return;
+        _wetBrush?.Dispose();
+        _wetBrush = null;
         _wet?.Dispose();
         _wet = new CanvasRenderTarget(_device, _w, _h, 96f * _scale);
     }
@@ -895,14 +1091,14 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         if (pts.Length == 0) return;
 
         _wetBuilder.Advance(wet.Flags, pts);
+        // Same as a finished stroke on a dark page (see DrawStroke): the pieces replace each other where they overlap.
+        bool asOnePiece = DarkMode && wet.Kind.IsMultiplyInk();
+        if (asOnePiece)
+            for (int i = Math.Clamp(wet.Drawn, 0, pts.Length); i < pts.Length; i++)
+                _wetPointBounds = _wetPointBounds.Union(RectF.FromXYWH(pts[i].X, pts[i].Y, 0.01f, 0.01f));
         wet.Drawn = pts.Length;
 
-        bool singlePassDarkTranslucent = DarkMode && wet.Kind.IsMultiplyInk();
-        bool shouldBake = singlePassDarkTranslucent
-            ? _wetBuilder.UnbakedSegments > DarkTranslucentMaxLiveSegments
-            : _wetBuilder.UnbakedSegments > 0;
-
-        if (shouldBake)
+        if (_wetBuilder.UnbakedSegments > 0)
         {
             if (!_wetHasBaked)
             {
@@ -914,8 +1110,8 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             using (_wetSession = _wet!.CreateDrawingSession())
             {
                 _wetSession.Transform = view.PageToScreen;
-                if (singlePassDarkTranslucent) _wetBuilder.BakeChunk(DarkTranslucentBakeChunk, _wetSink);
-                else _wetBuilder.BakeAll(_wetSink);
+                if (asOnePiece) _wetSession.Blend = CanvasBlend.Copy;
+                _wetBuilder.BakeAll(_wetSink);
             }
             _wetSession = null;
             var b = _wetSink.TakeBounds();
@@ -927,13 +1123,27 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             }
         }
 
+        Microsoft.Graphics.Canvas.CanvasActiveLayer? layer = null;
+        if (asOnePiece)
+        {
+            var b = _wetPointBounds;
+            for (int i = 0; i < Predicted.Count; i++) b = b.Union(RectF.FromXYWH(Predicted[i].X, Predicted[i].Y, 0.01f, 0.01f));
+            b = b.Inflate(NibModel.MaxExtent(wet.Kind, wet.Width) + 2f);
+            var tl = view.ToScreen(b.Left, b.Top);
+            var br = view.ToScreen(b.Right, b.Bottom);
+            layer = ds.CreateLayer(RealLayer, new Rect(tl.X, tl.Y, Math.Max(1, br.X - tl.X), Math.Max(1, br.Y - tl.Y)));
+        }
+
         // Composite only what the stroke has baked onto the wet layer.
         if (_wetHasBaked && _wet is not null && WetRect() is { } wr)
         {
             if (_wetClearWhite)
             {
+                // Win2D refuses DrawImage under the Min blend ("not valid when Blend is set to Min"); a fill with the picture as
+                // its brush is allowed. At 1:1 and whole pixels the two are the same.
+                _wetBrush ??= new Microsoft.Graphics.Canvas.Brushes.CanvasImageBrush(_device, _wet) { Interpolation = CanvasImageInterpolation.NearestNeighbor };
                 ds.Blend = CanvasBlend.Min;
-                ds.DrawImage(_wet, wr, wr);
+                ds.FillRectangle(wr, _wetBrush);
                 ds.Blend = CanvasBlend.SourceOver;
             }
             else
@@ -945,10 +1155,16 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         // Live trailing tail + final cap + nib-accurate predicted tail: drawn directly onto the frame.
         var oldTransform = ds.Transform;
         ds.Transform = view.PageToScreen;
+        if (asOnePiece) ds.Blend = CanvasBlend.Copy;
         _wetLiveSession = ds;
         _wetBuilder.EmitLiveTail(CollectionsMarshal.AsSpan(Predicted), _wetLiveSink);
         _wetLiveSession = null;
         ds.Transform = oldTransform;
+        if (layer is not null)
+        {
+            ds.Blend = CanvasBlend.SourceOver;
+            layer.Dispose();
+        }
     }
 
     /// <summary>
@@ -970,6 +1186,9 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
 
     // ------------------------------------------------------------------ overlays
 
+    /// <summary>An area pointed out for a moment (a search result), page units.</summary>
+    public RectF Marked { get; set; } = RectF.Empty;
+
     private void DrawOverlays(CanvasDrawingSession ds, ViewState view)
     {
         _dash ??= new CanvasStrokeStyle { DashStyle = CanvasDashStyle.Dash, StartCap = CanvasCapStyle.Round, EndCap = CanvasCapStyle.Round };
@@ -978,6 +1197,7 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         var handleFill = DarkMode ? Colors2D.From(0xFF1E1F24u) : Colors2D.From(0xFFFFFFFFu);
 
         // Selection being dragged: drawn live with its transform (hidden in the tiles meanwhile).
+        if (_hidden.Count > 0 && Cropping is null) DrawDraggedCards(ds, view);
         if (SelectionStrokes is { Count: > 0 } sel && _hidden.Count > 0)
         {
             var old = ds.Transform;
@@ -988,7 +1208,25 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             ds.Transform = old;
         }
 
-        if (!SelectionBounds.IsEmpty)
+        if (!Marked.IsEmpty)
+        {
+            var tl = view.ToScreen(Marked.Left, Marked.Top);
+            var br = view.ToScreen(Marked.Right, Marked.Bottom);
+            var r = new Rect(tl.X - 5, tl.Y - 3, br.X - tl.X + 10, br.Y - tl.Y + 6);
+            ds.FillRoundedRectangle(r, 6, 6, Colors2D.From((accentArgb & 0x00FFFFFFu) | 0x30000000u));
+            ds.DrawRoundedRectangle(r, 6, 6, accent, 1.5f);
+        }
+
+        if (TapePreview is { } tape)
+        {
+            var old = ds.Transform;
+            ds.Transform = view.PageToScreen;
+            DrawTape(ds, tape);
+            ds.Transform = old;
+        }
+
+        if (Cropping is { } crop) DrawCropping(ds, view, crop, accent, handleFill);
+        else if (!SelectionBounds.IsEmpty)
         {
             var b = SelectionBounds.Transform(SelectionTransform);
             var tl = view.ToScreen(b.Left, b.Top);
@@ -1033,6 +1271,8 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             _lassoGeomCount = 0;
         }
 
+        if (Ruler is { } ruler) DrawRuler(ds, view, ruler);
+
         if (InsertSpaceAt is { } at)
         {
             var insertFill = Colors2D.From((accentArgb & 0x00FFFFFFu) | 0x28000000u);
@@ -1066,6 +1306,79 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             }
             else DrawPointer(ds, c, view.Zoom);
         }
+    }
+
+    /// <summary>Pictures, notes and text of a selection being dragged, as they will land.</summary>
+    private void DrawDraggedCards(CanvasDrawingSession ds, ViewState view)
+    {
+        var old = ds.Transform;
+        ds.Transform = view.PageToScreen;
+        foreach (var i in SelectionImages ?? Array.Empty<ImageItem>()) DrawPicture(ds, i.Transformed(SelectionTransform), view.Zoom * _scale);
+        foreach (var t in SelectionTexts ?? Array.Empty<TextContainer>())
+        {
+            if (SelectionTransform is { M11: 1f, M12: 0f, M21: 0f, M22: 1f })
+            {
+                ds.Transform = SelectionTransform * view.PageToScreen;
+                DrawText(ds, t);
+                ds.Transform = view.PageToScreen;
+            }
+            else
+            {
+                var moved = SelectionOps.Transformed(t, SelectionTransform);
+                using var tv = new TextVisual(_device, moved);
+                if (t.IsNote) CardArt.NotePaper(ds, moved.WithMeasuredHeight(tv.Height).NoteRect, NotePaper.ForDisplay(t.Paper, DarkMode, TrueBlack), DarkMode);
+                tv.Draw(ds, t.IsNote ? MapOnNote : Map, _shapes, Tags);
+            }
+        }
+        ds.Transform = old;
+    }
+
+    /// <summary>The whole picture dimmed, the part that stays at full strength, and the handles.</summary>
+    private void DrawCropping(CanvasDrawingSession ds, ViewState view, ImageItem crop, Color accent, Color handleFill)
+    {
+        var old = ds.Transform;
+        ds.Transform = view.PageToScreen;
+        DrawPicture(ds, crop.Cropped(ImageItem.FullCrop), view.Zoom * _scale);
+        ds.Transform = crop.RotationMatrix * view.PageToScreen;
+        var f = crop.Frame;
+        // The dimmed part, in the turned space of the picture: four bars around what stays.
+        float w = f.Width / crop.Crop.Width, h = f.Height / crop.Crop.Height;
+        float l = f.Left - crop.Crop.Left * w, t = f.Top - crop.Crop.Top * h, r = l + w, b = t + h;
+        var dim = DarkMode ? Color.FromArgb(0xB4, 0, 0, 0) : Color.FromArgb(0x96, 0x10, 0x11, 0x16);
+        ds.FillRectangle(l, t, w, f.Top - t, dim);
+        ds.FillRectangle(l, f.Bottom, w, b - f.Bottom, dim);
+        ds.FillRectangle(l, f.Top, f.Left - l, f.Height, dim);
+        ds.FillRectangle(f.Right, f.Top, r - f.Right, f.Height, dim);
+        float px = 1f / MathF.Max(view.Zoom, 0.01f);
+        var third = Color.FromArgb(0x8C, 255, 255, 255);
+        for (int k = 1; k < 3; k++)
+        {
+            ds.DrawLine(f.Left + f.Width * k / 3f, f.Top, f.Left + f.Width * k / 3f, f.Bottom, third, px * 0.75f);
+            ds.DrawLine(f.Left, f.Top + f.Height * k / 3f, f.Right, f.Top + f.Height * k / 3f, third, px * 0.75f);
+        }
+        ds.DrawRectangle(f.Left, f.Top, f.Width, f.Height, accent, 1.5f * px);
+        Span<Vector2> handles = stackalloc Vector2[8];
+        FillCropHandles(crop, handles);
+        ds.Transform = old;
+        foreach (var at in handles)
+        {
+            var p = view.ToScreen(at.X, at.Y);
+            ds.FillCircle(p, 6, handleFill);
+            ds.DrawCircle(p, 6, accent, 1.5f);
+        }
+    }
+
+    /// <summary>Corners (top left, top right, bottom right, bottom left), then the middles of the top, right, bottom and left edge; page units.</summary>
+    public static void FillCropHandles(ImageItem i, Span<Vector2> dst)
+    {
+        var f = i.Frame;
+        var m = i.RotationMatrix;
+        ReadOnlySpan<Vector2> at =
+        [
+            new(f.Left, f.Top), new(f.Right, f.Top), new(f.Right, f.Bottom), new(f.Left, f.Bottom),
+            new(f.CenterX, f.Top), new(f.Right, f.CenterY), new(f.CenterX, f.Bottom), new(f.Left, f.CenterY),
+        ];
+        for (int k = 0; k < at.Length; k++) dst[k] = Vector2.Transform(at[k], m);
     }
 
     /// <summary>The hover pointer, styled by the user's pointer settings (style, size, color, opacity).</summary>
@@ -1193,14 +1506,15 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         if (!visible) return false;
         if (!ReferenceEquals(Pointer, _shownPointer) || !view.Equals(_shownView) || HoverEraser != _shownEraser) return true;
         float px = view.Zoom * _scale; // device pixels per page unit
-        if (Moved(Vector2.Distance(Hover!.Value, _shownHover!.Value) * px, 0.5f)) return true;
+        bool saver = LowLatencyRules.IsBatterySaver(LowLatencyMode);
+        if (Moved(Vector2.Distance(Hover!.Value, _shownHover!.Value) * px, saver ? 1.5f : 0.5f)) return true;
         if (HoverEraser) return EraserRadiusDips != _shownEraserRadius;
         if (HoverColor != _shownHoverColor) return true;
         Footprint a = HoverFootprint, b = _shownFootprint;
         if (a.Shape != b.Shape || Moved((a.Rx - b.Rx) * px, 0.25f) || Moved((a.Ry - b.Ry) * px, 0.25f)) return true;
         // A turn shows only on a nib that is not round.
         bool round = a.Shape != FootprintShape.Rect && MathF.Abs(a.Rx - a.Ry) * px < 0.25f;
-        return !round && Moved(a.Angle - b.Angle, 0.02f);
+        return !round && Moved(a.Angle - b.Angle, saver ? 0.06f : 0.02f);
     }
 
     /// <summary>|d| ≥ limit, with NaN counting as a change.</summary>
@@ -1248,20 +1562,39 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
             DrawOverlays(ds, view);
         }
         double renderMs = ElapsedMs(start);
-        _swap.Present();
+        long drawn = Stopwatch.GetTimestamp();
+        Diagnostics.FrameLog.Drawn = drawn;
+        // Always present with syncInterval=0 (with safe fallback) so DWM replaces superseded frames instead of
+        // draining a 3-buffer FIFO backlog; FramePacer keeps Off mode at 1x display Hz via DCompositionWaitForCompositorClock.
+        if (!_syncIntervalZeroFailed)
+        {
+            try { _swap.Present(0); }
+            catch (Exception e) when (e is ArgumentException or NotSupportedException or COMException)
+            {
+                _syncIntervalZeroFailed = true;
+                _swap.Present();
+            }
+        }
+        else
+        {
+            _swap.Present();
+        }
+        LastPresentMs = ElapsedMs(drawn);
         RememberHover();
 
         long now = Stopwatch.GetTimestamp();
         var pc = PerfCounters.Instance;
-        double frameMs = 1000.0 / Math.Max(pc.RefreshHz, 30.0);
+        double targetFps = Math.Max(TargetFps > 1 ? TargetFps : pc.RefreshHz, 30.0);
+        double frameMs = 1000.0 / targetFps;
+        double displayFrameMs = 1000.0 / Math.Max(pc.RefreshHz, 30.0);
         if (_lastFrameTicks != 0)
         {
             double interval = (now - _lastFrameTicks) * 1000.0 / Stopwatch.Frequency;
             pc.FrameInterval.Record(interval);
             pc.LastFrameMs = interval;
-            // Count a dropped frame only when our own work overran the display period or we fell behind during continuous motion/input
+            // Count a dropped frame only when our own work overran the frame period or we fell behind during continuous motion/input
             // (not when the pen paused briefly and the GPU slept to save battery).
-            bool missedDeadline = renderMs > frameMs || inputToPresentMs > 1.5 * frameMs;
+            bool missedDeadline = renderMs > frameMs || inputToPresentMs > 1.5 * displayFrameMs;
             bool continuousMiss = continuousActivity && interval > 1.5 * frameMs && interval < 250;
             if (missedDeadline || continuousMiss) pc.DroppedFrames++;
         }
@@ -1275,6 +1608,23 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
         return pending;
     }
 
+    /// <summary>For the --ui-check run only: the same frame into a picture (a swap chain cannot be read back). Returns the time it took.</summary>
+    internal double RenderTo(CanvasRenderTarget target)
+    {
+        _w = (float)target.Size.Width; _h = (float)target.Size.Height; _scale = target.Dpi / 96f;
+        long start = Stopwatch.GetTimestamp();
+        _tiles.Frame++;
+        using (var ds = target.CreateDrawingSession())
+        {
+            ds.Clear(DeskColor);
+            _forceComplete = true;
+            DrawTiles(ds, View, start);
+            DrawWet(ds, View);
+            DrawOverlays(ds, View);
+        }
+        return ElapsedMs(start);
+    }
+
     /// <summary>Restarts frame-interval accounting after an idle period (idle gaps are not dropped frames).</summary>
     public void MarkIdle() => _lastFrameTicks = 0;
 
@@ -1284,7 +1634,10 @@ internal sealed class PageRenderer : IPageObserver, IDisposable
     {
         _page?.RemoveObserver(this);
         _tiles.Dispose();
+        Images.Dispose();
         _lassoGeom?.Dispose();
+        _wetBrush?.Dispose();
+        _wetBrush = null;
         _wet?.Dispose();
         _dash?.Dispose();
     }

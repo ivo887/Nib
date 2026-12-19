@@ -179,11 +179,18 @@ public class ShapeTests
     public void ScribblesDotsAndSquigglesAreLeftAlone()
     {
         Assert.Equal(ShapeKind.None, ShapeRecognizer.Recognize(Draw(new[] { new Vector2(100, 100), new Vector2(104, 103) })).Kind); // a dot
-        var zigzag = new List<Vector2>();
-        for (int i = 0; i < 8; i++) zigzag.Add(new Vector2(100 + i * 30, 100 + (i % 2 == 0 ? 0 : 60)));
-        Assert.Equal(ShapeKind.None, ShapeRecognizer.Recognize(Draw(zigzag)).Kind);
-        var wave = Enumerable.Range(0, 60).Select(i => new Vector2(100 + i * 6, 200 + MathF.Sin(i / 5f) * 50));
-        Assert.Equal(ShapeKind.None, ShapeRecognizer.Recognize(Draw(wave)).Kind);
+        // Smooth wandering lines that mean nothing.
+        int taken = 0;
+        for (int n = 0; n < 60; n++)
+        {
+            var r = new Random(n);
+            var a = Enumerable.Range(0, 16).Select(_ => (float)r.NextDouble() * MathF.Tau).ToArray();
+            var scribble = Enumerable.Range(0, 200).Select(i => i / 199f * 14).Select(t => new Vector2(
+                300 + 70 * MathF.Sin(1.3f * t + a[0]) + 60 * MathF.Sin(2.1f * t + a[1]) + 40 * MathF.Sin(3.7f * t + a[2]),
+                300 + 70 * MathF.Sin(1.1f * t + a[3]) + 60 * MathF.Sin(2.6f * t + a[4]) + 40 * MathF.Sin(3.2f * t + a[5])));
+            if (ShapeRecognizer.Recognize(Draw(scribble)).IsShape) taken++;
+        }
+        Assert.True(taken <= 2, $"{taken} of 60 scribbles became a shape");
     }
 
     [Fact]

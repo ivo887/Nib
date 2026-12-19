@@ -34,6 +34,7 @@ public sealed class VarintWriter
     private void Grow(int extra) => Array.Resize(ref _buf, Math.Max(_buf.Length * 2, _len + extra));
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
+    public void Bytes(ReadOnlySpan<byte> b) { Ensure(b.Length); b.CopyTo(_buf.AsSpan(_len)); _len += b.Length; }
     public void Byte(byte b) { Ensure(1); _buf[_len++] = b; }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -162,6 +163,7 @@ public ref struct VarintReader
         return s;
     }
 
+    public ReadOnlySpan<byte> Bytes(int n) => Take(n);
     public uint UInt32() => BinaryPrimitives.ReadUInt32LittleEndian(Take(4));
     public int Int32() => BinaryPrimitives.ReadInt32LittleEndian(Take(4));
     public ushort UInt16() => BinaryPrimitives.ReadUInt16LittleEndian(Take(2));

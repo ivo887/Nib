@@ -58,10 +58,10 @@ internal static class DataLocation
     }
 
     /// <summary>Schedules replacing the current notebooks with the ones in a .nibpkg backup at the next start.</summary>
-    public static void ScheduleRestore(string package, string dataFolder)
+    public static void ScheduleRestore(string package, string dataFolder, DateTime? day = null)
     {
         Directory.CreateDirectory(DefaultFolder);
-        File.WriteAllText(PendingFile, $"restore\n{package}\n{dataFolder}\n");
+        File.WriteAllText(PendingFile, $"restore\n{package}\n{dataFolder}\n{day?.Ticks.ToString(System.Globalization.CultureInfo.InvariantCulture)}\n");
     }
 
     /// <summary>Carries out a scheduled move or restore. Call first thing at startup, before the data folder is used.</summary>
@@ -73,7 +73,7 @@ internal static class DataLocation
             var lines = File.ReadAllLines(PendingFile);
             File.Delete(PendingFile); // never retry a failing operation on every start
             if (lines.Length >= 4 && lines[0] == "move") StartupMessage = ApplyMove(lines[1], lines[2], lines[3] == "copy");
-            else if (lines.Length >= 3 && lines[0] == "restore") StartupMessage = ApplyRestore(lines[1], lines[2]);
+            else if (lines.Length >= 3 && lines[0] == "restore") StartupMessage = ApplyRestore(lines[1], lines[2], lines.Length >= 4 && long.TryParse(lines[3], out long ticks) ? new DateTime(ticks) : null);
         }
         catch (Exception e)
         {
@@ -101,25 +101,11 @@ internal static class DataLocation
             : $"Now using the notebooks in {to}.";
     }
 
-    private static string ApplyRestore(string package, string dataFolder)
+    private static string ApplyRestore(string package, string dataFolder, DateTime? day)
     {
         Directory.CreateDirectory(dataFolder);
         string staged = Path.Combine(dataFolder, "notebooks.db.restoring");
-        using (var zip = ZipFile.OpenRead(package))
-        {
-            var entry = zip.GetEntry("notebooks.db") ?? throw new InvalidDataException("This backup does not contain notebooks.");
-            entry.ExtractToFile(staged, overwrite: true);
-        }
-        // A real SQLite file starts with this 16 byte header.
-        using (var f = File.OpenRead(staged))
-        {
-            var head = new byte[16];
-            if (f.Read(head, 0, 16) < 16 || System.Text.Encoding.ASCII.GetString(head, 0, 15) != "SQLite format 3")
-            {
-                f.Close(); File.Delete(staged);
-                throw new InvalidDataException("This backup is damaged.");
-            }
-        }
+        Nib.Storage.BackupPackage.Extract(package, day, staged);
         string db = Path.Combine(dataFolder, "notebooks.db");
         string keep = null!;
         if (File.Exists(db))

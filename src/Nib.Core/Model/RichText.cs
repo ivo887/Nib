@@ -21,6 +21,8 @@ public enum TextStyleFlags : byte
 public readonly record struct TextStyle(TextStyleFlags Flags, float SizePt, uint Color, uint Highlight, string? Font)
 {
     public static readonly TextStyle Default = new(TextStyleFlags.None, 11f, 0xFF1F1F1F, 0, null);
+    /// <summary>Where a tap on this text goes: a web address or a Nib page (see <see cref="PageLink"/>). Null: nowhere.</summary>
+    public string? Link { get; init; }
     public bool Bold => (Flags & TextStyleFlags.Bold) != 0;
     public bool Italic => (Flags & TextStyleFlags.Italic) != 0;
     public bool Underline => (Flags & TextStyleFlags.Underline) != 0;
@@ -136,9 +138,34 @@ public sealed class TextContainer : ISpatialItem
     public object? RenderCache { get; set; }
     private float _estimatedHeight = -1f;
 
+    /// <summary>Sticky note: the paper color. 0 for plain text.</summary>
+    public uint Paper { get; init; }
+    /// <summary>Sticky note: the note is at least this high (page units, text area), and grows with its text.</summary>
+    public float MinHeight { get; init; }
+    /// <summary>Layer of the page it belongs to.</summary>
+    public int Layer { get; init; }
+
+    public bool IsNote => Paper != 0;
+
+    /// <summary>Paper around the text of a sticky note. The sides leave room for tag symbols.</summary>
+    public const float NotePadX = TagGutter, NotePadY = 18f;
+    public const float NoteSize = 200f;
+
+    /// <summary>Paper colors offered for sticky notes.</summary>
+    public static readonly uint[] NoteColors = { 0xFFFFF1A6, 0xFFFFD9A8, 0xFFFFC7C7, 0xFFFBC6E6, 0xFFD9CCFF, 0xFFBFE0FF, 0xFFB9EBE4, 0xFFCBEEB5, 0xFFE9EAEE };
+
+    /// <summary>The paper of a sticky note.</summary>
+    public RectF NoteRect => RectF.FromXYWH(X - NotePadX, Y - NotePadY, Width + 2 * NotePadX, MathF.Max(MathF.Max(MeasuredHeight, EstimatedHeight), MinHeight) + 2 * NotePadY);
+
+    /// <summary>A new square sticky note with its top left corner at (x, y).</summary>
+    public static TextContainer Note(long id, long z, float x, float y, uint paper, RichText? text = null) =>
+        new(id, z, x + NotePadX, y + NotePadY, NoteSize - 2 * NotePadX,
+            text ?? RichText.FromPlain(string.Empty, TextStyle.Default with { SizePt = 14f }))
+        { Paper = paper | 0xFF000000u, MinHeight = NoteSize - 2 * NotePadY };
+
     int ISpatialItem.QueryStamp { get; set; }
 
-    public RectF Bounds => RectF.FromXYWH(X - TagGutter, Y, Width + TagGutter, MathF.Max(MeasuredHeight, EstimatedHeight));
+    public RectF Bounds => IsNote ? NoteRect : RectF.FromXYWH(X - TagGutter, Y, Width + TagGutter, MathF.Max(MeasuredHeight, EstimatedHeight));
     RectF ISpatialItem.Bounds => Bounds;
 
     /// <summary>Space left of the text for tag symbols.</summary>
@@ -175,8 +202,14 @@ public sealed class TextContainer : ISpatialItem
         }
     }
 
-    public TextContainer WithText(RichText text, float measuredHeight = 0) => new(Id, Z, X, Y, Width, text, measuredHeight);
-    public TextContainer MovedTo(float x, float y) => new(Id, Z, x, y, Width, Text, MeasuredHeight);
-    public TextContainer WithWidth(float w) => new(Id, Z, X, Y, w, Text, 0);
-    public TextContainer WithMeasuredHeight(float h) => new(Id, Z, X, Y, Width, Text, h);
+    /// <summary>A copy with some of it changed; everything not named stays, note paper and layer included.</summary>
+    public TextContainer With(float? x = null, float? y = null, float? width = null, RichText? text = null, float? measuredHeight = null,
+        long? id = null, long? z = null, uint? paper = null, float? minHeight = null, int? layer = null) =>
+        new(id ?? Id, z ?? Z, x ?? X, y ?? Y, width ?? Width, text ?? Text, measuredHeight ?? MeasuredHeight)
+        { Paper = paper ?? Paper, MinHeight = minHeight ?? MinHeight, Layer = layer ?? Layer };
+
+    public TextContainer WithText(RichText text, float measuredHeight = 0) => With(text: text, measuredHeight: measuredHeight);
+    public TextContainer MovedTo(float x, float y) => With(x, y);
+    public TextContainer WithWidth(float w) => With(width: w, measuredHeight: 0);
+    public TextContainer WithMeasuredHeight(float h) => With(measuredHeight: h);
 }

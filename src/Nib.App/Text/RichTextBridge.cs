@@ -10,6 +10,9 @@ using Windows.UI;
 
 namespace Nib.App.Text;
 
+/// <summary>Formatting at the caret: character style (size 0 and font "" when the selection mixes several), paragraph kind and indent.</summary>
+internal readonly record struct TextFormat(TextStyle Style, ParagraphKind Kind, int Indent);
+
 /// <summary>
 /// Converts between Nib's rich text model and a RichEditBox document. Runs on the UI thread, only when an
 /// edit starts or the draft is refreshed, walking maximal runs of identical formatting (not characters).
@@ -17,6 +20,67 @@ namespace Nib.App.Text;
 internal static class RichTextBridge
 {
     private const float PointsPerUnit = 72f / 96f;
+
+    /// <summary>What the format bar shows for the caret or selection.</summary>
+    public static TextFormat FormatAt(RichEditBox box)
+    {
+        var sel = box.Document.Selection;
+        var cf = sel.CharacterFormat;
+        var flags = TextStyleFlags.None;
+        if (cf.Bold == FormatEffect.On) flags |= TextStyleFlags.Bold;
+        if (cf.Italic == FormatEffect.On) flags |= TextStyleFlags.Italic;
+        if (cf.Underline != UnderlineType.None && cf.Underline != UnderlineType.Undefined) flags |= TextStyleFlags.Underline;
+        if (cf.Strikethrough == FormatEffect.On) flags |= TextStyleFlags.Strikethrough;
+        float size = cf.Size is > 0 and < 1000 ? cf.Size : 0;
+        uint fg = Argb(cf.ForegroundColor);
+        uint highlight = ColorIsDefaultBackground(cf.BackgroundColor) ? 0 : Argb(cf.BackgroundColor);
+        string font = string.IsNullOrEmpty(cf.Name) ? "" : cf.Name;
+        var pf = sel.ParagraphFormat;
+        var kind = pf.ListType switch
+        {
+            MarkerType.Bullet => ParagraphKind.Bullet,
+            MarkerType.Arabic => ParagraphKind.Numbered,
+            _ when (flags & TextStyleFlags.Bold) == 0 => ParagraphKind.Normal,
+            _ => size switch { >= 19.5f => ParagraphKind.Heading1, >= 15.5f => ParagraphKind.Heading2, >= 12.75f => ParagraphKind.Heading3, _ => ParagraphKind.Normal },
+        };
+        return new TextFormat(new TextStyle(flags, size, fg == 0 ? TextStyle.Default.Color : fg, highlight, font), kind, IndentOf(pf));
+    }
+
+    public static int IndentOf(ITextParagraphFormat pf) =>
+        Math.Clamp((int)MathF.Round(pf.LeftIndent / (TextVisual.IndentStep * PointsPerUnit)), 0, 8);
+
+    public static void SetIndent(ITextParagraphFormat pf, int indent) => pf.SetIndents(0, indent * TextVisual.IndentStep * PointsPerUnit, 0);
+
+    public static void SetHighlight(ITextCharacterFormat cf, uint color) =>
+        cf.BackgroundColor = color == 0 ? TextConstants.AutoColor : Colors2D.From(color);
+
+    /// <summary>The look of untouched text in a paragraph of this kind.</summary>
+    public static void SetPlain(ITextCharacterFormat cf, ParagraphKind kind)
+    {
+        bool heading = kind is ParagraphKind.Heading1 or ParagraphKind.Heading2 or ParagraphKind.Heading3;
+        cf.Bold = heading ? FormatEffect.On : FormatEffect.Off;
+        cf.Italic = FormatEffect.Off;
+        cf.Underline = UnderlineType.None;
+        cf.Strikethrough = FormatEffect.Off;
+        cf.Size = HeadingPt(kind);
+        cf.Name = TextVisual.DefaultFont;
+        cf.ForegroundColor = Colors2D.From(TextStyle.Default.Color);
+        SetHighlight(cf, 0);
+    }
+
+    /// <summary>Runs <paramref name="act"/> on every paragraph the range touches.</summary>
+    public static void ForEachParagraph(RichEditBox box, int start, int end, Action<ITextRange> act)
+    {
+        int pos = start;
+        while (true)
+        {
+            var r = box.Document.GetRange(pos, pos);
+            r.Expand(TextRangeUnit.Paragraph);
+            act(r);
+            if (r.EndPosition <= pos || r.EndPosition >= end) return;
+            pos = r.EndPosition;
+        }
+    }
 
     public static float HeadingPt(ParagraphKind k) => k switch
     {
@@ -66,7 +130,7 @@ internal static class RichTextBridge
                 ParagraphKind.Numbered => MarkerType.Arabic,
                 _ => MarkerType.None,
             };
-            if (p.Indent > 0) pf.SetIndents(0, p.Indent * TextVisual.IndentStep * PointsPerUnit, 0);
+            if (p.Indent > 0) SetIndent(pf, p.Indent);
             if (i == caretParagraph) caret = pos;
             pos += 1; // paragraph mark
         }
@@ -136,9 +200,9 @@ internal static class RichTextBridge
                 else if (maxSize >= 15.5f) kind = ParagraphKind.Heading2;
                 else if (maxSize >= 12.75f) kind = ParagraphKind.Heading3;
             }
-            int indent = (int)MathF.Round(pf.LeftIndent / (TextVisual.IndentStep * PointsPerUnit));
+            int indent = IndentOf(pf);
             var (tags, isChecked) = carried[i];
-            paras.Add(new Paragraph { Kind = kind, Indent = Math.Clamp(indent, 0, 8), Runs = runs.ToImmutable(), TagIds = tags, Checked = isChecked });
+            paras.Add(new Paragraph { Kind = kind, Indent = indent, Runs = runs.ToImmutable(), TagIds = tags, Checked = isChecked });
             pos = end + 1;
         }
         return new RichText { Paragraphs = paras.MoveToImmutable() };

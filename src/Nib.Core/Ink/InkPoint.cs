@@ -64,6 +64,8 @@ public enum StrokeFlags : byte
     /// holds the contour index (0 is the outline, higher ones are holes). See <see cref="FillShape"/>.
     /// </summary>
     Fill = 16,
+    /// <summary>A strip of tape that hides what is under it until it is tapped.</summary>
+    Tape = 32,
 }
 
 public static class PenKindExtensions

@@ -13,7 +13,7 @@ using Windows.System;
 
 namespace Nib.App.Shell;
 
-public enum PaletteTab { All = 0, Recent = 1, Favorites = 2, Tags = 3, Commands = 4 }
+public enum PaletteTab { All = 0, Text = 1, Recent = 2, Favorites = 3, Tags = 4, Commands = 5 }
 
 public sealed record PaletteCommand(string Id, string Title, string Subtitle, string Glyph, string? Shortcut = null);
 
@@ -23,12 +23,13 @@ public sealed record PaletteCommand(string Id, string Title, string Subtitle, st
 /// </summary>
 public sealed partial class CommandPalette : UserControl
 {
-    private enum EntryKind { Page, Tag, Command }
+    private enum EntryKind { Page, Text, Tag, Command }
 
     private sealed class Entry
     {
         public required EntryKind Kind { get; init; }
         public PageSummary? Page { get; init; }
+        public TextHit? Text { get; init; }
         public TagItem? Tag { get; init; }
         public PaletteCommand? Command { get; init; }
     }
@@ -54,7 +55,7 @@ public sealed partial class CommandPalette : UserControl
     };
     private readonly TextBox _queryBox = new()
     {
-        PlaceholderText = "Jump to page, recent, favorite, tag, or command…",
+        PlaceholderText = "Search pages, words in your notes, tags and commands…",
         FontSize = 14,
         BorderThickness = new Thickness(0),
         Background = new SolidColorBrush(Microsoft.UI.Colors.Transparent),
@@ -62,8 +63,8 @@ public sealed partial class CommandPalette : UserControl
     };
     private readonly Border _tabTrack = new() { CornerRadius = new CornerRadius(9), Padding = new Thickness(3), HorizontalAlignment = HorizontalAlignment.Left };
     private readonly StackPanel _tabBar = new() { Orientation = Orientation.Horizontal, Spacing = 2 };
-    private readonly Button[] _tabButtons = new Button[5];
-    private readonly TextBlock[] _tabLabels = new TextBlock[5];
+    private readonly Button[] _tabButtons = new Button[6];
+    private readonly TextBlock[] _tabLabels = new TextBlock[6];
     private readonly Border _escBadge = DesignTokens.CreateKeycap("Esc", dark: false);
     private readonly ListView _results = new() { MaxHeight = 360, SelectionMode = ListViewSelectionMode.Single, IsItemClickEnabled = true };
     private readonly StackPanel _emptyPanel = new()
@@ -73,6 +74,8 @@ public sealed partial class CommandPalette : UserControl
         Margin = new Thickness(0, 28, 0, 28),
         Visibility = Visibility.Collapsed,
     };
+
+    private readonly TextBlock _emptyText = new() { FontSize = 12.5, Opacity = 0.62, HorizontalAlignment = HorizontalAlignment.Center };
 
     private IReadOnlyList<PageSummary> _pages = Array.Empty<PageSummary>();
     private IReadOnlyList<TagItem> _tags = Array.Empty<TagItem>();
@@ -93,6 +96,10 @@ public sealed partial class CommandPalette : UserControl
 
     public event Action<long>? PageChosen;
     public event Action<string>? CommandChosen;
+    public event Action<TextHit>? TextChosen;
+    /// <summary>Finds words inside the notes: the query, the most results wanted, and whether the search is still wanted.</summary>
+    public Func<string, int, Func<bool>, System.Threading.Tasks.Task<IReadOnlyList<TextHit>>>? TextSearcher { get; set; }
+    private int _searchId;
     public event Action? Closed;
 
     public CommandPalette()
@@ -115,10 +122,7 @@ public sealed partial class CommandPalette : UserControl
         var dq = DispatcherQueue ?? Microsoft.UI.Dispatching.DispatcherQueue.GetForCurrentThread();
         if (dq is not null)
         {
-            _queryDebounce = dq.CreateTimer();
-            _queryDebounce.Interval = TimeSpan.FromMilliseconds(35);
-            _queryDebounce.IsRepeating = false;
-            _queryDebounce.Tick += (_, _) => { if (_isOpen) RebuildResults(); };
+            _queryDebounce = Platform.UiTimers.Create(dq, 35, () => { if (_isOpen) RebuildResults(); });
         }
         _queryBox.TextChanged += (_, _) =>
         {
@@ -147,7 +151,7 @@ public sealed partial class CommandPalette : UserControl
         cardStack.Children.Add(new Rectangle { Height = 1, Fill = Toolbar.Divider(), Opacity = 0.7 });
 
         // Recessed segmented filter pills
-        string[] labels = { "All", "Recent", "Favorites", "Tags", "Commands" };
+        string[] labels = { "All", "In notes", "Recent", "Starred", "Tags", "Commands" };
         for (int i = 0; i < labels.Length; i++)
         {
             var tab = (PaletteTab)i;
@@ -171,7 +175,7 @@ public sealed partial class CommandPalette : UserControl
 
         // Results + Empty state
         _emptyPanel.Children.Add(new FontIcon { Glyph = "\uE721", FontSize = 20, Opacity = 0.38, HorizontalAlignment = HorizontalAlignment.Center });
-        _emptyPanel.Children.Add(new TextBlock { Text = "No matches found", FontSize = 12.5, Opacity = 0.62, HorizontalAlignment = HorizontalAlignment.Center });
+        _emptyPanel.Children.Add(_emptyText);
         // Results are rebuilt on every keystroke: ListView's default add/delete/entrance transitions made each character
         // animate the whole list (laggy on integrated GPUs, and noise on a 100+/day surface). Results swap instantly.
         _results.ItemContainerTransitions = new Microsoft.UI.Xaml.Media.Animation.TransitionCollection();
@@ -234,10 +238,14 @@ public sealed partial class CommandPalette : UserControl
         });
     }
 
+    /// <summary>For the --ui-check run only: types a query.</summary>
+    internal void UiCheckQuery(string text) => _queryBox.Text = text;
+
     public void Close(bool instant = false)
     {
         if (!_isOpen) return;
         _isOpen = false;
+        System.Threading.Interlocked.Increment(ref _searchId);
         IsHitTestVisible = false;
         Closed?.Invoke();
         UiAnimator.HideModal(_card, slideY: -4f, instant: instant);
@@ -263,7 +271,9 @@ public sealed partial class CommandPalette : UserControl
                 e.Handled = true;
                 break;
             case VirtualKey.Tab:
-                SetTab((PaletteTab)(((int)_activeTab + 1) % _tabButtons.Length));
+                bool back = Microsoft.UI.Input.InputKeyboardSource.GetKeyStateForCurrentThread(VirtualKey.Shift)
+                    .HasFlag(Windows.UI.Core.CoreVirtualKeyStates.Down);
+                SetTab((PaletteTab)(((int)_activeTab + (back ? _tabButtons.Length - 1 : 1)) % _tabButtons.Length));
                 e.Handled = true;
                 break;
             case VirtualKey.Down:
@@ -300,6 +310,9 @@ public sealed partial class CommandPalette : UserControl
         {
             case EntryKind.Page when entry.Page is { } p:
                 PageChosen?.Invoke(p.PageId);
+                break;
+            case EntryKind.Text when entry.Text is { } h:
+                TextChosen?.Invoke(h);
                 break;
             case EntryKind.Tag when entry.Tag is { } t:
                 PageChosen?.Invoke(t.PageId);
@@ -345,9 +358,69 @@ public sealed partial class CommandPalette : UserControl
                 AddCommandRow(matchedCmds[i]);
         }
 
+        bool searchable = q.Length >= TextSearch.MinQueryLength;
+        ShowEmpty(_activeTab == PaletteTab.Text && !searchable ? "Type a word that is in your notes" : "No matches found");
+        if (_entries.Count > 0) _results.SelectedIndex = 0;
+
+        int id = System.Threading.Interlocked.Increment(ref _searchId);
+        if (_activeTab is PaletteTab.All or PaletteTab.Text && searchable && TextSearcher is not null)
+            _ = AddTextHitsAsync(q, id, _entries.FindIndex(e => e.Kind is EntryKind.Tag or EntryKind.Command));
+    }
+
+    private void ShowEmpty(string message)
+    {
+        _emptyText.Text = message;
         _emptyPanel.Visibility = _entries.Count == 0 ? Visibility.Visible : Visibility.Collapsed;
         _results.Visibility = _entries.Count == 0 ? Visibility.Collapsed : Visibility.Visible;
-        if (_entries.Count > 0) _results.SelectedIndex = 0;
+    }
+
+    /// <summary>
+    /// Words inside the notes come from the database a moment later. They go in after the page titles; the selected row stays
+    /// selected, so Enter still opens what was highlighted.
+    /// </summary>
+    private async System.Threading.Tasks.Task AddTextHitsAsync(string q, int id, int insertAt)
+    {
+        IReadOnlyList<TextHit> hits;
+        try { hits = await TextSearcher!(q, _activeTab == PaletteTab.Text ? 60 : 12, () => id == System.Threading.Volatile.Read(ref _searchId)); }
+        catch (Exception e) { Services.CrashLog.Write(e); return; }
+        if (id != _searchId || !_isOpen || hits.Count == 0) return;
+        bool wasEmpty = _entries.Count == 0;
+        int at = insertAt < 0 ? _entries.Count : insertAt;
+        for (int i = 0; i < hits.Count; i++)
+        {
+            _entries.Insert(at + i, new Entry { Kind = EntryKind.Text, Text = hits[i] });
+            _results.Items.Insert(at + i, WrapResultRow(BuildTextRow(hits[i])));
+        }
+        ShowEmpty("");
+        if (wasEmpty) _results.SelectedIndex = 0;
+    }
+
+    private Grid BuildTextRow(TextHit hit)
+    {
+        bool dark = ActualTheme == ElementTheme.Dark;
+        var g = new Grid { Padding = new Thickness(4, 6, 6, 6), ColumnSpacing = IconGap };
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(IconColumn) });
+        g.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+        g.Children.Add(new FontIcon
+        {
+            Glyph = hit.IsInk ? "\uE70F" : "\uE8D2", FontSize = 14, Opacity = 0.72,
+            HorizontalAlignment = HorizontalAlignment.Center, VerticalAlignment = VerticalAlignment.Center,
+        });
+        var line = new TextBlock { FontSize = 13, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis };
+        int s = Math.Clamp(hit.MatchStart, 0, hit.Snippet.Length), e = Math.Clamp(s + hit.MatchLength, s, hit.Snippet.Length);
+        line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = hit.Snippet[..s] });
+        line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = hit.Snippet[s..e], FontWeight = FontWeights.SemiBold, Foreground = DesignTokens.AccentText(dark) });
+        line.Inlines.Add(new Microsoft.UI.Xaml.Documents.Run { Text = hit.Snippet[e..] });
+        var text = new StackPanel { Spacing = 1 };
+        text.Children.Add(line);
+        text.Children.Add(new TextBlock
+        {
+            Text = SanitizeSingleLine($"{hit.DisplayTitle} · {hit.NotebookName} › {hit.SectionName}"),
+            FontSize = 11.5, Opacity = 0.65, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis,
+        });
+        Grid.SetColumn(text, 1);
+        g.Children.Add(text);
+        return g;
     }
 
     private static List<PaletteCommand> FilterCommands(IReadOnlyList<PaletteCommand> cmds, string q)
@@ -462,9 +535,9 @@ public sealed partial class CommandPalette : UserControl
         g.Children.Add(icon);
 
         var text = new StackPanel { Spacing = 1 };
-        text.Children.Add(new TextBlock { Text = cmd.Title, FontSize = 13, FontWeight = FontWeights.SemiBold });
+        text.Children.Add(new TextBlock { Text = cmd.Title, FontSize = 13, FontWeight = FontWeights.SemiBold, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis });
         if (!string.IsNullOrWhiteSpace(cmd.Subtitle))
-            text.Children.Add(new TextBlock { Text = cmd.Subtitle, FontSize = 11.5, Opacity = 0.65 });
+            text.Children.Add(new TextBlock { Text = cmd.Subtitle, FontSize = 11.5, Opacity = 0.65, MaxLines = 1, TextTrimming = TextTrimming.CharacterEllipsis });
         Grid.SetColumn(text, 1);
         g.Children.Add(text);
 

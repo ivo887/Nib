@@ -100,6 +100,8 @@ public sealed record PageLayout
     public bool Landscape { get; init; }
     public int SheetCount { get; init; } = 1;
     public BackgroundSpec Background { get; init; } = BackgroundSpec.Blank;
+    /// <summary>Layers, bottom first; null for a page with the one default layer. See <see cref="PageLayers"/>.</summary>
+    public PageLayer[]? Layers { get; init; }
 
     [JsonIgnore] public float SheetWidth => PageUnits.FromMillimeters(Landscape ? Paper.HeightMm : Paper.WidthMm);
     [JsonIgnore] public float SheetHeight => PageUnits.FromMillimeters(Landscape ? Paper.WidthMm : Paper.HeightMm);

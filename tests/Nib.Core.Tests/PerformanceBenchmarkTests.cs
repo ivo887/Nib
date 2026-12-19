@@ -634,4 +634,39 @@ public sealed class PerformanceBenchmarkTests
         var res = Measure("Bench14_VectorExport_PageBreaker_Pdf_Svg", () => Run(), Run, repeats: 2);
         Assert.True(res.Ms < 20000 && res.Sink != 0);
     }
+
+    [Fact]
+    public void Bench15_RegionFill_Flood_Trace_Simplify()
+    {
+        // Closed loops + inner islands on a dense region (200x200..600x600) at 1 px resolution.
+        var loops = new List<Stroke>();
+        for (int k = 0; k < 12; k++)
+        {
+            float cx = 180f + (k % 4) * 220f, cy = 180f + (k / 4) * 220f, r = 85f;
+            var pts = new InkPoint[72];
+            for (int i = 0; i < pts.Length; i++)
+            {
+                float a = i * (MathF.Tau / (pts.Length - 1));
+                pts[i] = new InkPoint(cx + r * MathF.Cos(a), cy + r * MathF.Sin(a), 0.5f, 0, 0, -1, i * 4);
+            }
+            var (w, d) = PenPreset.DefaultsFor(PenKind.Ballpoint);
+            loops.Add(new Stroke(k + 1, k + 1, PenKind.Ballpoint, 0xFF1F1F1Fu, w, d, StrokeFlags.None, pts));
+        }
+
+        long Run()
+        {
+            long sum = 0;
+            for (int k = 0; k < loops.Count; k++)
+            {
+                float cx = 180f + (k % 4) * 220f, cy = 180f + (k / 4) * 220f;
+                var win = new RectF(cx - 140f, cy - 140f, cx + 140f, cy + 140f);
+                var r = RegionFill.Compute(loops, new Vector2(cx, cy), win, cell: 1f, gap: 4f);
+                sum += r.Contours.Length;
+            }
+            return sum;
+        }
+
+        var res = Measure("Bench15_RegionFill_12ClosedLoops", () => Run(), Run, repeats: 3);
+        Assert.True(res.Ms < 10000 && res.Sink != 0);
+    }
 }

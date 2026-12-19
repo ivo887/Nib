@@ -246,6 +246,13 @@ public sealed partial class MainWindow
             (int)s.PerformanceProfile);
         var perfSummary = new TextBlock { Opacity = 0.78, TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0) };
         var perfMode = CompactToggle(s.PerformanceModeWhileWriting);
+        var pacingModes = new[] { LowLatencyMode.BatterySaver75, LowLatencyMode.Off, LowLatencyMode.Fps150, LowLatencyMode.Fps200 };
+        int initialPacing = Array.IndexOf(pacingModes, s.LowLatencyMode);
+        if (initialPacing < 0) initialPacing = 1;
+        var lowLatency = CompactCombo(
+            pacingModes.Select(m => LowLatencyRules.Describe(m, _device.RefreshHz)).ToArray(),
+            initialPacing);
+        LowLatencyMode SelectedPacing() => pacingModes[Math.Clamp(lowLatency.SelectedIndex, 0, pacingModes.Length - 1)];
         var autoPrediction = CompactToggle(s.AutoPrediction);
         var (predictionHost, prediction) = CompactSlider(0, 30, 1, s.PredictionMs, " ms");
         prediction.IsEnabled = !s.AutoPrediction;
@@ -260,14 +267,16 @@ public sealed partial class MainWindow
                 + "Immersive keeps every translucent surface on (even on battery saver) and switches the Automatic visual style to Aurora; ink latency is the same as Balanced."));
 
         Card(perfTab, 0, "Ink latency & responsiveness",
-            "prediction latency p-core refresh rate drr 120hz boost writing performance",
+            "prediction latency p-core refresh rate drr 120hz boost writing performance low latency 150 200 fps frame rate oversample hz battery saver 75 eco power",
             SettingRow("Boost while writing", "Raise display refresh rate and pin ink to P-cores", perfMode),
-            SettingRow("Auto stroke prediction", $"Adapt horizon to display ({DeviceTuner.AutoPredictionMs(_device.RefreshHz):0} ms at {_device.RefreshHz:0} Hz)", autoPrediction),
-            SettingRow("Fixed prediction horizon", "0 ms disables lookahead prediction", predictionHost));
+            SettingRow("Frame rate / power mode", "75% battery saver, 100% standard, or 150%/200% low latency", lowLatency),
+            SettingRow("Auto stroke prediction", $"Adapt horizon to display ({DeviceTuner.AutoPredictionMs(_device.RefreshHz, s.LowLatencyMode):0} ms at {_device.RefreshHz:0} Hz)", autoPrediction),
+            SettingRow("Fixed prediction horizon", "0 ms disables lookahead prediction", predictionHost),
+            Hint("Battery saver (75%) enables EcoQoS, skips 120 Hz DRR boost, widens hover deadband, trims idle GPU surfaces after 3 s, and uses solid overlays & lean caches. 150% and 200% pace active frames with a high-res timer for minimal pen-to-screen latency. Idle CPU usage is 0% in every mode."));
 
         Card(perfTab, 0, "Diagnostics",
             "debug overlay fps latency telemetry tilt readout",
-            SettingRow("Developer performance overlay", "Live FPS, latency & tilt (Ctrl+Alt+Shift+F12)", debugToggle));
+            SettingRow("Developer performance overlay", MenuKit.WithShortcut("Live FPS, latency & tilt", "DebugOverlay"), debugToggle));
 
         // ===== 1. Pen & Tilt =====
         var penTab = Tab();
@@ -418,12 +427,32 @@ public sealed partial class MainWindow
         snapOn.Toggled += (_, _) => snapHold.IsEnabled = snapOn.IsOn;
         var snapAngles = CompactToggle(s.SnapLineAngles);
         Card(penTab, 1, "Shape & line snapping",
-            "shape snap line circle ellipse triangle rectangle hold angle lock",
+            "shape snap line arrow circle ellipse triangle rectangle star heart polygon curve hold angle lock",
             SettingRow("Hold-to-snap when using Pen", "Pause pen at the end of a line or shape to snap", snapOn),
             SettingRow("Hold delay", "Time stationary before snapping", snapHoldHost),
             SettingRow("Lock straight angles", "Snap near horizontal, vertical & 45°", snapAngles));
 
         var barrel = CompactCombo(new[] { "Eraser", "Lasso select", "Right-click", "Nothing" }, (int)s.BarrelButton);
+        var readInk = CompactToggle(s.ReadHandwriting);
+        var inkLanguages = Handwriting.Languages();
+        var inkLanguage = CompactCombo(inkLanguages.Prepend("Same as Windows").ToArray(), s.HandwritingLanguage is { } il ? inkLanguages.IndexOf(il) + 1 : 0);
+        int learned = OwnWriting.Letters.Count;
+        var forgetLetters = new Button { Content = learned == 0 ? "None yet" : $"Forget {learned}", IsEnabled = learned > 0, CornerRadius = new CornerRadius(6), HorizontalAlignment = HorizontalAlignment.Right };
+        forgetLetters.Click += (_, _) =>
+        {
+            if (_storage is null) return;
+            OwnWriting.Forget();
+            Run(_storage.Write(st => { OwnWriting.Save(st); }));
+            ApplyHandwriting(readAgain: true);
+            forgetLetters.Content = "None yet";
+            forgetLetters.IsEnabled = false;
+        };
+        Card(penTab, 1, "Handwriting",
+            "learn correct letters teach forget handwriting recognition ocr search ink to text convert language read words",
+            SettingRow("Find handwriting in the search", "Nib reads your pages in the background, only on this computer", readInk),
+            SettingRow("Handwriting language", "Add a language in Windows settings to see it here", inkLanguage),
+            SettingRow("Letters learned from you", "Select some English handwriting, then choose Correct what Nib reads in its menu", forgetLetters));
+
         Card(penTab, 1, "Pen hardware",
             "barrel button side button eraser lasso right click",
             SettingRow("Barrel button action", "Action while holding stylus side button", barrel));
@@ -558,7 +587,7 @@ public sealed partial class MainWindow
             b.Click += (_, _) => { custom = c; hexBox.Text = Hex(c); colorMode.SelectedIndex = 1; DrawPreview(); };
             swatchRow.Children.Add(b);
         }
-        hexBox.TextChanged += (_, _) => { if (TryHex(hexBox.Text, out var v)) { custom = v; colorMode.SelectedIndex = 1; DrawPreview(); } };
+        hexBox.TextChanged += (_, _) => { if (TryHex(hexBox.Text, out var v) && v != custom) { custom = v; colorMode.SelectedIndex = 1; DrawPreview(); } };
         foreach (var cb in new[] { style, sizeMode, colorMode }) cb.SelectionChanged += (_, _) => DrawPreview();
         foreach (var sl in new[] { fixedSize, opacity, lineWidth }) sl.ValueChanged += (_, _) => DrawPreview();
         centerDot.Toggled += (_, _) => DrawPreview();
@@ -598,7 +627,7 @@ public sealed partial class MainWindow
             SettingRow("Palm width threshold", "Ignore contacts larger than this", palmSizeHost));
         Card(touchTab, 3, "Touch gestures", "gestures two finger undo three finger redo tap",
             SettingRow("Two-finger tap", "Undo last action", twoTap),
-            SettingRow("Three-finger tap", "Redo last undone action", threeTap));
+            SettingRow("Three-finger tap", "Redo last undone action. Needs \"Three- and four-finger touch gestures\" turned off in Windows Settings, under Touch", threeTap));
 
         // ===== 4. Workspace =====
         var workspaceTab = Tab();
@@ -629,6 +658,17 @@ public sealed partial class MainWindow
             foreach (var id in ToolbarLayout.AllIds) if (!vis.Contains(id)) rows.Add((id, false));
         }
         ResetRows(s.ToolbarItems);
+        // The toolbar shows every change at once; Cancel puts it back.
+        var toolbarBefore = (Items: s.ToolbarItems, Size: s.ToolbarButtonSize, Dock: s.ToolbarDock);
+        void ShowToolbar()
+        {
+            s.ToolbarItems = ToolbarLayout.Normalize(rows.Where(r => r.On).Select(r => r.Id));
+            s.ToolbarButtonSize = sizes[Math.Clamp(btnSize.SelectedIndex, 0, sizes.Length - 1)];
+            _lastEffectiveDock = (DockSide)Math.Max(0, dock.SelectedIndex);
+            ApplyDock(_lastEffectiveDock);
+        }
+        dock.SelectionChanged += (_, _) => ShowToolbar();
+        btnSize.SelectionChanged += (_, _) => ShowToolbar();
         var rowHost = new StackPanel { Spacing = 2 };
         void RenderRows()
         {
@@ -653,14 +693,15 @@ public sealed partial class MainWindow
                 }
                 else
                 {
-                    var cb = new CheckBox { IsChecked = on, MinWidth = 0, IsEnabled = id != "more" };
-                    cb.Checked += (_, _) => rows[idx] = (id, true);
-                    cb.Unchecked += (_, _) => rows[idx] = (id, false);
-                    g.Children.Add(cb);
                     var info = Toolbar.Catalog.TryGetValue(id, out var ii) ? ii : null;
                     var label = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, VerticalAlignment = VerticalAlignment.Center, Opacity = on ? 1 : 0.55 };
                     label.Children.Add(new FontIcon { Glyph = info?.Glyph ?? "\uE10C", FontSize = 14 });
                     label.Children.Add(new TextBlock { Text = info?.Label ?? id });
+                    var cb = new CheckBox { IsChecked = on, MinWidth = 0, IsEnabled = id != "more" };
+                    void Tick(bool show) { rows[idx] = (id, show); label.Opacity = show ? 1 : 0.55; ShowToolbar(); }
+                    cb.Checked += (_, _) => Tick(true);
+                    cb.Unchecked += (_, _) => Tick(false);
+                    g.Children.Add(cb);
                     Grid.SetColumn(label, 1); g.Children.Add(label);
                 }
 
@@ -672,9 +713,9 @@ public sealed partial class MainWindow
                     Grid.SetColumn(b, col); g.Children.Add(b);
                     return b;
                 }
-                Mini("\uE70E", "Move up", 2, () => { (rows[idx], rows[idx - 1]) = (rows[idx - 1], rows[idx]); RenderRows(); }, idx > 0);
-                Mini("\uE70D", "Move down", 3, () => { (rows[idx], rows[idx + 1]) = (rows[idx + 1], rows[idx]); RenderRows(); }, idx < rows.Count - 1);
-                if (divider) Mini("\uE711", "Remove divider", 4, () => { rows.RemoveAt(idx); RenderRows(); });
+                Mini("\uE70E", "Move up", 2, () => { (rows[idx], rows[idx - 1]) = (rows[idx - 1], rows[idx]); RenderRows(); ShowToolbar(); }, idx > 0);
+                Mini("\uE70D", "Move down", 3, () => { (rows[idx], rows[idx + 1]) = (rows[idx + 1], rows[idx]); RenderRows(); ShowToolbar(); }, idx < rows.Count - 1);
+                if (divider) Mini("\uE711", "Remove divider", 4, () => { rows.RemoveAt(idx); RenderRows(); ShowToolbar(); });
                 rowHost.Children.Add(g);
             }
         }
@@ -686,15 +727,16 @@ public sealed partial class MainWindow
             int firstHidden = rows.FindIndex(r => !r.On && r.Id != ToolbarLayout.Separator);
             rows.Insert(firstHidden < 0 ? rows.Count : firstHidden, (ToolbarLayout.Separator, true));
             RenderRows();
+            ShowToolbar();
         };
         var resetToolbar = new Button { Content = "Reset to default", CornerRadius = new CornerRadius(6) };
-        resetToolbar.Click += (_, _) => { ResetRows(ToolbarLayout.Default); RenderRows(); };
+        resetToolbar.Click += (_, _) => { ResetRows(ToolbarLayout.Default); RenderRows(); ShowToolbar(); };
         rowButtons.Children.Add(addDivider);
         rowButtons.Children.Add(resetToolbar);
 
         Card(workspaceTab, 4, "Toolbar buttons",
             "customize toolbar buttons reorder divider pen highlighter eraser lasso text shapes undo redo zoom focus",
-            Hint("Tick what you want, then move it up or down. Navigator, Search (Ctrl+K), Zoom, View and Settings stay in the top bar."),
+            Hint("Tick what you want, then move it up or down. Navigator, Search, Zoom, View and Settings stay in the top bar."),
             rowHost, rowButtons);
 
         // ===== 5. Appearance & Animations =====
@@ -766,7 +808,8 @@ public sealed partial class MainWindow
         void SyncPerfAndAnimStates()
         {
             var chosenProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
-            var previewSettings = new AppSettings { PerformanceProfile = chosenProfile };
+            var chosenPacing = SelectedPacing();
+            var previewSettings = new AppSettings { PerformanceProfile = chosenProfile, LowLatencyMode = chosenPacing };
             perfSummary.Text = "Active tuning: " + DeviceTuner.ComputeTuning(_device, previewSettings).Summary;
             bool ultra = chosenProfile == PerformanceProfile.UltraFast;
             var shownStyle = VisualStyleRules.Resolve((VisualStyle)Math.Max(0, visualStyle.SelectedIndex), chosenProfile);
@@ -788,6 +831,7 @@ public sealed partial class MainWindow
             animPanes.IsEnabled = animOverlays.IsEnabled = animCanvas.IsEnabled = animMicro.IsEnabled = animSpeed.IsEnabled = sub;
         }
         perfProfile.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
+        lowLatency.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
         visualStyle.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
         animEnabled.Toggled += (_, _) => SyncPerfAndAnimStates();
         SyncPerfAndAnimStates();
@@ -886,6 +930,7 @@ public sealed partial class MainWindow
             if (_export is null || _engine is null) return;
             try
             {
+                await StorePagesAsync();
                 var path = await _export.BackUpAll(_engine);
                 if (path is not null) ShowToast("Backup saved: " + System.IO.Path.GetFileName(path));
             }
@@ -907,6 +952,63 @@ public sealed partial class MainWindow
             "backup restore nibpkg archive copy",
             Hint("A backup is a single .nibpkg file holding every notebook. Restoring keeps a copy of your current notebooks."),
             backupButtons);
+
+        var autoBackup = CompactToggle(s.AutoBackup);
+        int[] keeps = { 3, 7, 14, 30 };
+        var autoKeep = CompactCombo(new[] { "Last 3", "Last 7", "Last 14", "Last 30" }, Math.Max(0, Array.IndexOf(keeps, s.AutoBackupKeep)));
+        string? autoFolder = s.AutoBackupFolder;
+        var autoList = new ComboBox { MinWidth = 190, MaxWidth = 270, VerticalAlignment = VerticalAlignment.Center };
+        autoList.PlaceholderText = "None yet";
+        AutomationProperties_SetName(autoList, "Automatic backups");
+        var autoRestore = new Button { Content = "Restore…", CornerRadius = new CornerRadius(6), IsEnabled = false };
+        var autoFolderText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.72, FontSize = 11.5, Margin = new Thickness(0, 6, 0, 0) };
+        var autoBackups = new List<(string Path, DateTime Time)>();
+        void ShowAutoBackups()
+        {
+            string folder = AutoBackup.Folder(new AppSettings { AutoBackupFolder = autoFolder });
+            try { autoBackups = Nib.Storage.AutoBackupPlan.List(folder); }
+            catch (Exception e) when (e is System.IO.IOException or UnauthorizedAccessException) { autoBackups = new(); }
+            long bytes = 0;
+            foreach (string f in autoBackups.Select(b => b.Path).Distinct())
+                try { bytes += new System.IO.FileInfo(f).Length; } catch (System.IO.IOException) { }
+            autoFolderText.Text = "Backup folder: " + folder + (bytes == 0 ? "" : $"\n{autoBackups.Count} {(autoBackups.Count == 1 ? "day" : "days")}, {Math.Max(0.1, bytes / 1048576.0):0.0} MB together");
+            autoList.Items.Clear();
+            foreach (var b in autoBackups) autoList.Items.Add(b.Time.ToString("ddd d MMM yyyy, HH:mm"));
+            if (autoBackups.Count > 0) autoList.SelectedIndex = 0;
+            autoList.IsEnabled = autoRestore.IsEnabled = autoBackups.Count > 0;
+        }
+        ShowAutoBackups();
+        autoRestore.Click += (_, _) =>
+        {
+            int i = autoList.SelectedIndex;
+            if (i < 0 || i >= autoBackups.Count) return;
+            string package = autoBackups[i].Path, data = AppPaths.DataFolder;
+            var day = autoBackups[i].Time;
+            AskRestart($"Replace your notebooks with the backup from {autoBackups[i].Time:d MMMM yyyy, HH:mm}? A copy of your current notebooks is kept next to them.",
+                () => DataLocation.ScheduleRestore(package, data, day));
+            confirmBox.StartBringIntoView();
+        };
+        var autoRestoreRow = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8 };
+        autoRestoreRow.Children.Add(autoList); autoRestoreRow.Children.Add(autoRestore);
+        var autoFolderButtons = new StackPanel { Orientation = Orientation.Horizontal, Spacing = 8, Margin = new Thickness(0, 4, 0, 0) };
+        var chooseAuto = new Button { Content = "Choose backup folder…", CornerRadius = new CornerRadius(6) };
+        var clearAuto = new Button { Content = "Use default", CornerRadius = new CornerRadius(6) };
+        autoFolderButtons.Children.Add(chooseAuto); autoFolderButtons.Children.Add(clearAuto);
+        chooseAuto.Click += (_, _) => Run(async () => { var f = await ExportService.PickFolder(_windows.Hwnd); if (f is not null) { autoFolder = f; ShowAutoBackups(); } });
+        clearAuto.Click += (_, _) => { autoFolder = null; ShowAutoBackups(); };
+
+        Card(savingTab, 6, "Automatic backups",
+            "automatic backup daily every day schedule keep history restore folder",
+            SettingRow("Back up every day", "Once a day while you use Nib. Only pages that changed take up more space", autoBackup),
+            SettingRow("Keep", "Older automatic backups are deleted", autoKeep),
+            SettingRow("Go back to a backup", "Nib restarts with the notebooks as they were", autoRestoreRow),
+            autoFolderText, autoFolderButtons);
+
+        int[] binDays = { 0, 30, 60, 180 };
+        var binKeep = CompactCombo(new[] { "Never", "After 30 days", "After 60 days", "After 180 days" }, Math.Max(0, Array.IndexOf(binDays, s.RecycleBinDays)));
+        Card(savingTab, 6, "Recycle bin",
+            "recycle bin trash deleted restore purge empty",
+            SettingRow("Delete for good", "How long deleted pages, sections and notebooks can be restored", binKeep));
 
         var exportFormat = CompactCombo(new[] { "PDF document (vector)", "PNG image", "SVG drawing (vector)" }, (int)s.ExportFormat);
         int[] dpis = { 96, 150, 200, 300, 600 };
@@ -934,7 +1036,7 @@ public sealed partial class MainWindow
 
         // ===== 7. Shortcuts =====
         var shortcutTab = Tab();
-        shortcutTab.Children.Add(Hint("Click a box and press the new shortcut. Escape does nothing; use Reset to restore the default."));
+        shortcutTab.Children.Add(Hint("Click a box and press the new shortcut. Use Reset to restore the default. The number keys 1 to 9 also pick tools, Backspace deletes what is selected, the arrow keys move it (with Shift in bigger steps), and Enter opens a selected note."));
         var gestureBoxes = new List<(string Action, string Default, TextBox Box)>();
         foreach (var (action, def) in KeyMap.Defaults)
         {
@@ -950,7 +1052,7 @@ public sealed partial class MainWindow
             box.PreviewKeyDown += (_, e) =>
             {
                 string? gesture = GestureFromKey(e.Key);
-                if (gesture is null) return;
+                if (gesture is null || gesture is "Tab" or "Shift+Tab") return; // Tab still moves on to the next box
                 e.Handled = true;
                 if (e.Key == VirtualKey.Escape) return;
                 box.Text = gesture;
@@ -987,16 +1089,19 @@ public sealed partial class MainWindow
             Text = string.Join("\n", DeviceTuner.Describe(_device, s)),
             TextWrapping = TextWrapping.Wrap, Opacity = 0.86, IsTextSelectionEnabled = true,
         };
-        perfProfile.SelectionChanged += (_, _) =>
+        void UpdateDevicePreview()
         {
             var previewSettings = new AppSettings
             {
                 PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex),
+                LowLatencyMode = SelectedPacing(),
                 AutoPrediction = autoPrediction.IsOn,
                 PredictionMs = (float)prediction.Value,
             };
             deviceInfoText.Text = string.Join("\n", DeviceTuner.Describe(_device, previewSettings));
-        };
+        }
+        perfProfile.SelectionChanged += (_, _) => UpdateDevicePreview();
+        lowLatency.SelectionChanged += (_, _) => UpdateDevicePreview();
         Card(deviceTab, 8, "This device & hardware tuning",
             $"device hardware cpu gpu pen digitizer display oled refresh lunar lake 256v 8250u {_device.ModelName} {_device.CpuName}",
             deviceInfoText);
@@ -1226,11 +1331,21 @@ public sealed partial class MainWindow
         }
         padClosed = true;
         RestoreAllCards();
-        if (shown != ContentDialogResult.Primary && !restartRequested) return;
+        if (shown != ContentDialogResult.Primary && !restartRequested)
+        {
+            if (!s.ToolbarItems.SequenceEqual(toolbarBefore.Items) || s.ToolbarButtonSize != toolbarBefore.Size || s.ToolbarDock != toolbarBefore.Dock)
+            {
+                (s.ToolbarItems, s.ToolbarButtonSize) = (toolbarBefore.Items, toolbarBefore.Size);
+                _lastEffectiveDock = toolbarBefore.Dock;
+                ApplyDock(toolbarBefore.Dock);
+            }
+            return;
+        }
 
         // ===== Apply =====
         s.PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
         s.PerformanceModeWhileWriting = perfMode.IsOn;
+        s.LowLatencyMode = SelectedPacing();
         s.AutoPrediction = autoPrediction.IsOn;
         s.PredictionMs = (float)prediction.Value;
         s.DebugOverlay = debugToggle.IsOn;
@@ -1282,6 +1397,20 @@ public sealed partial class MainWindow
         s.ExportBackground = exportBg.IsOn;
         s.AskExportLocation = askWhere.IsOn;
         s.ExportFolder = exportFolder;
+        string? newInkLanguage = inkLanguage.SelectedIndex > 0 ? inkLanguages[inkLanguage.SelectedIndex - 1] : null;
+        if (s.ReadHandwriting != readInk.IsOn || s.HandwritingLanguage != newInkLanguage)
+        {
+            bool again = s.HandwritingLanguage != newInkLanguage;
+            s.ReadHandwriting = readInk.IsOn;
+            s.HandwritingLanguage = newInkLanguage;
+            ApplyHandwriting(readAgain: again);
+        }
+        bool backupNow = autoBackup.IsOn && (!s.AutoBackup || s.AutoBackupFolder != autoFolder);
+        s.AutoBackup = autoBackup.IsOn;
+        s.AutoBackupKeep = keeps[Math.Clamp(autoKeep.SelectedIndex, 0, keeps.Length - 1)];
+        s.AutoBackupFolder = autoFolder;
+        s.RecycleBinDays = binDays[Math.Clamp(binKeep.SelectedIndex, 0, binDays.Length - 1)];
+        if (backupNow && !restartRequested) Run(BackUpIfDueAsync());
 
         s.KeyMap.Clear();
         foreach (var (action, def, box) in gestureBoxes)
@@ -1321,6 +1450,27 @@ public sealed partial class MainWindow
         "Cut" => "Cut",
         "Paste" => "Paste",
         "Delete" => "Delete selection",
+        "SelectAll" => "Select everything on the page",
+        "Duplicate" => "Duplicate selection",
+        "BringToFront" => "Bring selection to front",
+        "SendToBack" => "Send selection to back",
+        "Layers" => "Show / hide layers",
+        "NewLayer" => "New layer",
+        "InsertPicture" => "Insert picture",
+        "NewFromTemplate" => "New page from a template",
+        "DeletePage" => "Delete page",
+        "Settings" => "Settings",
+        "ToolPen" => "Tool: Pen",
+        "ToolHighlighter" => "Tool: Highlighter",
+        "ToolEraser" => "Tool: Eraser",
+        "ToolLasso" => "Tool: Lasso",
+        "ToolText" => "Tool: Type text",
+        "ToolShapes" => "Tool: Shapes",
+        "ToolFill" => "Tool: Fill",
+        "ToolNote" => "Tool: Sticky note",
+        "ToolTape" => "Tool: Tape",
+        "ToolRuler" => "Ruler on / off",
+        "ToolInsertSpace" => "Tool: Insert space",
         "ExportPdf" => "Export page as PDF",
         "QuickSwitch" => "Quick switch (pages, tags, commands)",
         "ToggleSidebar" => "Show / hide navigator",
@@ -1346,6 +1496,7 @@ public sealed partial class MainWindow
         {
             187 => "Plus",
             189 => "Minus",
+            188 => ",",
             219 => "[",
             221 => "]",
             >= 48 and <= 57 => ((char)k).ToString(),
@@ -1363,12 +1514,20 @@ public sealed partial class MainWindow
         {
             if (!KeyMap.TryParse(gesture, out var mods, out var key) || key == VirtualKey.None)
                 return $"\"{gesture}\" is not a valid shortcut for {ActionLabel(action)}.";
+            if (!KeyMap.IsToolKey(action) && (mods & (VirtualKeyModifiers.Control | VirtualKeyModifiers.Menu | VirtualKeyModifiers.Windows)) == 0 && TypesText(key))
+                return $"{gesture} needs Ctrl or Alt for {ActionLabel(action)}: on its own it would also run while you type.";
             if (seen.TryGetValue((mods, key), out var other))
                 return $"{gesture} is used by both {ActionLabel(other)} and {ActionLabel(action)}.";
             seen[(mods, key)] = action;
         }
         return null;
     }
+
+    /// <summary>Keys that write or edit in a text box when pressed without Ctrl or Alt.</summary>
+    private static bool TypesText(VirtualKey key) =>
+        key is >= VirtualKey.Number0 and <= VirtualKey.Number9 or >= VirtualKey.A and <= VirtualKey.Z
+            or >= VirtualKey.NumberPad0 and <= VirtualKey.Divide or VirtualKey.Space or VirtualKey.Enter or VirtualKey.Back or VirtualKey.Tab
+        || (int)key is >= 186 and <= 226;
 
     private void ReRegisterAccelerators()
     {
@@ -1429,6 +1588,6 @@ public sealed partial class MainWindow
         _settings.SaveNow();
         if (_storage is not null) await Task.Run(() => _storage.Flush(TimeSpan.FromSeconds(5)));
         DataLocation.LaunchSuccessor();
-        Close();
+        SaveAndClose(); // also what is still on its way to storage: an open text box, the last strokes
     }
 }

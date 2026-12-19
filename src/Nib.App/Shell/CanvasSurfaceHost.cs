@@ -6,7 +6,7 @@ using Nib.App.Platform;
 namespace Nib.App.Shell;
 
 /// <summary>The mouse cursor the page wants (<see cref="Ink.InkEngine.CursorKindChanged"/>).</summary>
-public enum CanvasCursorKind { Arrow, Cross, IBeam, Hand, Blank }
+public enum CanvasCursorKind { Arrow, Cross, IBeam, Hand, Blank, Resize }
 
 /// <summary>
 /// The page surface: wraps only the page's swap-chain panel. It takes the page's mouse input in XAML (the page's own input
@@ -15,7 +15,7 @@ public enum CanvasCursorKind { Arrow, Cross, IBeam, Hand, Blank }
 /// </summary>
 public sealed partial class CanvasSurfaceHost : Grid, IDisposable
 {
-    private InputCursor? _arrow, _cross, _ibeam, _hand, _blank;
+    private InputCursor? _arrow, _cross, _ibeam, _hand, _blank, _resize;
     private bool _blankTried;
     private CanvasCursorKind? _applied;
 
@@ -30,6 +30,7 @@ public sealed partial class CanvasSurfaceHost : Grid, IDisposable
             CanvasCursorKind.IBeam => _ibeam ??= InputSystemCursor.Create(InputSystemCursorShape.IBeam),
             CanvasCursorKind.Hand => _hand ??= InputSystemCursor.Create(InputSystemCursorShape.Hand),
             CanvasCursorKind.Blank => Blank(),
+            CanvasCursorKind.Resize => _resize ??= InputSystemCursor.Create(InputSystemCursorShape.SizeWestEast),
             _ => null,
         };
         ProtectedCursor = cursor ?? (_cross ??= InputSystemCursor.Create(InputSystemCursorShape.Cross));
@@ -53,6 +54,7 @@ public sealed partial class CanvasSurfaceHost : Grid, IDisposable
         _ibeam?.Dispose(); _ibeam = null;
         _hand?.Dispose(); _hand = null;
         _blank?.Dispose(); _blank = null;
+        _resize?.Dispose(); _resize = null;
         _applied = null;
     }
 }

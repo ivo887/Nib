@@ -1,4 +1,5 @@
 using System;
+using System.Collections.Generic;
 using System.Linq;
 using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
@@ -35,25 +36,39 @@ public sealed partial class MainWindow
     /// The toolbar's "…" menu. An action menu, so every top-level command has an icon; shortcuts come from the live key
     /// map (MenuKit); groups run from most to least frequent, with Settings last.
     /// </summary>
+    private bool _overflowWired;
+
     private void BuildOverflowMenu()
     {
         var m = _toolbar.Overflow;
         m.Items.Clear();
+        // Everything but "Text & tags" is done with the text being typed.
+        Action Done(Action act) => () => { CommitText(); act(); };
+        if (!_overflowWired)
+        {
+            _overflowWired = true;
+            m.Closed += (_, _) => ActingEditor?.Refocus(); // the text stayed open for "Text & tags"
+        }
 
-        MenuKit.Item(m, "Quick switch…", "\uE721", () => OpenCommandPalette(PaletteTab.All), "QuickSwitch");
-        MenuKit.Item(m, "New page", "\uE710", () => Run(NewPageAsync(0)), "NewPage");
+        MenuKit.Item(m, "Quick switch…", "\uE721", Done(() => OpenCommandPalette(PaletteTab.All)), "QuickSwitch");
+        MenuKit.Item(m, "New page", "\uE710", Done(() => Run(NewPageAsync(0))), "NewPage");
+        MenuKit.Item(m, "Page from a template…", "\uE7C3", Done(() => Run(NewPageFromTemplateAsync())));
         MenuKit.Separator(m);
 
-        MenuKit.Item(m, "Insert space", "\uE75B", () => SelectTool(ToolKind.InsertSpace));
+        MenuKit.Item(m, "Picture…", "\uEB9F", Done(() => Run(InsertPictureAsync())));
+        MenuKit.Item(m, "PDF to write on…", "\uEA90", Done(() => Run(ImportPdfAsync())));
+        MenuKit.Item(m, "Tape", "\uE8A5", Done(() => SelectTool(ToolKind.Tape)));
+        MenuKit.Item(m, _toolbar.RulerOn ? "Put the ruler away" : "Ruler", "\uED5E", Done(ToggleRuler), "ToolRuler");
+        MenuKit.Item(m, "Insert space", "\uE75B", Done(() => SelectTool(ToolKind.InsertSpace)));
         var text = MenuKit.Sub(m, "Text & tags", "\uE8D2");
         var para = MenuKit.Sub(text, "Paragraph style");
-        MenuKit.Item(para, "Normal", null, () => _editor?.SetParagraphKind(ParagraphKind.Normal));
-        MenuKit.Item(para, "Heading 1", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading1));
-        MenuKit.Item(para, "Heading 2", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading2));
-        MenuKit.Item(para, "Heading 3", null, () => _editor?.SetParagraphKind(ParagraphKind.Heading3));
+        MenuKit.Item(para, "Normal", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Normal));
+        MenuKit.Item(para, "Heading 1", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Heading1));
+        MenuKit.Item(para, "Heading 2", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Heading2));
+        MenuKit.Item(para, "Heading 3", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Heading3));
         MenuKit.Separator(para);
-        MenuKit.Item(para, "Bulleted list", null, () => _editor?.SetParagraphKind(ParagraphKind.Bullet));
-        MenuKit.Item(para, "Numbered list", null, () => _editor?.SetParagraphKind(ParagraphKind.Numbered));
+        MenuKit.Item(para, "Bulleted list", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Bullet));
+        MenuKit.Item(para, "Numbered list", null, () => ActingEditor?.SetParagraphKind(ParagraphKind.Numbered));
         var tags = MenuKit.Sub(text, "Tag");
         foreach (var t in TagDefinition.BuiltIn)
         {
@@ -61,10 +76,12 @@ public sealed partial class MainWindow
             MenuKit.Item(tags, t.Name, null, () => ApplyTagShortcut(shortcut), "Tag" + shortcut);
         }
         MenuKit.Separator(tags);
-        MenuKit.Item(tags, "Tag summary", null, () => OpenCommandPalette(PaletteTab.Tags));
+        MenuKit.Item(tags, "Tag summary", null, Done(() => OpenCommandPalette(PaletteTab.Tags)));
         MenuKit.Separator(m);
 
-        MenuKit.Item(m, "Page setup…", "\uE7C3", () => Run(PageSetupAsync()));
+        MenuKit.Item(m, SideOpen ? "Close the page at the side" : "Two pages side by side", "\uE89F", Done(ToggleSide));
+        MenuKit.Item(m, LayersOpen ? "Hide layers" : "Layers", "\uE81E", Done(ToggleLayers), "Layers");
+        MenuKit.Item(m, "Page setup…", "\uE7C3", Done(() => Run(PageSetupAsync())));
         var dock = MenuKit.Sub(m, "Toolbar position", "\uE8A0");
         foreach (var side in new[] { DockSide.Top, DockSide.Bottom, DockSide.Left, DockSide.Right })
         {
@@ -73,22 +90,23 @@ public sealed partial class MainWindow
                 () => { ApplyDock(s, animate: true); _lastEffectiveDock = s; _settings.SaveSoon(); });
         }
         MenuKit.Separator(dock);
-        MenuKit.Item(dock, "Customize toolbar…", null, () => Run(SettingsDialogAsync("Workspace")));
+        MenuKit.Item(dock, "Customize toolbar…", null, Done(() => Run(SettingsDialogAsync("Workspace"))));
         FillExport(MenuKit.Sub(m, "Export", "\uEA90"));
-        MenuKit.Item(m, "Focus mode", "\uE740", ToggleFocusMode, "FullPage");
+        MenuKit.Item(m, "Focus mode", "\uE740", Done(ToggleFocusMode), "FullPage");
         MenuKit.Separator(m);
 
-        MenuKit.Item(m, "Settings…", "\uE713", () => Run(SettingsDialogAsync()));
+        MenuKit.Item(m, "Recycle bin…", "\uE74D", Done(() => Run(RecycleBinAsync())));
+        MenuKit.Item(m, "Settings…", "\uE713", Done(() => Run(SettingsDialogAsync())));
     }
 
     private void FillZoom(object parent)
     {
-        MenuKit.Item(parent, "Zoom in", null, () => _engine?.ZoomBy(1.25f), "ZoomIn");
-        MenuKit.Item(parent, "Zoom out", null, () => _engine?.ZoomBy(0.8f), "ZoomOut");
+        MenuKit.Item(parent, "Zoom in", null, () => Acting?.ZoomBy(1.25f), "ZoomIn");
+        MenuKit.Item(parent, "Zoom out", null, () => Acting?.ZoomBy(0.8f), "ZoomOut");
         MenuKit.Separator(parent);
-        MenuKit.Item(parent, "Actual size", null, () => _engine?.ZoomPreset(ZoomPreset.Actual), "Zoom100");
-        MenuKit.Item(parent, "Page width", null, () => _engine?.ZoomPreset(ZoomPreset.PageWidth));
-        MenuKit.Item(parent, "Whole page", null, () => _engine?.ZoomPreset(ZoomPreset.FitPage));
+        MenuKit.Item(parent, "Actual size", null, () => Acting?.ZoomPreset(ZoomPreset.Actual), "Zoom100");
+        MenuKit.Item(parent, "Page width", null, () => Acting?.ZoomPreset(ZoomPreset.PageWidth));
+        MenuKit.Item(parent, "Whole page", null, () => Acting?.ZoomPreset(ZoomPreset.FitPage));
     }
 
     private void FillExport(object parent)
@@ -129,6 +147,10 @@ public sealed partial class MainWindow
                 f.ShowAt(anchor);
                 break;
             }
+            case "insert": ShowInsertMenu(anchor); break;
+            case "ruler": ToggleRuler(); break;
+            case "side-by-side": ToggleSide(); break;
+            case "layers": ToggleLayers(); break;
             case "page-setup": Run(PageSetupAsync()); break;
             case "focus": ToggleFocusMode(); break;
             case "sidebar": ToggleNavigator(fromButton: true); break;
@@ -144,18 +166,22 @@ public sealed partial class MainWindow
     private async Task ExportPageAsync()
     {
         if (_export is null || _engine is null) return;
-        await RunExportAsync(() => _export.ExportPage(_engine));
+        CommitText();
+        await RunExportAsync(() => _export.ExportPage(Acting!));
     }
 
     private async Task ExportNotebookAsync()
     {
         if (_export is null || _engine is null || _notebook is null) return;
+        CommitText();
+        await StorePagesAsync();
         await RunExportAsync(() => _export.ExportNotebook(_engine, _notebook));
     }
 
     private async Task BackUpAsync()
     {
         if (_export is null || _engine is null) return;
+        await StorePagesAsync();
         await RunExportAsync(() => _export.BackUpAll(_engine));
     }
 
@@ -178,13 +204,13 @@ public sealed partial class MainWindow
 
     private async Task PageSetupAsync()
     {
-        if (_engine is null) return;
-        var snapshot = await _engine.SnapshotCurrentPage();
+        if (Acting is not { } engine) return;
+        var snapshot = await engine.SnapshotCurrentPage();
         if (snapshot is null) return;
         var result = await PageSetupDialogAsync(snapshot.Layout, forDefaults: false);
         if (result is not { } r) return;
-        _currentLayout = r.Layout;
-        _engine.SetLayout(r.Layout);
+        if (engine == _engine) _currentLayout = r.Layout;
+        engine.SetLayout(r.Layout);
         var d = ToDefaults(r.Layout);
         if (r.Scope == 1 && _section is not null)
         {
@@ -260,14 +286,21 @@ public sealed partial class MainWindow
         };
 
         var lineColor = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
-        (string Name, uint Color)[] lineColors = { ("Blue", 0xFFB9D3EA), ("Gray", 0xFFCFCFD4), ("Green", 0xFFC6E3C8), ("Dark", 0xFF8C8C96) };
+        // Major: the heavier lines of graph paper and the Cornell cue column and summary line.
+        var lineColors = new List<(string Name, uint Color, uint Major)>
+        {
+            ("Blue", 0xFFB9D3EA, 0xFF8FB4DA), ("Gray", 0xFFCFCFD4, 0xFFA6A6AE), ("Green", 0xFFC6E3C8, 0xFF94C99A), ("Dark", 0xFF8C8C96, 0xFF66666F),
+        };
+        // A color from elsewhere (the 1 mm graph preset, an older page) stays available instead of turning into the first entry.
+        if (lineColors.FindIndex(c => c.Color == bg.LineColor) < 0) lineColors.Add(("Current", bg.LineColor, bg.MajorLineColor));
         foreach (var lc in lineColors) lineColor.Items.Add(lc.Name);
-        lineColor.SelectedIndex = Math.Max(0, Array.FindIndex(lineColors, c => c.Color == bg.LineColor));
+        lineColor.SelectedIndex = lineColors.FindIndex(c => c.Color == bg.LineColor);
 
         var paperColor = new ComboBox { MinWidth = 190, HorizontalAlignment = HorizontalAlignment.Right };
-        (string Name, uint Color)[] papers = { ("White", 0xFFFFFFFF), ("Cream", 0xFFFBF6E9), ("Light gray", 0xFFF2F2F4), ("Mint", 0xFFEFF7F1) };
+        var papers = new List<(string Name, uint Color)> { ("White", 0xFFFFFFFF), ("Cream", 0xFFFBF6E9), ("Light gray", 0xFFF2F2F4), ("Mint", 0xFFEFF7F1) };
+        if (papers.FindIndex(c => c.Color == bg.PaperColor) < 0) papers.Add(("Current", bg.PaperColor));
         foreach (var p in papers) paperColor.Items.Add(p.Name);
-        paperColor.SelectedIndex = Math.Max(0, Array.FindIndex(papers, c => c.Color == bg.PaperColor));
+        paperColor.SelectedIndex = papers.FindIndex(c => c.Color == bg.PaperColor);
 
         var margin = new ToggleSwitch { IsOn = bg.MarginLine, MinWidth = 0, OnContent = "", OffContent = "", HorizontalAlignment = HorizontalAlignment.Right };
 
@@ -328,6 +361,8 @@ public sealed partial class MainWindow
         };
         dialog.Resources["ContentDialogMinWidth"] = 480.0;
         DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
+        int kindBefore = kind.SelectedIndex, lineBefore = lineColor.SelectedIndex;
+        double gridBefore = grid.Value;
         if (await ShowDialogAsync(dialog) != ContentDialogResult.Primary) return null;
 
         var rules = new[] { LineRule.Narrow, LineRule.College, LineRule.Wide };
@@ -342,8 +377,12 @@ public sealed partial class MainWindow
             5 => new BackgroundSpec { Kind = BackgroundKind.Cornell, Rule = r, Spacing = BackgroundSpec.Rules.For(r, 27) },
             _ => new BackgroundSpec(),
         };
-        newBg = newBg with { LineColor = lineColors[Math.Max(0, lineColor.SelectedIndex)].Color, PaperColor = papers[Math.Max(0, paperColor.SelectedIndex)].Color };
-        if (kind.SelectedIndex == 4) newBg = newBg with { MajorLineColor = lineColors[Math.Max(0, lineColor.SelectedIndex)].Color };
+        var line = lineColors[Math.Max(0, lineColor.SelectedIndex)];
+        bool sameLines = kind.SelectedIndex == kindBefore && lineColor.SelectedIndex == lineBefore;
+        newBg = newBg with { LineColor = line.Color, MajorLineColor = sameLines ? bg.MajorLineColor : line.Major, PaperColor = papers[Math.Max(0, paperColor.SelectedIndex)].Color };
+        // The box shows tenths of a millimeter: a grid that was not touched keeps its exact spacing.
+        if (kind.SelectedIndex == kindBefore && kindBefore is 2 or 3 or 4 && grid.Value == gridBefore)
+            newBg = newBg with { Spacing = bg.Spacing, MajorEvery = bg.MajorEvery };
 
         var layout = current with
         {

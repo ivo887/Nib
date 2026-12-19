@@ -43,7 +43,46 @@ public sealed class PdfDocumentBuilder : IDisposable
     internal readonly PdfContent SharedFormsSlab = new(65536, pooled: true);
     private bool _finished;
 
+    private readonly Dictionary<string, int> _images = new();
+
     public int PageCount => _pageIds.Count;
+
+    /// <summary>Writes a picture once, however many pages show it, and returns its object id.</summary>
+    internal int AddImage(string key, ExportImage image)
+    {
+        if (_images.TryGetValue(key, out int known)) return known;
+        int id = Reserve(), mask = 0;
+        int count = image.Width * image.Height;
+        if (image.Jpeg is null && image.HasAlpha)
+        {
+            mask = Reserve();
+            var a = new byte[count];
+            for (int i = 0; i < count; i++) a[i] = image.Bgra[i * 4 + 3];
+            WriteStream(mask, Encoding.ASCII.GetBytes($"/Type /XObject /Subtype /Image /Width {image.Width} /Height {image.Height} /ColorSpace /DeviceGray /BitsPerComponent 8"), a);
+        }
+        string dict = $"/Type /XObject /Subtype /Image /Width {image.Width} /Height {image.Height} /ColorSpace /DeviceRGB /BitsPerComponent 8 /Interpolate true"
+            + (mask != 0 ? $" /SMask {mask} 0 R" : "");
+        if (image.Jpeg is { } jpeg)
+        {
+            BeginObject(id);
+            WriteAscii($"<< {dict} /Filter /DCTDecode /Length {jpeg.Length} >>\nstream\n");
+            _out.Write(jpeg);
+            _pos += jpeg.Length;
+            WriteAscii("\nendstream\n"u8);
+            EndObject();
+        }
+        else
+        {
+            var rgb = new byte[count * 3];
+            for (int i = 0, o = 0; i < count; i++)
+            {
+                rgb[o++] = image.Bgra[i * 4 + 2]; rgb[o++] = image.Bgra[i * 4 + 1]; rgb[o++] = image.Bgra[i * 4];
+            }
+            WriteStream(id, Encoding.ASCII.GetBytes(dict), rgb);
+        }
+        _images[key] = id;
+        return id;
+    }
 
     public PdfDocumentBuilder(Stream output, string title, bool ownsStream = false)
     {
@@ -82,6 +121,7 @@ public sealed class PdfDocumentBuilder : IDisposable
             WriteStream(id, _formDictBuf.WrittenSpan, slab.Slice(form.Offset, form.Length));
             _xobjNames.Raw("/Fm"u8).Int(form.Index).Raw(" "u8).Int(id).Raw(" 0 R "u8);
         }
+        foreach (int image in page.ImageIds) _xobjNames.Raw("/Im"u8).Int(image).Raw(" "u8).Int(image).Raw(" 0 R "u8);
         _gsBuf.Reset();
         var gstates = page.GStates;
         for (int i = 0; i < gstates.Count; i++)
@@ -516,6 +556,31 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
 
     public void ClipRect(RectF r) => _target.Num(r.Left).Num(r.Top).Num(r.Width).Num(r.Height).Op("re W n");
 
+    internal readonly HashSet<int> ImageIds = new();
+
+    /// <summary>Draws the visible part of a picture into its (turned) frame.</summary>
+    public void DrawImage(Nib.Core.Model.ImageItem item, ExportImage data)
+    {
+        int id = _doc.AddImage(item.AssetId + "#" + item.PageIndex.ToString(CultureInfo.InvariantCulture), data);
+        ImageIds.Add(id);
+        Save();
+        var m = item.RotationMatrix;
+        if (!m.IsIdentity) Matrix(m.M11, m.M12, m.M21, m.M22, m.M31, m.M32);
+        ClipRect(item.Frame);
+        // The whole picture, placed so that its visible part fills the frame. Image space runs upwards, page space downwards.
+        float w = item.Frame.Width / item.Crop.Width, h = item.Frame.Height / item.Crop.Height;
+        float x = item.Frame.Left - item.Crop.Left * w, y = item.Frame.Top - item.Crop.Top * h;
+        Matrix(w, 0, 0, -h, x, y + h);
+        _target.Raw("/Im"u8).Int(id).Raw(" Do\n"u8);
+        Restore();
+    }
+
+    private void Matrix(float a, float b, float c, float d, float e, float f)
+    {
+        // Rotations need more than the three decimals coordinates get.
+        _target.Raw(Encoding.ASCII.GetBytes(string.Create(CultureInfo.InvariantCulture, $"{a:0.######} {b:0.######} {c:0.######} {d:0.######} {e:0.###} {f:0.###} cm\n")));
+    }
+
     public void Finish() => _doc.EndPage(this);
 
     // ---- colors and graphics states ----
@@ -644,6 +709,25 @@ public sealed class PdfPageCanvas : IPathSink, IStrokeRunSink, IBackgroundSink, 
 
     public void EndRun()
     {
+        _target.Op((byte)'f');
+        if (_inMultiplyRun) _target.Op((byte)'Q');
+        _inMultiplyRun = false;
+    }
+
+    internal void WriteRawStrokeRun(uint fillColor, bool multiply, ReadOnlySpan<byte> pathBytes)
+    {
+        if (_inTranslucent)
+        {
+            _strokeRuns++;
+            _inMultiplyRun = false;
+        }
+        else
+        {
+            _inMultiplyRun = multiply;
+            if (_inMultiplyRun) _target.Op((byte)'q').Raw(GStateToken(1f, true)).Op("gs");
+        }
+        SetFill(fillColor);
+        _target.Raw(pathBytes);
         _target.Op((byte)'f');
         if (_inMultiplyRun) _target.Op((byte)'Q');
         _inMultiplyRun = false;

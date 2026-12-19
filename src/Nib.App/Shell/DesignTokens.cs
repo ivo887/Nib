@@ -507,6 +507,14 @@ internal static class DesignTokens
     public static Windows.UI.Color SecondaryAccentColor(bool dark) => Colors2D.From(SecondaryAccentArgb(dark));
 
     public static SolidColorBrush AccentBrush(bool dark) { EnsureBrushes(); return dark ? s_accentDark : s_accentLight; }
+    /// <summary>Accent-colored words: on dark surfaces lighter than the accent itself, so they read as well as the text next to them.</summary>
+    public static SolidColorBrush AccentText(bool dark)
+    {
+        var a = AccentColor(dark);
+        if (!dark) return new SolidColorBrush(a);
+        static byte Up(byte v) => (byte)(v + (255 - v) * 0.45);
+        return new SolidColorBrush(Windows.UI.Color.FromArgb(255, Up(a.R), Up(a.G), Up(a.B)));
+    }
     public static SolidColorBrush AccentSubtleFill(bool dark) { EnsureBrushes(); return dark ? s_toggleCheckedBgDark : s_toggleCheckedBgLight; }
 
     /// <summary>Unified input/search well surface shared by SearchPill, Navigator FilterBox, Settings SearchBox, TextBox, and ComboBox.</summary>
@@ -744,6 +752,9 @@ internal static class DesignTokens
     public static void ApplyDynamicAccentResources(FrameworkElement target, bool dark)
         => ApplyThemeDictionary(target.Resources, dark);
 
+    /// <summary>For content that is not in the window yet (a flyout being built): sets both themes' colors.</summary>
+    public static void ApplyDynamicAccentResources(FrameworkElement target) => ApplyThemeDictionary(target.Resources, dark: false);
+
     private static void ApplyThemeDictionary(ResourceDictionary r, bool dark)
     {
         EnsureBrushes();
@@ -796,8 +807,7 @@ internal static class DesignTokens
             ("AccentButtonForeground", onL, onD), ("AccentButtonForegroundPointerOver", onL, onD), ("AccentButtonForegroundPressed", onL, onD),
         })
         {
-            if (s_glass || s_customAccent) T(key, lightB, darkB);
-            else RemoveThemed(r, key);
+            T(key, lightB, darkB); // always: WinUI's own accent button is a lighter shade than Nib's switches and sliders in dark mode
         }
         foreach (var key in s_listForegroundKeys)
         {

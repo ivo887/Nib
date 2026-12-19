@@ -12,5 +12,6 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\..\src\Nib.Core\Nib.Core.csproj" />
+    <ProjectReference Include="..\..\src\Nib.Storage\Nib.Storage.csproj" />
   </ItemGroup>
 </Project>

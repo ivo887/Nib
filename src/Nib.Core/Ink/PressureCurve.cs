@@ -18,6 +18,9 @@ public sealed class PressureCurve : IEquatable<PressureCurve>
     private readonly float[] _lut = new float[LutSize + 1];
     private readonly float _invSpan;
 
+    internal float[] DangerousGetLut() => _lut;
+    internal float InvSpan => _invSpan;
+
     public PressureCurveKind Kind { get; }
     /// <summary>Control points, x strictly increasing in [0,1], y in [0,1], first (0,y0) last (1,y1).</summary>
     public IReadOnlyList<(float X, float Y)> Points { get; }

@@ -66,6 +66,7 @@ internal sealed class UiStallWatchdog : IDisposable
                 double ms = (Stopwatch.GetTimestamp() - t0) * 1000.0 / Stopwatch.Frequency;
                 var pc = PerfCounters.Instance;
                 pc.UiStall.Record(ms);
+                if (ms > 8) FrameLog.Stall(t0, ms);
                 if (ms > 8)
                 {
                     pc.LastUiStallMs = ms;
@@ -126,8 +127,11 @@ internal sealed class DebugOverlay
     private void Update()
     {
         var pc = PerfCounters.Instance;
+        string paceText = pc.LowLatencyMode != Nib.Core.Model.LowLatencyMode.Off
+            ? $"{pc.RefreshHz:0} Hz ({(int)Math.Round(Nib.Core.Model.LowLatencyRules.Multiplier(pc.LowLatencyMode) * 100)}% · {pc.TargetFps:0} FPS)"
+            : $"{pc.RefreshHz:0} Hz";
         _text.Text =
-            $"frame {pc.LastFrameMs,5:0.0} ms  (p99 {pc.FrameInterval.Percentile(99):0.0})  {pc.RefreshHz:0} Hz  dropped {pc.DroppedFrames}\n" +
+            $"frame {pc.LastFrameMs,5:0.0} ms  (p99 {pc.FrameInterval.Percentile(99):0.0})  {paceText}  dropped {pc.DroppedFrames}\n" +
             $"render p95 {pc.RenderTime.Percentile(95):0.00} ms\n" +
             $"ink input→present {pc.LastInkLatencyMs:0.0} ms  (p95 {pc.InkInputToPresent.Percentile(95):0.0})\n" +
             $"UI stall max {pc.UiStall.Max:0.0} ms  (>8 ms: last {pc.LastUiStallMs:0.0})\n" +
@@ -157,6 +161,7 @@ internal sealed class PerfHarness
         _surface = surface;
         _exit = exit;
         Directory.CreateDirectory(folder);
+        FrameLog.Enable();
         _poll = ui.CreateTimer();
         _poll.Interval = TimeSpan.FromMilliseconds(100);
         _poll.Tick += (_, _) => Poll();
@@ -164,6 +169,7 @@ internal sealed class PerfHarness
 
     public void Ready()
     {
+        File.WriteAllText(Path.Combine(_folder, "startup.txt"), Services.StartupClock.Report());
         var (hwnd, x, y, w, h) = _surface();
         File.WriteAllText(Path.Combine(_folder, "ready.json"),
             $"{{\"hwnd\":{hwnd.ToInt64()},\"x\":{x},\"y\":{y},\"width\":{w},\"height\":{h},\"startupMs\":{(StartupMs ?? 0).ToString(System.Globalization.CultureInfo.InvariantCulture)}}}");
@@ -197,7 +203,9 @@ internal sealed class PerfHarness
         string toolFile = Path.Combine(_folder, "tool");
         if (File.Exists(toolFile))
         {
-            string name = File.ReadAllText(toolFile).Trim();
+            string name;
+            try { name = File.ReadAllText(toolFile).Trim(); }
+            catch (IOException) { return; } // the runner is still writing it: next time
             File.Delete(toolFile);
             ApplyTool?.Invoke(name);
             PerfCounters.Instance.ResetAll(); // the next numbers belong to this tool only
@@ -217,6 +225,7 @@ internal sealed class PerfHarness
         Dump(pc.ToolApply, m.ToolApplyMs);
         Dump(pc.RenderTime, m.RenderMs);
         Dump(pc.FrameInterval, m.FrameIntervalMs);
+        FrameLog.Write(_folder);
         File.WriteAllText(Path.Combine(_folder, "measurements.json"), JsonSerializer.Serialize(m, NibJsonContext.Default.PerfMeasurements));
         _exit();
     }

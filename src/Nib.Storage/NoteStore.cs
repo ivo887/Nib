@@ -15,19 +15,21 @@ public sealed class PageChangeSet
     public IReadOnlyList<long> DeleteStrokes { get; init; } = Array.Empty<long>();
     public IReadOnlyList<TextContainer> UpsertTexts { get; init; } = Array.Empty<TextContainer>();
     public IReadOnlyList<long> DeleteTexts { get; init; } = Array.Empty<long>();
+    public IReadOnlyList<ImageItem> UpsertImages { get; init; } = Array.Empty<ImageItem>();
+    public IReadOnlyList<long> DeleteImages { get; init; } = Array.Empty<long>();
     public PageLayout? Layout { get; init; }
     public string? Title { get; init; }
-    public int ChangeCount => UpsertStrokes.Count + DeleteStrokes.Count + UpsertTexts.Count + DeleteTexts.Count + (Layout is null ? 0 : 1) + (Title is null ? 0 : 1);
+    public int ChangeCount => UpsertStrokes.Count + DeleteStrokes.Count + UpsertTexts.Count + DeleteTexts.Count + UpsertImages.Count + DeleteImages.Count + (Layout is null ? 0 : 1) + (Title is null ? 0 : 1);
 }
 
 /// <summary>
 /// SQLite-backed notebook store. Metadata in normalized tables, one row per stroke and per text
 /// container (so saves are incremental), WAL journaling so the reader connection never waits on the writer.
-/// Deleted notebooks/sections/pages are soft-deleted (recycle bin, purged after 60 days, from v1).
+/// Deleted notebooks/sections/pages are soft-deleted: see the recycle bin in <c>NoteStore.RecycleBin.cs</c>.
 /// </summary>
-public sealed class NoteStore : IDisposable
+public sealed partial class NoteStore : IDisposable
 {
-    public const int SchemaVersion = 1;
+    public const int SchemaVersion = 2;
     private readonly SqliteDb _db;
     private string? _lastLayoutJson;
     private PageLayout? _lastLayout;
@@ -94,7 +96,8 @@ public sealed class NoteStore : IDisposable
                     PRIMARY KEY(page_id, text_id, paragraph, tag_id)) WITHOUT ROWID;
                 CREATE INDEX IF NOT EXISTS ix_tag_items_tag ON tag_items(tag_id);
                 """);
-            foreach (var t in TagDefinition.BuiltIn) UpsertTagDefinition(t);
+            if (version < 1) foreach (var t in TagDefinition.BuiltIn) UpsertTagDefinition(t);
+            MigrateToV2();
             _db.Execute($"PRAGMA user_version={SchemaVersion}");
         });
     }
@@ -341,6 +344,23 @@ public sealed class NoteStore : IDisposable
     public void SetPageLevel(long id, int level) =>
         _db.Prepare("UPDATE pages SET level=?2 WHERE id=?1").Bind(1, id).Bind(2, Math.Clamp(level, 0, PageInfo.MaxLevel)).Run();
 
+    /// <summary>
+    /// Makes a page a subpage (+1) or promotes it (-1) together with its own subpages, which stay its subpages. A page can be at
+    /// most one level below the page above it, so the first page of a section is never a subpage.
+    /// </summary>
+    public void ShiftPageLevel(long id, int delta) => _db.InTransaction(() =>
+    {
+        if (GetPageInfo(id) is not { } info) return;
+        var pages = ListPages(info.SectionId);
+        int idx = pages.FindIndex(p => p.Id == id);
+        if (idx < 0) return;
+        int max = idx == 0 ? 0 : Math.Min(PageInfo.MaxLevel, pages[idx - 1].Level + 1);
+        int shift = Math.Clamp(info.Level + delta, 0, max) - info.Level;
+        if (shift == 0) return;
+        SetPageLevel(id, info.Level + shift);
+        for (int i = idx + 1; i < pages.Count && pages[i].Level > info.Level; i++) SetPageLevel(pages[i].Id, pages[i].Level + shift);
+    });
+
     public void MovePage(long id, long sectionId, double sort) =>
         _db.Prepare("UPDATE pages SET section_id=?2, sort=?3, modified=?4 WHERE id=?1").Bind(1, id).Bind(2, sectionId).Bind(3, sort).Bind(4, Now()).Run();
 
@@ -382,8 +402,21 @@ public sealed class NoteStore : IDisposable
     public void SetFavorite(long id, bool favorite) =>
         _db.Prepare("UPDATE pages SET favorite=?2 WHERE id=?1").Bind(1, id).Bind(2, favorite).Run();
 
-    public void DeletePage(long id) =>
+    /// <summary>
+    /// Moves one page to the recycle bin. Its subpages stay and move up one level; left at their level they would turn into
+    /// subpages of whichever page comes before.
+    /// </summary>
+    public void DeletePage(long id) => _db.InTransaction(() =>
+    {
+        if (GetPageInfo(id) is { } info)
+        {
+            var pages = ListPages(info.SectionId);
+            int idx = pages.FindIndex(p => p.Id == id);
+            for (int i = idx + 1; idx >= 0 && i < pages.Count && pages[i].Level > info.Level; i++)
+                SetPageLevel(pages[i].Id, pages[i].Level - 1);
+        }
         _db.Prepare("UPDATE pages SET deleted=?2 WHERE id=?1").Bind(1, id).Bind(2, Now()).Run();
+    });
 
     public void RestorePage(long id) =>
         _db.Prepare("UPDATE pages SET deleted=NULL WHERE id=?1").Bind(1, id).Run();
@@ -498,26 +531,26 @@ public sealed class NoteStore : IDisposable
         var info = GetPageInfo(pageId);
         if (info is null) return null;
         var strokes = new List<Stroke>(256);
-        var st = _db.Prepare("SELECT id, z, data FROM strokes WHERE page_id=?1");
+        var st = _db.Prepare("SELECT id, z, data, layer FROM strokes WHERE page_id=?1");
         st.Bind(1, pageId);
         while (st.Step())
         {
             // Skip a damaged row rather than losing the page. Decode rejects damaged data as FormatException; anything else it
             // might throw on unexpected bytes is treated the same way. The row stays in the database untouched.
-            try { strokes.Add(InkCodec.Decode(st.GetInt64(0), st.GetInt64(1), st.GetBlob(2))); }
+            try { strokes.Add(InkCodec.Decode(st.GetInt64(0), st.GetInt64(1), st.GetBlob(2), st.GetInt32(3))); }
             catch (Exception e) when (e is FormatException or OverflowException or ArgumentException or IndexOutOfRangeException) { }
         }
         st.Reset();
         var texts = new List<TextContainer>();
-        var tt = _db.Prepare("SELECT id, z, data FROM texts WHERE page_id=?1");
+        var tt = _db.Prepare("SELECT id, z, data, layer FROM texts WHERE page_id=?1");
         tt.Bind(1, pageId);
         while (tt.Step())
         {
-            try { texts.Add(TextCodec.Decode(tt.GetInt64(0), tt.GetInt64(1), tt.GetBlob(2))); }
+            try { texts.Add(TextCodec.Decode(tt.GetInt64(0), tt.GetInt64(1), tt.GetBlob(2), tt.GetInt32(3))); }
             catch (Exception e) when (e is FormatException or OverflowException or ArgumentException or IndexOutOfRangeException) { }
         }
         tt.Reset();
-        return Page.Load(info.Id, info.SectionId, info.Title, info.Layout, strokes, texts);
+        return Page.Load(info.Id, info.SectionId, info.Title, info.Layout, strokes, texts, LoadImages(pageId));
     }
 
     /// <summary>Writes one page's changes atomically.</summary>
@@ -528,13 +561,13 @@ public sealed class NoteStore : IDisposable
         {
             if (c.UpsertStrokes.Count > 0)
             {
-                var up = _db.Prepare("INSERT OR REPLACE INTO strokes(page_id, id, z, data) VALUES(?1,?2,?3,?4)");
+                var up = _db.Prepare("INSERT OR REPLACE INTO strokes(page_id, id, z, data, layer) VALUES(?1,?2,?3,?4,?5)");
                 up.Bind(1, c.PageId);
                 try
                 {
                     foreach (var s in c.UpsertStrokes)
                     {
-                        up.Bind(2, s.Id).Bind(3, s.Z).Bind(4, InkCodec.EncodeToSpan(s));
+                        up.Bind(2, s.Id).Bind(3, s.Z).Bind(4, InkCodec.EncodeToSpan(s)).Bind(5, s.Layer);
                         up.RunKeepBindings();
                     }
                 }
@@ -552,7 +585,7 @@ public sealed class NoteStore : IDisposable
             }
             if (c.UpsertTexts.Count > 0 || c.DeleteTexts.Count > 0)
             {
-                var upT = _db.Prepare("INSERT OR REPLACE INTO texts(page_id, id, z, data, plain) VALUES(?1,?2,?3,?4,?5)");
+                var upT = _db.Prepare("INSERT OR REPLACE INTO texts(page_id, id, z, data, plain, layer) VALUES(?1,?2,?3,?4,?5,?6)");
                 var clearTags = _db.Prepare("DELETE FROM tag_items WHERE page_id=?1 AND text_id=?2");
                 var addTag = _db.Prepare("INSERT OR REPLACE INTO tag_items(page_id, text_id, paragraph, tag_id, checked, snippet) VALUES(?1,?2,?3,?4,?5,?6)");
                 upT.Bind(1, c.PageId);
@@ -562,7 +595,7 @@ public sealed class NoteStore : IDisposable
                 {
                     foreach (var t in c.UpsertTexts)
                     {
-                        upT.Bind(2, t.Id).Bind(3, t.Z).Bind(4, TextCodec.EncodeToSpan(t)).Bind(5, t.Text.PlainText);
+                        upT.Bind(2, t.Id).Bind(3, t.Z).Bind(4, TextCodec.EncodeToSpan(t)).Bind(5, t.Text.PlainText).Bind(6, t.Layer);
                         upT.RunKeepBindings();
                         clearTags.Bind(2, t.Id); clearTags.RunKeepBindings();
                         addTag.Bind(2, t.Id);
@@ -586,6 +619,7 @@ public sealed class NoteStore : IDisposable
                 }
                 finally { upT.Reset(); clearTags.Reset(); addTag.Reset(); }
             }
+            SaveImages(c);
             if (c.Layout is not null)
                 _db.Prepare("UPDATE pages SET layout=?2 WHERE id=?1").Bind(1, c.PageId).Bind(2, NibJson.Serialize(c.Layout)).Run();
             if (c.Title is not null)

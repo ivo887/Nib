@@ -19,11 +19,12 @@ public sealed class AutosaveTracker : IPageObserver
 {
     private readonly Dictionary<long, Stroke?> _strokes = new();   // null = deleted
     private readonly Dictionary<long, TextContainer?> _texts = new();
+    private readonly Dictionary<long, ImageItem?> _images = new();
     private PageLayout? _layout;
     private string? _title;
 
     public long PageId { get; }
-    public bool HasChanges => _strokes.Count > 0 || _texts.Count > 0 || _layout is not null || _title is not null;
+    public bool HasChanges => _strokes.Count > 0 || _texts.Count > 0 || _images.Count > 0 || _layout is not null || _title is not null;
     /// <summary>Raised on the ink thread after each change (the app debounces the flush).</summary>
     public event Action<AutosaveTracker>? Changed;
 
@@ -42,6 +43,13 @@ public sealed class AutosaveTracker : IPageObserver
     {
         if (newText is not null) _texts[newText.Id] = newText;
         else if (oldText is not null) _texts[oldText.Id] = null;
+        Changed?.Invoke(this);
+    }
+
+    public void OnImageChanged(Page page, ImageItem? oldImage, ImageItem? newImage)
+    {
+        if (newImage is not null) _images[newImage.Id] = newImage;
+        else if (oldImage is not null) _images[oldImage.Id] = null;
         Changed?.Invoke(this);
     }
 
@@ -72,6 +80,12 @@ public sealed class AutosaveTracker : IPageObserver
         {
             if (t is null) delT.Add(id); else upT.Add(t);
         }
+        var upI = new List<ImageItem>();
+        var delI = new List<long>();
+        foreach (var (id, i) in _images)
+        {
+            if (i is null) delI.Add(id); else upI.Add(i);
+        }
         var set = new PageChangeSet
         {
             PageId = PageId,
@@ -79,11 +93,14 @@ public sealed class AutosaveTracker : IPageObserver
             DeleteStrokes = del,
             UpsertTexts = upT,
             DeleteTexts = delT,
+            UpsertImages = upI,
+            DeleteImages = delI,
             Layout = _layout,
             Title = _title,
         };
         _strokes.Clear();
         _texts.Clear();
+        _images.Clear();
         _layout = null;
         _title = null;
         return set;
@@ -167,6 +184,9 @@ public sealed class StorageService : IDisposable
     /// <summary>A change set that can never be written was dropped. Raised on the storage writer thread.</summary>
     public event Action<Exception>? ChangesDiscarded;
 
+    /// <summary>A change set reached the disk. Raised on the storage writer thread.</summary>
+    public event Action<PageChangeSet>? Saved;
+
     /// <summary>Change sets not on disk yet because saving is failing (read from any thread; may lag by one save).</summary>
     public int UnsavedCount => Volatile.Read(ref _unsaved);
 
@@ -209,6 +229,7 @@ public sealed class StorageService : IDisposable
             var sw = Stopwatch.StartNew();
             store.Save(c);
             NibEventSource.Log.Autosave(c.ChangeCount, sw.Elapsed.TotalMilliseconds);
+            Raise(() => Saved?.Invoke(c));
         });
         Volatile.Write(ref _unsaved, _saves.Count);
         if (error is null)

@@ -145,7 +145,8 @@ internal static class UiAnimator
         }
         try
         {
-            var v = ElementCompositionPreview.GetElementVisual(el);
+            // Without Translation enabled, stopping it throws and the rest of this would be skipped.
+            var v = PrepareVisual(el);
             v.StopAnimation("Opacity");
             v.StopAnimation("Translation");
             v.StopAnimation("Scale");
@@ -166,7 +167,8 @@ internal static class UiAnimator
         st.TargetOpacity = 0f;
         try
         {
-            var v = ElementCompositionPreview.GetElementVisual(el);
+            // Without Translation enabled, stopping it throws and the rest of this would be skipped.
+            var v = PrepareVisual(el);
             v.StopAnimation("Opacity");
             v.StopAnimation("Translation");
             v.StopAnimation("Scale");
@@ -832,7 +834,8 @@ internal static class UiAnimator
     }
 
     /// <summary>Glides an element released from a manual drag or edge snap back to rest along GPU Translation with spring physics.</summary>
-    public static void SpringBack(UIElement el, float fromX, float fromY)
+    /// <param name="velocity">Speed at release, in DIPs per second: the glide goes on from it, and only then it may overshoot a little.</param>
+    public static void SpringBack(UIElement el, float fromX, float fromY, Vector2 velocity = default, int periodMs = 42, float damping = 0.82f)
     {
         if (!OverlaysEnabled || ReducedMotion || (MathF.Abs(fromX) < 0.5f && MathF.Abs(fromY) < 0.5f))
         {
@@ -849,8 +852,9 @@ internal static class UiAnimator
             var spring = c.CreateSpringVector3Animation();
             spring.Target = "Translation";
             spring.FinalValue = Vector3.Zero;
-            spring.DampingRatio = 0.82f;
-            spring.Period = TimeSpan.FromMilliseconds(42);
+            spring.DampingRatio = damping;
+            spring.Period = TimeSpan.FromMilliseconds(periodMs);
+            spring.InitialVelocity = new Vector3(velocity, 0f);
             v.StartAnimation("Translation", spring);
         }
         catch (Exception) { SetTranslation(el, 0f, 0f); }

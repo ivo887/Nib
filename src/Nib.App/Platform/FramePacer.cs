@@ -43,19 +43,32 @@ internal sealed class FramePacer : IDisposable
     private Thread? _thread;
     private IntPtr _timer;
     private Source _source = Source.CompositorClock;
-    private volatile bool _wanted, _disposed;
+    private Source _timerSource = Source.Timer;
+    private volatile bool _wanted, _disposed, _useTimer;
     private double _refreshHz = 60;
+    private long _anchorTicks;
+    private long _nextDeadlineTicks;
     private long _lastTick;
     private int _fastReturns;
+    private int _fastTimerReturns;
 
-    /// <param name="onFrame">Called on the pacer thread once per display frame while frames are requested; it should post to the render thread.</param>
+    /// <param name="onFrame">Called on the pacer thread once per frame while frames are requested; it should post to the render thread.</param>
     public FramePacer(Action onFrame) => _onFrame = onFrame;
 
     /// <summary>Asks for one call of the frame callback at the next display frame. Call again from each paced frame to keep animating.</summary>
-    public void Request(double refreshHz)
+    public void Request(double refreshHz) => Request(refreshHz, useTimer: false, anchorTicks: 0);
+
+    /// <summary>
+    /// Asks for one call of the frame callback at the next frame slot. When <paramref name="useTimer"/> is true,
+    /// bypasses the 1× compositor clock and phase-locks a high-resolution waitable timer to <paramref name="targetHz"/>
+    /// (e.g. 75% battery saver, or 150%/200% low latency). Sleeps on an event when idle (0% CPU).
+    /// </summary>
+    public void Request(double targetHz, bool useTimer, long anchorTicks = 0)
     {
         if (_disposed) return;
-        if (refreshHz > 0) Volatile.Write(ref _refreshHz, refreshHz);
+        if (targetHz > 0) Volatile.Write(ref _refreshHz, targetHz);
+        _useTimer = useTimer;
+        if (anchorTicks > 0) Volatile.Write(ref _anchorTicks, anchorTicks);
         _wanted = true;
         if (_thread is null)
         {
@@ -77,6 +90,7 @@ internal sealed class FramePacer : IDisposable
         while (!_disposed)
         {
             _wake.WaitOne();
+            _nextDeadlineTicks = 0; // fresh phase when waking from idle
             while (_wanted && !_disposed)
             {
                 _wanted = false;
@@ -91,14 +105,24 @@ internal sealed class FramePacer : IDisposable
 
     private void WaitForFrame()
     {
-        double period = 1000.0 / Math.Clamp(Volatile.Read(ref _refreshHz), 24, 500);
+        double targetHz = Math.Clamp(Volatile.Read(ref _refreshHz), 24, 1000);
+        double period = 1000.0 / targetHz;
+        if (_useTimer)
+        {
+            WaitTimerPaced(period);
+            return;
+        }
+        _nextDeadlineTicks = 0;
         if (_source == Source.CompositorClock)
         {
             try
             {
                 // Times out just past one period when the compositor is idle so paced input never stalls across two VBlanks.
-                if (DCompositionWaitForCompositorClock(0, IntPtr.Zero, (uint)Math.Max(2, Math.Ceiling(period * 1.15))) == WAIT_FAILED)
+                uint waitResult = DCompositionWaitForCompositorClock(0, IntPtr.Zero, (uint)Math.Max(2, Math.Ceiling(period * 1.15)));
+                if (waitResult == WAIT_FAILED)
                     _source = Source.Timer;
+                else if (waitResult == WAIT_OBJECT_0 && period >= 4.0)
+                    WaitTimer(period * 0.35); // submit mid-refresh instead of on DWM's latch edge (avoids N -> N+2, N+2 beat frequency with Present(0))
             }
             catch (EntryPointNotFoundException) { _source = Source.Timer; } // Windows 10: no compositor clock API
             catch (DllNotFoundException) { _source = Source.Timer; }
@@ -116,6 +140,44 @@ internal sealed class FramePacer : IDisposable
         {
             _source++;
             _fastReturns = 0;
+        }
+    }
+
+    private void WaitTimerPaced(double periodMs)
+    {
+        long freq = Stopwatch.Frequency;
+        long periodTicks = Math.Max(1, (long)Math.Round(periodMs * freq / 1000.0));
+        long now = Stopwatch.GetTimestamp();
+        long anchor = Interlocked.Exchange(ref _anchorTicks, 0);
+
+        if (_nextDeadlineTicks == 0 || (anchor > 0 && anchor > _nextDeadlineTicks - periodTicks))
+        {
+            _nextDeadlineTicks = (anchor > 0 ? anchor : now) + periodTicks;
+        }
+        else
+        {
+            _nextDeadlineTicks += periodTicks;
+        }
+        if (_nextDeadlineTicks < now)
+        {
+            // Fell behind: resync to a fresh slot instead of firing back-to-back catch-up ticks.
+            _nextDeadlineTicks = now + periodTicks;
+        }
+
+        double remainingMs = (_nextDeadlineTicks - now) * 1000.0 / freq;
+        if (remainingMs >= 0.4)
+        {
+            if (_timerSource == Source.Timer && !WaitTimer(remainingMs)) _timerSource = Source.Sleep;
+            if (_timerSource == Source.Sleep) Thread.Sleep(Math.Max(1, (int)Math.Round(remainingMs)));
+        }
+
+        long after = Stopwatch.GetTimestamp();
+        bool fast = remainingMs >= 1.0 && (after - now) * 1000.0 / freq < 0.35;
+        _fastTimerReturns = fast ? _fastTimerReturns + 1 : 0;
+        if (_fastTimerReturns >= 6 && _timerSource == Source.Timer)
+        {
+            _timerSource = Source.Sleep;
+            _fastTimerReturns = 0;
         }
     }
 

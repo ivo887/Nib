@@ -64,7 +64,70 @@ public static class RegionFill
     /// <param name="window">Search area, page units. An area that reaches its edge counts as open.</param>
     /// <param name="cell">Grid resolution, page units (about one screen pixel works well).</param>
     /// <param name="gap">Gaps narrower than about twice this (page units) still close an area.</param>
-    public static FillResult Compute(IReadOnlyList<Stroke> strokes, Vector2 seed, RectF window, float cell, float gap)
+    public static unsafe FillResult Compute(IReadOnlyList<Stroke> strokes, Vector2 seed, RectF window, float cell, float gap)
+    {
+        if (Native.NibNative.IsAvailable)
+            return ComputeNative(strokes, seed, window, cell, gap);
+        return ComputeManaged(strokes, seed, window, cell, gap);
+    }
+
+    private static unsafe FillResult ComputeNative(IReadOnlyList<Stroke> strokes, Vector2 seed, RectF window, float cell, float gap)
+    {
+        int n = strokes.Count;
+        int totalPts = 0;
+        for (int i = 0; i < n; i++)
+        {
+            var s = strokes[i];
+            if (!s.IsBackground) totalPts += s.PointCount;
+        }
+        var descs = n > 0 ? ArrayPool<Native.NibNative.NativeStrokeDesc>.Shared.Rent(n) : Array.Empty<Native.NibNative.NativeStrokeDesc>();
+        var flatPts = totalPts > 0 ? ArrayPool<InkPoint>.Shared.Rent(totalPts) : Array.Empty<InkPoint>();
+        try
+        {
+            fixed (InkPoint* pFlat = flatPts)
+            fixed (Native.NibNative.NativeStrokeDesc* pDesc = descs)
+            {
+                int off = 0;
+                for (int i = 0; i < n; i++)
+                {
+                    var s = strokes[i];
+                    var pts = s.Points;
+                    if (s.IsBackground || pts.Length == 0)
+                    {
+                        descs[i] = new Native.NibNative.NativeStrokeDesc { Points = null, Count = 0, Width = s.Width, IsBackground = 1 };
+                        continue;
+                    }
+                    pts.CopyTo(flatPts.AsSpan(off, pts.Length));
+                    descs[i] = new Native.NibNative.NativeStrokeDesc
+                    {
+                        Points = pFlat + off,
+                        Count = pts.Length,
+                        Width = s.Width,
+                        IsBackground = 0,
+                    };
+                    off += pts.Length;
+                }
+                var nr = Native.NibNative.nib_region_fill(
+                    n > 0 ? pDesc : null, n,
+                    seed.X, seed.Y,
+                    window.Left, window.Top, window.Right, window.Bottom,
+                    cell, gap);
+                var outcome = (FillOutcome)nr.Outcome;
+                if (outcome != FillOutcome.Filled || nr.PointCount <= 0 || nr.Points == null)
+                    return FillResult.Fail(outcome, nr.CellSize);
+                var outPts = new InkPoint[nr.PointCount];
+                new ReadOnlySpan<InkPoint>(nr.Points, nr.PointCount).CopyTo(outPts);
+                return new FillResult(FillOutcome.Filled, outPts, new RectF(nr.BoundsL, nr.BoundsT, nr.BoundsR, nr.BoundsB), nr.CellSize);
+            }
+        }
+        finally
+        {
+            if (n > 0) ArrayPool<Native.NibNative.NativeStrokeDesc>.Shared.Return(descs);
+            if (totalPts > 0) ArrayPool<InkPoint>.Shared.Return(flatPts);
+        }
+    }
+
+    private static FillResult ComputeManaged(IReadOnlyList<Stroke> strokes, Vector2 seed, RectF window, float cell, float gap)
     {
         if (window.IsEmpty || !float.IsFinite(seed.X) || !float.IsFinite(seed.Y) || !window.Contains(seed.X, seed.Y)
             || !(cell > 0f) || !float.IsFinite(cell))

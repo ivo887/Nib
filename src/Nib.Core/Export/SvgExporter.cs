@@ -23,7 +23,7 @@ public static class SvgExporter
     [ThreadStatic] private static StrokeGeometryBuilder? t_builder;
 
     /// <summary>Writes one sheet (see <see cref="PdfExporter.Paginate"/>) as an SVG document.</summary>
-    public static void WriteSheet(ExportPage page, PdfExporter.Sheet sheet, bool includeBackground, ITextOutliner? text, TextWriter output, string? title = null)
+    public static void WriteSheet(ExportPage page, PdfExporter.Sheet sheet, bool includeBackground, ITextOutliner? text, TextWriter output, string? title = null, IExportImages? images = null)
     {
         float k = PageUnits.PdfPointsPerUnit * sheet.Scale;
         float originX = sheet.Origin.Left - sheet.MarginUnits, originY = sheet.Origin.Top - sheet.MarginUnits;
@@ -45,22 +45,71 @@ public static class SvgExporter
         if (includeBackground) BackgroundPattern.Emit(page.Layout, sheet.Origin, 1f, c);
 
         var builder = t_builder ??= new StrokeGeometryBuilder();
-        foreach (var s in page.Strokes)
-            if (s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(s, c, builder);
-        if (text is not null)
-            foreach (var t in page.Texts)
-                if (t.Bounds.Intersects(sheet.Origin)) text.Outline(t, c.Vector);
-        foreach (var s in page.Strokes)
-            if (!s.IsBackground && s.Bounds.Intersects(sheet.Origin)) DrawStroke(s, c, builder);
+        new PaintOrder().Paint(page.Layout, page.Strokes, page.Texts, page.Images, new Painter(sheet.Origin, c, builder, text, images));
 
         c.Flush();
         output.Write("</g>\n</svg>\n");
     }
 
-    private static void DrawStroke(Stroke s, SvgCanvas c, StrokeGeometryBuilder builder)
+    private sealed class Painter(RectF region, SvgCanvas c, StrokeGeometryBuilder builder, ITextOutliner? text, IExportImages? images) : IPagePainter
+    {
+        public void Stroke(Stroke s)
+        {
+            if (s.Bounds.Intersects(region)) DrawStroke(s, c, builder);
+        }
+
+        public void Text(TextContainer t)
+        {
+            if (!t.Bounds.Intersects(region)) return;
+            if (t.IsNote) c.FillRect(t.NoteRect, t.Paper);
+            text?.Outline(t, c.Vector);
+        }
+
+        public void Image(ImageItem i)
+        {
+            if (i.Bounds.Intersects(region) && images?.Load(i) is { } data) c.Image(i, data);
+        }
+    }
+
+    private static unsafe void DrawStroke(Stroke s, SvgCanvas c, StrokeGeometryBuilder builder)
     {
         c.BeginStroke();
-        builder.Build(s, c);
+        if (!s.IsFill && Native.NibNative.IsAvailable)
+        {
+            var pts = s.Points;
+            if (pts.Length > 0)
+            {
+                var curve = s.Dynamics.Curve;
+                fixed (float* pLut = curve.DangerousGetLut())
+                fixed (InkPoint* pPts = pts)
+                {
+                    var np = new Native.NibNative.NativePenParams
+                    {
+                        Kind = (byte)s.Kind,
+                        Flags = (byte)s.Flags,
+                        PressureEnabled = s.Dynamics.PressureEnabled ? (byte)1 : (byte)0,
+                        Color = s.Color,
+                        Width = s.Width,
+                        MinWidthRatio = s.Dynamics.MinWidthRatio,
+                        TiltSensitivity = s.Dynamics.TiltSensitivity,
+                        SpeedSensitivity = s.Dynamics.SpeedSensitivity,
+                        InputMin = curve.InputMin,
+                        InvSpan = curve.InvSpan,
+                        Lut = pLut,
+                    };
+                    var res = Native.NibNative.nib_build_stroke_svg(&np, pPts, pts.Length);
+                    for (int r = 0; r < res.RunCount; r++)
+                    {
+                        ref readonly var run = ref res.Runs[r];
+                        c.WriteRawStrokeRun(run.FillColor, run.Multiply != 0, new ReadOnlySpan<byte>(res.Bytes + run.ByteStart, (int)run.ByteLen));
+                    }
+                }
+            }
+        }
+        else
+        {
+            builder.Build(s, c);
+        }
         c.EndStroke();
     }
 
@@ -268,6 +317,21 @@ public static class SvgExporter
             FlushIfLarge();
         }
 
+        internal void WriteRawStrokeRun(uint fillColor, bool multiply, ReadOnlySpan<byte> pathAscii)
+        {
+            if (pathAscii.IsEmpty) return;
+            Str("<path d=\"");
+            Ensure(pathAscii.Length);
+            Encoding.ASCII.GetChars(pathAscii, _buf.AsSpan(_len, pathAscii.Length));
+            _len += pathAscii.Length;
+            Str("\" fill=\"");
+            Hex(fillColor);
+            Ch('"');
+            if (multiply) Str(" style=\"mix-blend-mode:darken\"");
+            Str("/>\n");
+            FlushIfLarge();
+        }
+
         public void BeginFigure(float x, float y) { EnsurePathOpen(); Ensure(66); _buf[_len++] = 'M'; Num(x); Ch(' '); Num(y); }
         public void LineTo(float x, float y) { Ensure(66); _buf[_len++] = 'L'; Num(x); Ch(' '); Num(y); }
         public void EndFigure() => Ch('Z');
@@ -307,6 +371,18 @@ public static class SvgExporter
             Str("\" r=\""); Num(radius); Str("\" fill=\""); Hex(color);
             Opacity(color, "fill"); Str("/>\n");
             FlushIfLarge();
+        }
+
+        public void Image(ImageItem i, ExportImage data)
+        {
+            float w = i.Frame.Width / i.Crop.Width, h = i.Frame.Height / i.Crop.Height;
+            Flush();
+            // A nested <svg> shows just the visible part; the group around it turns it.
+            string turn = i.Rotation == 0f ? "" : $" transform=\"rotate({SvgExporter.Num(i.Rotation * 180f / MathF.PI)} {SvgExporter.Num(i.Frame.CenterX)} {SvgExporter.Num(i.Frame.CenterY)})\"";
+            _output.Write($"<g{turn}><svg x=\"{SvgExporter.Num(i.Frame.Left)}\" y=\"{SvgExporter.Num(i.Frame.Top)}\" width=\"{SvgExporter.Num(i.Frame.Width)}\" height=\"{SvgExporter.Num(i.Frame.Height)}\" overflow=\"hidden\">");
+            _output.Write($"<image x=\"{SvgExporter.Num(-i.Crop.Left * w)}\" y=\"{SvgExporter.Num(-i.Crop.Top * h)}\" width=\"{SvgExporter.Num(w)}\" height=\"{SvgExporter.Num(h)}\" preserveAspectRatio=\"none\" href=\"data:image/{(data.Jpeg is null ? "png" : "jpeg")};base64,");
+            _output.Write(Convert.ToBase64String(data.Jpeg ?? data.ToPng()));
+            _output.Write("\"/></svg></g>\n");
         }
 
         // ---- tag glyphs (IShapeCanvas) ----

@@ -45,6 +45,26 @@ public static class InkCodec
         w.UVar((ulong)pts.Length);
         bool tilt = (s.Flags & StrokeFlags.HasTilt) != 0;
         bool twist = (s.Flags & StrokeFlags.HasTwist) != 0;
+        if (Native.NibNative.IsAvailable && pts.Length > 0)
+        {
+            w.EnsureSpace(pts.Length * 70 + 64);
+            unsafe
+            {
+                fixed (InkPoint* pPts = pts)
+                fixed (byte* pOut = w.RawBuffer)
+                {
+                    int written = Native.NibNative.nib_ink_encode_points(
+                        pPts, pts.Length,
+                        tilt ? (byte)1 : (byte)0, twist ? (byte)1 : (byte)0,
+                        pOut + w.RawLength, w.RawBuffer.Length - w.RawLength);
+                    if (written >= 0)
+                    {
+                        w.RawLength += written;
+                        return w.WrittenSpan;
+                    }
+                }
+            }
+        }
         long px = 0, py = 0, pp = 0, ptx = 0, pty = 0, ptw = 0, pt = 0;
         w.EnsureSpace(Math.Min(pts.Length * 16 + 64, 1_000_000));
         byte[] buf = w.RawBuffer;
@@ -110,7 +130,7 @@ public static class InkCodec
         Unsafe.Add(ref buf, pos++) = (byte)v;
     }
 
-    public static Stroke Decode(long id, long z, ReadOnlySpan<byte> data)
+    public static Stroke Decode(long id, long z, ReadOnlySpan<byte> data, int layer = 0)
     {
         var r = new VarintReader(data);
         byte version = r.Byte();
@@ -127,6 +147,24 @@ public static class InkCodec
         bool tilt = (flags & StrokeFlags.HasTilt) != 0;
         bool twist = (flags & StrokeFlags.HasTwist) != 0;
         var pts = new InkPoint[n];
+        if (Native.NibNative.IsAvailable)
+        {
+            unsafe
+            {
+                fixed (byte* pData = data)
+                fixed (InkPoint* pPts = pts)
+                {
+                    float minX, minY, maxX, maxY;
+                    int endPos = Native.NibNative.nib_ink_decode_points(
+                        pData, data.Length, r.PositionRw, n,
+                        tilt ? (byte)1 : (byte)0, twist ? (byte)1 : (byte)0,
+                        pPts, &minX, &minY, &maxX, &maxY);
+                    if (endPos < 0) throw new FormatException("Unexpected end of ink data.");
+                    float extN = NibModel.MaxExtent(kind, width);
+                    return new Stroke(id, z, kind, color, width, dyn, flags, pts, new RectF(minX - extN, minY - extN, maxX + extN, maxY + extN)) { Layer = layer };
+                }
+            }
+        }
         long px = 0, py = 0, pp = 0, ptx = 0, pty = 0, ptw = 0, pt = 0;
         long minPx = long.MaxValue, maxPx = long.MinValue, minPy = long.MaxValue, maxPy = long.MinValue;
 
@@ -176,7 +214,7 @@ public static class InkCodec
         }
         float ext = NibModel.MaxExtent(kind, width);
         var bounds = new RectF(minPx * InvPosScale - ext, minPy * InvPosScale - ext, maxPx * InvPosScale + ext, maxPy * InvPosScale + ext);
-        return new Stroke(id, z, kind, color, width, dyn, flags, pts, bounds);
+        return new Stroke(id, z, kind, color, width, dyn, flags, pts, bounds) { Layer = layer };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]
@@ -330,10 +368,13 @@ public static class InkCodec
     }
 }
 
-/// <summary>Binary format for text containers (position, size, rich text, tags).</summary>
+/// <summary>
+/// Binary format for text containers (position, size, rich text, tags). Version 2 adds note paper and links; text without
+/// either is still written as version 1, so an older Nib keeps reading it.
+/// </summary>
 public static class TextCodec
 {
-    public const byte Version = 1;
+    public const byte Version = 2;
 
     [ThreadStatic] private static VarintWriter? t_writer;
 
@@ -344,7 +385,9 @@ public static class TextCodec
     {
         var w = t_writer ??= new VarintWriter(1024);
         w.Reset();
-        w.Byte(Version);
+        bool v2 = c.IsNote || HasLinks(c.Text);
+        w.Byte(v2 ? Version : (byte)1);
+        if (v2) { w.UInt32(c.Paper); w.Single(c.MinHeight); }
         w.Single(c.X); w.Single(c.Y); w.Single(c.Width); w.Single(c.MeasuredHeight);
         var paras = c.Text.Paragraphs;
         w.UVar((ulong)paras.Length);
@@ -364,16 +407,33 @@ public static class TextCodec
                 w.UInt32(run.Style.Color);
                 w.UInt32(run.Style.Highlight);
                 w.String(run.Style.Font);
+                if (v2) w.String(run.Style.Link);
             }
         }
         return w.WrittenSpan;
     }
 
-    public static TextContainer Decode(long id, long z, ReadOnlySpan<byte> data)
+    private static bool HasLinks(RichText text)
+    {
+        foreach (var p in text.Paragraphs)
+            foreach (var r in p.Runs)
+                if (r.Style.Link is not null) return true;
+        return false;
+    }
+
+    public static TextContainer Decode(long id, long z, ReadOnlySpan<byte> data, int layer = 0)
     {
         var r = new VarintReader(data);
         byte v = r.Byte();
-        if (v != Version) throw new FormatException($"Unsupported text format version {v}.");
+        if (v is not (1 or 2)) throw new FormatException($"Unsupported text format version {v}.");
+        uint paper = 0;
+        float minHeight = 0;
+        if (v == 2)
+        {
+            paper = r.UInt32();
+            minHeight = r.Single();
+            if (!float.IsFinite(minHeight) || minHeight < 0) minHeight = 0;
+        }
         float x = r.Single(), y = r.Single(), width = r.Single(), measured = r.Single();
         // Damaged numbers here would break layout and the spatial index for the whole page.
         if (!float.IsFinite(x) || !float.IsFinite(y) || !float.IsFinite(width) || width < 0) throw new FormatException("Invalid text box geometry.");
@@ -415,7 +475,8 @@ public static class TextCodec
                         if (!float.IsFinite(size) || size <= 0 || size > 1000) size = TextStyle.Default.SizePt;
                         uint color = r.UInt32(), highlight = r.UInt32();
                         string font = r.FontString();
-                        runs.Add(new TextRun(text, new TextStyle(flags, size, color, highlight, font.Length == 0 ? null : font)));
+                        string link = v == 2 ? r.String() : "";
+                        runs.Add(new TextRun(text, new TextStyle(flags, size, color, highlight, font.Length == 0 ? null : font) { Link = link.Length == 0 ? null : link }));
                     }
                     runsArr = runs.MoveToImmutable();
                 }
@@ -423,6 +484,6 @@ public static class TextCodec
             }
             parasArr = paras.MoveToImmutable();
         }
-        return new TextContainer(id, z, x, y, width, new RichText { Paragraphs = parasArr }, measured);
+        return new TextContainer(id, z, x, y, width, new RichText { Paragraphs = parasArr }, measured) { Paper = paper, MinHeight = minHeight, Layer = layer };
     }
 }

@@ -25,7 +25,28 @@ internal static unsafe class GraphicsDevice
     [DllImport("d3d11.dll", ExactSpelling = true)]
     private static extern int CreateDirect3D11DeviceFromDXGIDevice(IntPtr dxgiDevice, out IntPtr graphicsDevice);
 
+    private static System.Threading.Tasks.Task<(CanvasDevice Device, string Description)>? s_early;
+
+    /// <summary>Starts creating the first device on a worker thread while the window is still being built.</summary>
+    public static System.Threading.Tasks.Task<(CanvasDevice Device, string Description)> CreateEarly() =>
+        s_early ??= System.Threading.Tasks.Task.Run(() => (CreateNow(out var description), description));
+
+    /// <summary>The device started by <see cref="CreateEarly"/> the first time, a new one after that.</summary>
     public static CanvasDevice Create(out string description)
+    {
+        if (System.Threading.Interlocked.Exchange(ref s_early, null) is { } early)
+        {
+            try
+            {
+                (var device, description) = early.GetAwaiter().GetResult();
+                return device;
+            }
+            catch (Exception) { /* try again here */ }
+        }
+        return CreateNow(out description);
+    }
+
+    private static CanvasDevice CreateNow(out string description)
     {
         IntPtr device = IntPtr.Zero, context = IntPtr.Zero, dxgi = IntPtr.Zero, inspectable = IntPtr.Zero;
         try
@@ -76,6 +97,7 @@ internal static unsafe class GraphicsDevice
 /// </summary>
 internal static class ThreadTuning
 {
+    private const int THREAD_PRIORITY_NORMAL = 0;
     private const int THREAD_PRIORITY_ABOVE_NORMAL = 1;
     private const int ThreadPowerThrottling = 3;
     private const uint THREAD_POWER_THROTTLING_CURRENT_VERSION = 1;
@@ -101,13 +123,27 @@ internal static class ThreadTuning
         {
             var t = GetCurrentThread();
             SetThreadDescription(t, name);
-            // Above normal only: MMCSS "Games" + HIGHEST put this thread at 17, above the HID/driver host threads.
-            SetThreadPriority(t, THREAD_PRIORITY_ABOVE_NORMAL);
+            SetPowerSaving(false);
+        }
+        catch (Exception)
+        {
+            // Hints only.
+        }
+    }
+
+    /// <summary>Toggles EcoQoS power throttling and thread priority for Battery Saver mode on the current (ink) thread.</summary>
+    public static void SetPowerSaving(bool enabled)
+    {
+        try
+        {
+            var t = GetCurrentThread();
+            // Above normal when active: MMCSS "Games" + HIGHEST put this thread at 17, above the HID/driver host threads.
+            SetThreadPriority(t, enabled ? THREAD_PRIORITY_NORMAL : THREAD_PRIORITY_ABOVE_NORMAL);
             var state = new THREAD_POWER_THROTTLING_STATE
             {
                 Version = THREAD_POWER_THROTTLING_CURRENT_VERSION,
                 ControlMask = THREAD_POWER_THROTTLING_EXECUTION_SPEED,
-                StateMask = 0, // never throttle execution speed
+                StateMask = enabled ? THREAD_POWER_THROTTLING_EXECUTION_SPEED : 0u,
             };
             SetThreadInformation(t, ThreadPowerThrottling, ref state, Marshal.SizeOf<THREAD_POWER_THROTTLING_STATE>());
         }

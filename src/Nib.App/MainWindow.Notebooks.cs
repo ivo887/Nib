@@ -6,6 +6,7 @@ using System.Threading.Tasks;
 using Microsoft.UI.Xaml;
 using Microsoft.UI.Xaml.Controls;
 using Microsoft.UI.Xaml.Input;
+using Nib.App.Services;
 using Nib.App.Shell;
 using Nib.Core.Model;
 
@@ -47,6 +48,7 @@ public sealed partial class MainWindow
             _settings.SaveSoon();
             ApplyResponsiveLayout();
         };
+        NavigatorControl.RecycleBinRequested += () => Run(RecycleBinAsync());
         NavigatorControl.CloseRequested += () => CloseOverlayNavigator(saveState: true);
         NavigatorControl.CollapseStateChanged += (nbs, secs) =>
         {
@@ -153,7 +155,9 @@ public sealed partial class MainWindow
             return (pageId, section, tree);
         });
 
+        StartupClock.Mark("TreeRead");
         ApplyTreeData(start.tree.Notebooks, start.tree.Sections, start.tree.Pages, start.section.NotebookId, start.section.Id, start.pageId);
+        StartupClock.Mark("TreeShown");
         OpenPage(start.pageId);
     }
 
@@ -230,11 +234,15 @@ public sealed partial class MainWindow
 
     private void OpenPage(long pageId)
     {
-        if ((_titleFocused || (_titleTimer?.IsRunning ?? false)) && _pageId != 0 && _pageId != pageId)
-            CommitTitle();
-        _editor?.Commit();
-        _pageId = pageId;
         var pageInfo = _pages.FirstOrDefault(p => p.Id == pageId);
+        if (_titlePageId != pageId)
+        {
+            CommitTitle();
+            // Show the new page's title now, not when its ink has loaded: typing can start before that.
+            ShowTitle(pageId, pageInfo?.Title ?? "");
+        }
+        CommitText();
+        _pageId = pageId;
         if (pageInfo is not null)
         {
             var sec = _sections.FirstOrDefault(s => s.Id == pageInfo.SectionId);
@@ -246,7 +254,7 @@ public sealed partial class MainWindow
                 UpdateNavText();
             }
         }
-        _engine?.ShowPage(pageId);
+        ShowInMain(pageId);
         NavigatorControl.SetActive(_notebook?.Id ?? 0, _section?.Id ?? 0, pageId);
         Settings.LastPageId = pageId;
         _settings.SaveSoon();
@@ -263,7 +271,7 @@ public sealed partial class MainWindow
                 int off = NeighborOffsets[i];
                 if (Math.Abs(off) > radius) continue;
                 int k = idx + off;
-                if (k >= 0 && k < secPages.Count) near.Add(secPages[k].Id);
+                if (k >= 0 && k < secPages.Count && !(SideOpen && secPages[k].Id == _side!.PageId)) near.Add(secPages[k].Id);
             }
             if (near.Count > 0) _engine?.Preload(near);
         }
@@ -351,21 +359,16 @@ public sealed partial class MainWindow
     {
         var storage = _storage!;
         long id = item.Id;
+        // The menu was opened with the row's data; the page may have been renamed or moved since the row was built.
+        item = _pages.FirstOrDefault(p => p.Id == id) ?? item;
         switch (cmd)
         {
             case "rename":
             {
                 var name = await PromptAsync("Rename page", "Title", item.Title);
                 if (name is null) return;
-                await storage.Write(s => s.RenamePage(id, name));
-                if (id == _pageId)
-                {
-                    _suppressTitle = true; TitleBox.Text = name; _suppressTitle = false;
-                    _engine?.SetTitle(name);
-                    _pageTitle = name;
-                    _toolbar.NavLabel = string.IsNullOrWhiteSpace(name) ? "Untitled page" : name;
-                    Title = string.IsNullOrWhiteSpace(name) ? "Nib" : $"{name} – Nib";
-                }
+                StoreTitle(id, name);
+                if (id == _titlePageId) ShowTitle(id, name);
                 await ReloadTreeAsync(focusPageId: _pageId);
                 return;
             }
@@ -380,11 +383,14 @@ public sealed partial class MainWindow
                 TitleBox.Focus(FocusState.Programmatic);
                 return;
             }
+            case "open-side": OpenSide(id); return;
+            case "copy-link": CopyPageLink(id); return;
+            case "template": await SaveAsTemplateAsync(item); return;
             case "demote":
-                await storage.Write(s => s.SetPageLevel(id, item.Level + 1));
+                await storage.Write(s => s.ShiftPageLevel(id, +1));
                 break;
             case "promote":
-                await storage.Write(s => s.SetPageLevel(id, item.Level - 1));
+                await storage.Write(s => s.ShiftPageLevel(id, -1));
                 break;
             case "favorite":
                 await storage.Write(s => s.SetFavorite(id, !item.Favorite));
@@ -420,9 +426,10 @@ public sealed partial class MainWindow
             }
             case "delete":
             {
-                if (!await ConfirmAsync("Delete page?", $"\"{item.DisplayTitle}\" moves to the recycle bin.")) return;
+                long openBefore = _pageId;
+                await StorePagesAsync(); // what was just written comes back with it
                 await storage.Write(s => s.DeletePage(id));
-                _engine?.ForgetPage(id, deleted: true);
+                ForgetDeleted(id);
                 if (id == _pageId) _pageId = 0;
                 await ReloadTreeAsync();
                 if (_pageId == 0)
@@ -431,6 +438,7 @@ public sealed partial class MainWindow
                     if (fallback is not null) OpenPage(fallback.Id);
                     else await NewPageAsync(0);
                 }
+                OfferToBringBack(item.DisplayTitle, DeletedKind.Page, id, openBefore == id ? id : 0);
                 return;
             }
         }
@@ -497,17 +505,19 @@ public sealed partial class MainWindow
             case "export":
             {
                 if (_export is null || _engine is null) return;
+                await StorePagesAsync();
                 await RunExportAsync(() => _export.ExportSection(_engine, item));
                 return;
             }
             case "delete":
             {
-                if (!await ConfirmAsync("Delete section?", $"\"{item.Name}\" and its pages move to the recycle bin.")) return;
                 bool deletingCurrent = _section?.Id == id;
+                long openBefore = deletingCurrent ? _pageId : 0;
+                await StorePagesAsync();
                 var sectionPageIds = _pages.Where(p => p.SectionId == id).Select(p => p.Id).ToList();
                 await storage.Write(s => s.DeleteSection(id));
-                foreach (long pid in sectionPageIds) _engine?.ForgetPage(pid, deleted: true);
-                await ReloadTreeAsync(focusNotebookId: item.NotebookId, focusSectionId: deletingCurrent ? 0 : _section?.Id, focusPageId: deletingCurrent ? 0 : _pageId);
+                foreach (long pid in sectionPageIds) ForgetDeleted(pid);
+                await ReloadTreeAsync(focusNotebookId: deletingCurrent ? item.NotebookId : _notebook?.Id, focusSectionId: deletingCurrent ? 0 : _section?.Id, focusPageId: deletingCurrent ? 0 : _pageId);
                 if (deletingCurrent)
                 {
                     var nextSec = _sections.FirstOrDefault(s => s.NotebookId == item.NotebookId) ?? _sections.FirstOrDefault();
@@ -524,10 +534,23 @@ public sealed partial class MainWindow
                         OpenPage(firstPage.Id);
                     }
                 }
+                OfferToBringBack(item.Name, DeletedKind.Section, id, openBefore);
                 return;
             }
         }
         await ReloadTreeAsync();
+    }
+
+    /// <summary>Says that something went to the recycle bin, with a way to bring it back at once.</summary>
+    private void OfferToBringBack(string name, DeletedKind kind, long id, long reopen)
+    {
+        if (name.Length > 32) name = name[..32].TrimEnd() + "…";
+        ShowToast($"Moved \"{name}\" to the recycle bin", 8000, "Undo", () => Run(async () =>
+        {
+            await _storage!.Write(s => s.RestoreDeleted(kind, id));
+            await ReloadTreeAsync();
+            if (reopen != 0) await NavigateToPageAsync(reopen);
+        }));
     }
 
     private async Task ReorderSectionsAsync(IReadOnlyList<long> idsInOrder)
@@ -587,18 +610,20 @@ public sealed partial class MainWindow
             case "export":
             {
                 if (_export is null || _engine is null) return;
+                await StorePagesAsync();
                 await RunExportAsync(() => _export.ExportNotebook(_engine, nb));
                 return;
             }
             case "delete":
             {
                 if (_notebooks.Count <= 1) { ShowToast("Keep at least one notebook"); return; }
-                if (!await ConfirmAsync("Delete notebook?", $"\"{nb.Name}\" and everything in it moves to the recycle bin.")) return;
                 bool wasOpen = _notebook?.Id == id;
+                long openBefore = wasOpen ? _pageId : 0;
+                await StorePagesAsync();
                 var nbSecIds = _sections.Where(s => s.NotebookId == id).Select(s => s.Id).ToHashSet();
                 var nbPageIds = _pages.Where(p => nbSecIds.Contains(p.SectionId)).Select(p => p.Id).ToList();
                 await storage.Write(s => s.DeleteNotebook(id));
-                foreach (long pid in nbPageIds) _engine?.ForgetPage(pid, deleted: true);
+                foreach (long pid in nbPageIds) ForgetDeleted(pid);
                 await ReloadTreeAsync(focusNotebookId: wasOpen ? 0 : _notebook?.Id, focusSectionId: wasOpen ? 0 : _section?.Id, focusPageId: wasOpen ? 0 : _pageId);
                 if (wasOpen)
                 {
@@ -615,6 +640,7 @@ public sealed partial class MainWindow
                         OpenPage(firstPage.Id);
                     }
                 }
+                OfferToBringBack(nb.Name, DeletedKind.Notebook, id, openBefore);
                 return;
             }
         }
@@ -662,12 +688,5 @@ public sealed partial class MainWindow
         var r = await ShowDialogAsync(dialog);
         string text = box.Text.Trim();
         return r == ContentDialogResult.Primary && text.Length > 0 ? text : null;
-    }
-
-    private async Task<bool> ConfirmAsync(string title, string message)
-    {
-        var dialog = new ContentDialog { Title = title, Content = message, PrimaryButtonText = "Delete", CloseButtonText = "Cancel", XamlRoot = Root.XamlRoot, RequestedTheme = Root.ActualTheme, DefaultButton = ContentDialogButton.Close };
-        DesignTokens.ApplyDynamicAccentResources(dialog, Root.ActualTheme == ElementTheme.Dark);
-        return await ShowDialogAsync(dialog) == ContentDialogResult.Primary;
     }
 }

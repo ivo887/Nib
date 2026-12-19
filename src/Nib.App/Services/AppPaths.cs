@@ -69,7 +69,17 @@ internal static class StartupClock
 
     public static double SinceProcessStartMs => (DateTime.Now - ProcessStart).TotalMilliseconds;
 
-    public static void Mark(string name) => NibEventSource.Log.StartupMilestone(name, SinceProcessStartMs);
+    private static readonly System.Collections.Concurrent.ConcurrentQueue<(string Name, double Ms)> s_marks = new();
+
+    public static void Mark(string name)
+    {
+        double ms = SinceProcessStartMs;
+        s_marks.Enqueue((name, ms));
+        NibEventSource.Log.StartupMilestone(name, ms);
+    }
+
+    /// <summary>Every milestone so far, one per line, for the performance runner.</summary>
+    public static string Report() => string.Join("\n", System.Linq.Enumerable.Select(s_marks, m => m.Name + "\t" + m.Ms.ToString("0.0", System.Globalization.CultureInfo.InvariantCulture)));
 }
 
 internal static class CrashLog

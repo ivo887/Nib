@@ -15,7 +15,7 @@ using Nib.PerfRunner;
 // target. Exit code 0 = all targets met, 1 = a target was missed, 2 = the run could not complete.
 
 string? app = null, targets = null, outDir = "perf-results", label = Environment.MachineName;
-bool tools = false; string? only = null;
+bool tools = false, drawing = false; int closing = 0; string? notes = null; bool frames = false; int rounds = 1; bool maximize = false; string? only = null; int startup = 0; var theme = Nib.Core.Model.ThemeMode.System; var lowLatency = Nib.Core.Model.LowLatencyMode.Off;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -25,7 +25,24 @@ for (int i = 0; i < args.Length; i++)
         case "--out": outDir = args[++i]; break;
         case "--label": label = args[++i]; break;
         case "--tools": tools = true; break;
+        case "--drawing": drawing = true; break;
+        case "--frames": frames = true; break;
+        case "--maximize": maximize = true; break;
+        case "--rounds": rounds = int.Parse(args[++i]); break;
+        case "--notes": notes = args[++i]; break;
+        case "--closing": closing = int.Parse(args[++i]); break;
+        case "--theme": theme = Enum.Parse<Nib.Core.Model.ThemeMode>(args[++i], ignoreCase: true); break;
+        case "--low-latency":
+            lowLatency = args[++i].ToLowerInvariant() switch
+            {
+                "75" or "battery" or "batterysaver" or "batterysaver75" => Nib.Core.Model.LowLatencyMode.BatterySaver75,
+                "150" or "fps150" => Nib.Core.Model.LowLatencyMode.Fps150,
+                "200" or "fps200" => Nib.Core.Model.LowLatencyMode.Fps200,
+                _ => Nib.Core.Model.LowLatencyMode.Off,
+            };
+            break;
         case "--only": only = args[++i]; break;
+        case "--startup": startup = int.Parse(args[++i]); break;
     }
 }
 if (app is null || !File.Exists(app))
@@ -45,7 +62,17 @@ if (Directory.Exists(data)) Directory.Delete(data, recursive: true);
 Directory.CreateDirectory(data);
 
 Injection.UseFineTimer();
-if (tools) return ProfileTools(app, outDir, only);
+if (startup > 0) return StartupChecks.Run(app, outDir, notes, startup, lowLatency);
+if (frames && notes is not null) return FrameChecks.Run(app, outDir, notes, only, rounds, maximize, lowLatency, RunApp);
+if (notes is not null) return OwnNotes(app, outDir, notes);
+if (closing > 0) return CloseRepeatedly(app, outDir, closing, theme, lowLatency);
+if (tools || drawing)
+{
+    try { return drawing ? DrawingChecks.Run(app, outDir, theme, only, lowLatency, RunApp) : ProfileTools(app, outDir, only, theme, lowLatency); }
+    catch (Exception e) { Console.Error.WriteLine(e.Message); return 2; }
+    finally { Injection.Dispose(); }
+}
+DrawingChecks.WriteSettings(data, theme, lowLatency: lowLatency);
 
 try
 {
@@ -97,11 +124,25 @@ static PerfMeasurements RunApp(string app, string data, string folder, Action<In
     var info = JsonDocument.Parse(File.ReadAllText(ready)).RootElement;
     var hwnd = new IntPtr(info.GetProperty("hwnd").GetInt64());
     bool front = Keys.Front(hwnd);
-    Console.WriteLine(front ? "  Nib is the foreground window" : "  WARNING: Nib could not take the foreground; injected input will not reach it");
+    Injection.Target = hwnd;
+    if (!front && drive is not null)
+    {
+        File.WriteAllText(Path.Combine(folder, "done"), "");
+        throw new InvalidOperationException("Nib could not take the foreground, so no input was sent.");
+    }
     Thread.Sleep(300);
-    drive?.Invoke(hwnd, info);
+    try { drive?.Invoke(hwnd, info); }
+    catch
+    {
+        if (proc.HasExited) throw new InvalidOperationException($"Nib exited during the run (code 0x{proc.ExitCode:X8}).");
+        File.WriteAllText(Path.Combine(folder, "done"), ""); // close it properly, then report
+        proc.WaitForExit(20_000);
+        throw;
+    }
+    if (proc.HasExited) throw new InvalidOperationException($"Nib exited during the run (code 0x{proc.ExitCode:X8}).");
     File.WriteAllText(Path.Combine(folder, "done"), "");
     if (!proc.WaitForExit(20_000)) { proc.Kill(); throw new TimeoutException("Nib did not write its measurements."); }
+    if (proc.ExitCode != 0) throw new InvalidOperationException($"Nib exited with an error while closing (code 0x{proc.ExitCode:X8}).");
     string results = Path.Combine(folder, "measurements.json");
     return JsonSerializer.Deserialize(File.ReadAllText(results), NibJsonContext.Default.PerfMeasurements)!;
 }
@@ -156,7 +197,7 @@ static void Mark(string what)
 
 // Per-tool profile: every nib, brush and eraser mode gets its own run of 40 injected pen strokes (the eraser first
 // gets a page full of ink to cut), and the frame cost of each is reported on its own.
-static int ProfileTools(string app, string outDir, string? only)
+static int ProfileTools(string app, string outDir, string? only, Nib.Core.Model.ThemeMode theme, Nib.Core.Model.LowLatencyMode lowLatency)
 {
     string[] tools = { "pen:Ballpoint", "pen:Fountain", "pen:Pencil", "pen:Brush", "pen:Calligraphy", "pen:Marker", "pen:Watercolor", "highlighter", "eraser:stroke", "eraser:pixel" };
     Console.WriteLine($"{"Tool",-16} {"in>present p50/p95/max",-24} {"render p50/p95/p99/max",-30} {"frame gap p95/p99/max",-26}");
@@ -166,13 +207,91 @@ static int ProfileTools(string app, string outDir, string? only)
         string data = Path.Combine(outDir, "tooldata");
         if (Directory.Exists(data)) Directory.Delete(data, true);
         Directory.CreateDirectory(data);
+        DrawingChecks.WriteSettings(data, theme, lowLatency: lowLatency);
         string folder = Path.Combine(outDir, "tool-" + tool.Replace(':', '-'));
-        var m = RunApp(app, data, folder, (hwnd, s) => ToolDrive(tool, folder, s));
+        PerfMeasurements m;
+        try { m = RunApp(app, data, folder, (hwnd, s) => ToolDrive(tool, folder, s)); }
+        catch (InvalidOperationException e) { Console.WriteLine($"{tool,-16} FAILED: {e.Message}"); if (Keys.GetForegroundWindow() != Injection.Target && !e.Message.Contains("exited")) throw; continue; }
         string P(System.Collections.Generic.List<double> l, params int[] ps) =>
             l.Count == 0 ? "-" : string.Join("/", ps.Select(p => l[Math.Min(p, l.Count) - 1].ToString("0.0")));
         Console.WriteLine($"{tool,-16} {P(m.InputToPresentMs, 50, 95, 100),-24} {P(m.RenderMs, 50, 95, 99, 100),-30} {P(m.FrameIntervalMs, 95, 99, 100),-26}");
     }
     return 0;
+}
+
+// Scrolls, zooms, writes, erases and fills on a copy of a real data folder (notebooks.db, settings.json), on the page it opens at.
+static int OwnNotes(string app, string outDir, string notes)
+{
+    Console.WriteLine($"{"Step",-16} {"in>present p50/p95/max",-24} {"render p50/p95/p99/max",-30} {"frame gap p95/p99/max",-26} {"pan gap p95/p99/max",-26} UI stall p99/max");
+    foreach (var step in new[] { "pan", "zoom", "pen:Ballpoint", "highlighter", "eraser:pixel", "fill" })
+    {
+        string data = Path.Combine(outDir, "notesdata");
+        if (Directory.Exists(data)) Directory.Delete(data, true);
+        Directory.CreateDirectory(data);
+        foreach (var file in Directory.GetFiles(notes)) File.Copy(file, Path.Combine(data, Path.GetFileName(file)));
+        string folder = Path.Combine(outDir, "notes-" + step.Replace(':', '-'));
+        PerfMeasurements m;
+        try
+        {
+            m = RunApp(app, data, folder, (_, s) =>
+            {
+                int x = s.GetProperty("x").GetInt32(), y = s.GetProperty("y").GetInt32(), w = s.GetProperty("width").GetInt32(), h = s.GetProperty("height").GetInt32();
+                Thread.Sleep(1200);
+                File.WriteAllText(Path.Combine(folder, "tool"), step.Contains(':') || step is "highlighter" or "fill" ? step : "pen:Ballpoint");
+                Thread.Sleep(600);
+                for (int i = 0; i < (step is "pan" or "zoom" ? 8 : 24); i++)
+                {
+                    if (step == "pan") { Injection.TwoFingerPan(x + w / 2, i % 2 == 0 ? y + h * 3 / 4 : y + h / 4, i % 2 == 0 ? -h / 2 : h / 2, 40); Thread.Sleep(500); }
+                    else if (step == "zoom") { Injection.Pinch(x + w / 2, y + h / 2, i % 2 == 0 ? 200 : 500, i % 2 == 0 ? 500 : 200, 50); Thread.Sleep(400); }
+                    else if (step == "fill") { Injection.PenPath(new[] { (x + w / 4 + i % 6 * w / 12, y + h / 4 + i / 6 * h / 8) }); Thread.Sleep(150); }
+                    else Injection.PenStroke(x + w / 8, y + 80 + i * (h - 160) / 24, w * 3 / 4, 100, 0);
+                }
+                Thread.Sleep(300);
+            });
+        }
+        catch (InvalidOperationException e) { Console.WriteLine($"{step,-16} FAILED: {e.Message}"); if (!e.Message.Contains("exited")) return 2; continue; }
+        string P(System.Collections.Generic.List<double> l, params int[] ps) => l.Count == 0 ? "-" : string.Join("/", ps.Select(p => l[Math.Min(p, l.Count) - 1].ToString("0.0")));
+        Console.WriteLine($"{step,-16} {P(m.InputToPresentMs, 50, 95, 100),-24} {P(m.RenderMs, 50, 95, 99, 100),-30} {P(m.FrameIntervalMs, 95, 99, 100),-26} {P(m.PanFrameIntervalsMs, 95, 99, 100),-26} {P(m.UiStallsMs, 99, 100)}");
+    }
+    return 0;
+}
+
+// Opens Nib, writes and scrolls for a moment, and closes it, again and again: closing has to end without an error every time.
+static int CloseRepeatedly(string app, string outDir, int times, Nib.Core.Model.ThemeMode theme, Nib.Core.Model.LowLatencyMode lowLatency)
+{
+    int failed = 0;
+    var took = new System.Collections.Generic.List<double>();
+    for (int n = 0; n < times; n++)
+    {
+        string data = Path.Combine(outDir, "closedata");
+        if (Directory.Exists(data)) Directory.Delete(data, true);
+        Directory.CreateDirectory(data);
+        DrawingChecks.WriteSettings(data, theme, fingerDraws: n % 2 == 0, lowLatency: lowLatency);
+        var clock = new Stopwatch();
+        try
+        {
+            RunApp(app, data, Path.Combine(outDir, "close"), (_, s) =>
+            {
+                int x = s.GetProperty("x").GetInt32(), y = s.GetProperty("y").GetInt32(), w = s.GetProperty("width").GetInt32(), h = s.GetProperty("height").GetInt32();
+                if (n % 3 != 0) Injection.PenStroke(x + w / 4, y + h / 3, w / 2, 30, 0);
+                if (n % 3 != 1) { if (n % 3 == 2) Thread.Sleep(600); Injection.TwoFingerPan(x + w / 2, y + h * 2 / 3, -h / 3, 12); }
+                Thread.Sleep(n % 4 * 200);
+                clock.Start();
+            });
+            took.Add(clock.Elapsed.TotalMilliseconds);
+        }
+        catch (InvalidOperationException e)
+        {
+            Console.WriteLine($"  {n}: {e.Message}");
+            if (!e.Message.Contains("exited")) throw;
+            failed++;
+            string log = Path.Combine(outDir, "close", "exceptions.log");
+            if (File.Exists(log)) File.Copy(log, Path.Combine(outDir, $"close-failed-{n}.log"), true);
+        }
+    }
+    took.Sort();
+    Console.WriteLine($"{failed} of {times} closes ended with an error; closing took {(took.Count > 0 ? took[took.Count / 2] : 0):0} ms (middle), {(took.Count > 0 ? took[^1] : 0):0} ms (longest)");
+    return failed == 0 ? 0 : 1;
 }
 
 static void ToolDrive(string tool, string folder, JsonElement s)

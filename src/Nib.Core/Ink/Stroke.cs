@@ -26,6 +26,8 @@ public sealed class Stroke : ISpatialItem
     public float Width { get; }
     public PenDynamics Dynamics { get; }
     public StrokeFlags Flags { get; }
+    /// <summary>Layer of the page it belongs to.</summary>
+    public int Layer { get; init; }
     public RectF Bounds { get; }
 
     public ReadOnlySpan<InkPoint> Points => _points;
@@ -33,6 +35,8 @@ public sealed class Stroke : ISpatialItem
 
     /// <summary>A filled area (bucket fill or filled shape) rather than a pen line.</summary>
     public bool IsFill => (Flags & StrokeFlags.Fill) != 0;
+
+    public bool IsTape => (Flags & StrokeFlags.Tape) != 0;
 
     /// <summary>Painted underneath page text and ink: highlighter, watercolor and fills.</summary>
     public bool IsBackground => IsFill || Kind.IsBackgroundInk();
@@ -85,11 +89,13 @@ public sealed class Stroke : ISpatialItem
     }
 
     public Stroke WithPoints(InkPoint[] points, long? newId = null) =>
-        new(newId ?? Id, Z, Kind, Color, Width, Dynamics, Flags, points);
+        new(newId ?? Id, Z, Kind, Color, Width, Dynamics, Flags, points) { Layer = Layer };
 
-    public Stroke WithColor(uint color) => new(Id, Z, Kind, color, Width, Dynamics, Flags, _points, Bounds);
+    public Stroke WithColor(uint color) => new(Id, Z, Kind, color, Width, Dynamics, Flags, _points, Bounds) { Layer = Layer };
 
-    public Stroke WithZ(long z, long? newId = null) => new(newId ?? Id, z, Kind, Color, Width, Dynamics, Flags, _points, Bounds);
+    public Stroke WithZ(long z, long? newId = null) => new(newId ?? Id, z, Kind, Color, Width, Dynamics, Flags, _points, Bounds) { Layer = Layer };
+
+    public Stroke WithLayer(int layer) => new(Id, Z, Kind, Color, Width, Dynamics, Flags, _points, Bounds) { Layer = layer };
 
     /// <summary>
     /// Applies a similarity transform (move / uniform resize / rotate). Width scales with the transform
@@ -113,7 +119,7 @@ public sealed class Stroke : ISpatialItem
                 p.Y += dy;
                 Unsafe.Add(ref dstT, i) = p;
             }
-            return new Stroke(newId, newZ, Kind, Color, Width, Dynamics, Flags, translated, Bounds.Offset(dx, dy));
+            return new Stroke(newId, newZ, Kind, Color, Width, Dynamics, Flags, translated, Bounds.Offset(dx, dy)) { Layer = Layer };
         }
         float scale = MathF.Sqrt(MathF.Abs(m.M11 * m.M22 - m.M12 * m.M21));
         float rot = MathF.Atan2(m.M12, m.M11);
@@ -184,7 +190,7 @@ public sealed class Stroke : ISpatialItem
         }
         float newWidth = Width * scale;
         float ext = NibModel.MaxExtent(Kind, float.IsFinite(newWidth) && newWidth >= 0f ? newWidth : 0f);
-        return new Stroke(newId, newZ, Kind, Color, newWidth, Dynamics, Flags, pts, new RectF(l - ext, t - ext, r + ext, b + ext));
+        return new Stroke(newId, newZ, Kind, Color, newWidth, Dynamics, Flags, pts, new RectF(l - ext, t - ext, r + ext, b + ext)) { Layer = Layer };
     }
 
     [MethodImpl(MethodImplOptions.AggressiveInlining)]

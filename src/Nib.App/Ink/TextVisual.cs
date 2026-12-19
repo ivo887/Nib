@@ -153,6 +153,26 @@ internal sealed partial class TextVisual : IDisposable
         return false;
     }
 
+    /// <summary>The address of the linked words under a point, or null.</summary>
+    public string? HitLink(float x, float y)
+    {
+        foreach (var line in Lines)
+        {
+            int pos = 0;
+            foreach (var run in line.Paragraph.Runs)
+            {
+                if (run.Style.Link is { Length: > 0 } link && run.Text.Length > 0)
+                    foreach (var region in line.Layout.GetCharacterRegions(pos, run.Text.Length))
+                    {
+                        var b = region.LayoutBounds;
+                        if (RectF.FromXYWH(line.X + (float)b.X, line.Y + (float)b.Y, (float)b.Width, (float)b.Height).Inflate(3).Contains(x, y)) return link;
+                    }
+                pos += run.Text.Length;
+            }
+        }
+        return null;
+    }
+
     public void Draw(CanvasDrawingSession ds, Func<uint, uint> map, Win2DShapeCanvas shapes, IReadOnlyDictionary<int, TagDefinition> tags, bool drawText = true)
     {
         if (drawText)
