@@ -78,7 +78,7 @@ may warn.
 
 ## Build from source
 
-You need Windows 10 2004 (19041) or later (Windows 11 recommended), the .NET 10 SDK, and Visual Studio 2026 with
+You need Windows 10 2004 (19041) or later (Windows 11 recommended), the .NET 10 SDK or later, and Visual Studio 2026 with
 the *WinUI application development* workload. The command line alone also works.
 
 ```powershell
@@ -104,6 +104,9 @@ The AOT link step needs `vswhere` on PATH: add `C:\Program Files (x86)\Microsoft
 $env:RUSTFLAGS = "-C target-cpu=x86-64-v3"
 cargo build --release --manifest-path src\Nib.Native\Cargo.toml
 ```
+
+The outline joining exists twice: change `src\Nib.Native\src\outline.rs` and `src\Nib.Core\Ink\OutlineMerger.cs` together. The
+parity tests compare them.
 
 In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** as the startup project and press F5.
 
@@ -259,6 +262,9 @@ near. Stroke prediction adapts to the display's refresh rate and frame-rate mode
 | **Low latency (150%)** | 90 / 180 FPS | Oversampled high-resolution timer pacing with `Present(0)` so DWM always scans out the freshest frame before VBlank. |
 | **Ultra-low latency (200%)** | 120 / 240 FPS | Maximum responsiveness for fast ink, erase, pan and zoom on active frames; zero overhead while idle. |
 
+The target is an upper limit. When Windows makes Nib wait for each display refresh, frames come at the refresh rate instead: on
+a 60 Hz screen, most scrolling, zooming and steady writing stays near 60 FPS in the 150% and 200% modes.
+
 ## Settings
 
 | Section | What's there |
@@ -339,7 +345,8 @@ docs/                 architecture, roadmap, OneNote parity, test checklist, Yog
   responsiveness without blocking on Nib.
 - **Fast launch & rendering.** The graphics device and last-opened page load in parallel with window creation
   (`CreateEarly` / `OpenEarly`). Pages render into 512 × 512 GPU-cached tiles using `Present(0)` (with fallback to
-  `Present()`) so superseded frames are replaced instead of queued. `OutlineMerger` reduces Direct2D figure count, and
+  `Present()`) so superseded frames are replaced instead of queued. Kept strokes are joined into few outlines and written as Direct2D paths in Rust
+  (`outline.rs`, with `OutlineMerger` as the C# fallback), and
   predicted points draw as a live tail that's never stored.
 - **Native acceleration.** `src/Nib.Native` (`nib_native.dll`, compiled with `opt-level = 3`, fat LTO and
   `x86-64-v3`) accelerates stroke geometry, region fills, eraser math, NIB1 codec, `InkPack`, shape matching, PDF/SVG
@@ -349,7 +356,8 @@ docs/                 architecture, roadmap, OneNote parity, test checklist, Yog
 - **Storage.** The custom **NIB1** stroke format takes about 6 bytes per point (8 with tilt) and keeps pressure,
   tilt, twist, timing and the pen's dynamics with every stroke. SQLite saves run on their own writer thread, and
   automatic backups pack ink compactly with `InkPack`.
-- **Handwriting safety.** Windows recognizer enumeration is cached once on an MTA thread, serialized with active
+- **Handwriting safety.** A recognition request that Windows never answers is given up after 10 seconds and tried again, so it
+  can't block the others. A page that can't be read keeps the words search already had. Windows recognizer enumeration is cached once on an MTA thread, serialized with active
   recognition, and the underlying inking/WinML DLLs are pinned against premature unload in Native AOT builds.
 - **Shell styling.** `Shell\DesignTokens.cs` holds every surface, border and accent brush and restyles them in
   place when the theme, accent or style changes. `Shell\UiAnimator.cs` runs all UI motion on the compositor,
@@ -360,7 +368,7 @@ See [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md) for the full design.
 ## Testing
 
 ```powershell
-# Unit tests: core, storage, native parity and export (634 tests), including CPU budgets and contrast checks
+# Unit tests: core, storage, native parity and export (638 tests), including CPU budgets and contrast checks
 dotnet test tests\Nib.Core.Tests -c Release
 
 # Full performance gate: unit tests, AOT publish and an automated perf run; exit code 0 means every target was met

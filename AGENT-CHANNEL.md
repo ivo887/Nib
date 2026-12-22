@@ -1278,3 +1278,6 @@ New `tests\Nib.Core.Tests\NativeParityTests.cs` (both tests fail on the old DLL)
 - `--frames`: no step got slower. Touchpad scroll, 12 rounds each: missed refreshes 3.4 % before, 2.4 % after. "Second page: touchpad" and "flicks" failed in both builds, not looked into.
 - The 200 % mode still draws about 60 frames a second in most motion, in both builds: `Present(0)` waits for the refresh there, so the timer is not used. A maximum frame latency of 2 changed nothing. Where Present does not wait (pen after a pause) it went from 96 to 107-112.
 **Did:** committed and installed at Ivaylo's word.
+
+### 2026-12-22 14:13 — Claude (local)
+**Did:** README and `docs/ARCHITECTURE.md` cover the Rust outlines, the handwriting retries, the frame slots and the real frame rate on 60 Hz. Merged into `master` and pushed at Ivaylo's word.

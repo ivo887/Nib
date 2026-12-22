@@ -41,7 +41,8 @@ Nib.sln
 | | `InkProcessor` | Raw samples → `InkPoint`s: One-Euro stabilizer, pressure curve, speed fallback. Predicted positions from `PointerPredictor` are never added to the stroke: the renderer draws them as a tail that is replaced each frame. |
 | | `PalmRejection`, `TouchGestures` | Touch is ignored while the pen is in range and for 450 ms after it leaves. Contacts > 34 DIP count as palms. Two-finger pan/pinch, 2-/3-finger taps, inertia. |
 | Geometry | `StrokeGeometryBuilder`, `NibModel` | Points → filled outline per pen model (see §5). Output goes through `IStrokeRunSink`, so screen (Win2D) and PDF share one implementation. |
-| | `OutlineMerger` | Joins the overlapping pieces of a stroke (one nib shape per sample and the quads between them) into one outline where the filled area stays the same, and leaves the rest in pieces. Direct2D tessellates that about ten times faster. |
+| | `OutlineMerger` | Joins the overlapping pieces of a stroke (one nib shape per sample and the quads between them) into one outline where the filled area stays the same, and leaves the rest in pieces. Direct2D tessellates that about ten times faster. This is the C# fallback of `outline.rs` in `src/Nib.Native`; change both together. |
+| | `outline.rs`, `NativePaths`, `IPathRunSink` | For kept strokes, `nib_native.dll` does the joining and writes the `ID2D1PathGeometry` objects itself, and `NativePaths` wraps them for Win2D. Preparing a page of 1,990 strokes takes about 4-5 % less time in all. The stroke being written is not joined. If the library or Direct2D refuses, the C# path takes over. |
 | Rendering | `PageRenderer`, `TileCache`, `Win2DRunSink`, `TextVisual` | Tiles, wet layer, overlays, text layout. |
 | Model | `Page`, `Stroke`, `TextContainer`, `RichText`, `PageLayout`, `BackgroundSpec`, `TagDefinition` | Strokes, text and layouts are immutable, so an edit creates a new instance with the same id, and autosave and export threads can hold them without copying. `Page` is the mutable container, and only the ink thread changes it. |
 | Editing | `UndoStack`, `StrokeEraser`, `SelectionOps`, `TagOps` | Per-page undo (1,000 steps per page; kept for the 32 most recently left pages); stroke and pixel erase; lasso transform/recolor/copy; tags. |
@@ -51,7 +52,7 @@ Nib.sln
 | Side by side | `MainWindow.SidePane`, `SidePane`, `TouchpadSurface`, `InkEngine.Panes` | The page at the side has an ink engine of its own. A page is live in one engine at a time: changing places releases it in one (saved, with its undo history) and takes it over in the other, one hand-over after the other. Commands go to `Acting`, the engine of the page in use. |
 | Page items | `ImageItem`, `TextContainer` (notes), `TapeStrip`, `PageLayers`, `PaintOrder` | Pictures and notes are immutable like strokes. `PaintOrder` is the one place that decides what is drawn over what, for the screen, exports and previews. |
 | Library | `PagePictures`, `NoteStore.Snippets`, `PageTemplates` | Page previews, saved elements and templates, drawn on a graphics device of their own. |
-| Reading ink | `Handwriting`, `HandwritingIndex`, `InkWords` | Windows handwriting recognition in the background; the words and where they are go into `page_ink`, which the search reads. |
+| Reading ink | `Handwriting`, `HandwritingIndex`, `InkWords` | Windows handwriting recognition in the background; the words and where they are go into `page_ink`, which the search reads. Windows gets one request at a time, 10 seconds for each and three tries. After a failed read, `ReadRetries` keeps the page's old words and tries again after 1 minute and again 4 minutes later, then when the page changes or Nib restarts. |
 | Window | `WindowManager`, `WindowLayout` | Work area, auto-hide taskbar strip, touch keyboard occlusion, per-monitor placement, focus mode, docking. |
 | Export | `PdfWriter`, `PdfExporter`, `PageBreaker`, `GlyphOutliner` | Vector PDF with smart page breaks. Text is written as glyph outlines. |
 | Diagnostics | `NibEventSource`, `PerfCounters`, `PerfVerdict`, `UiStallWatchdog`, `DebugOverlay`, `PerfHarness` | ETW events, histograms, pass/fail logic, the hidden overlay, and the harness for automated runs. |
@@ -88,6 +89,10 @@ Nib.sln
   waits on its own thread for the compositor clock (`DCompositionWaitForCompositorClock`; on Windows 10
   a high-resolution timer at the refresh period) and asks for one frame per tick. Input-driven frames
   (ink, erasing, gestures) are never paced.
+* **The 75, 150 and 200 % modes run on a timer with fixed slots** (`LowLatencyRules.NextSlot`), so the time a frame takes to
+  draw is not added to the period. Missed slots are skipped, and a frame drawn at once for input restarts them. When
+  `Present(0)` itself waits for the display, that wait is the pacing and the timer is not used (`InkEngine._presentPaced`).
+  On a 60 Hz panel this keeps most motion near 60 frames a second in the 200 % mode; writing after a pause reaches about 110.
 * **Tool changes apply on the next stroke.** The UI replaces an immutable `ToolState` reference. The
   ink thread reads it at pointer-down. Nothing waits on a dispatcher.
 * **The UI thread only does UI work.** Disk I/O, page loading, export and settings writes run
