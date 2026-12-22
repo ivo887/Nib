@@ -435,6 +435,8 @@ public sealed partial class MainWindow
         var barrel = CompactCombo(new[] { "Eraser", "Lasso select", "Right-click", "Nothing" }, (int)s.BarrelButton);
         var readInk = CompactToggle(s.ReadHandwriting);
         var inkLanguages = Handwriting.Languages();
+        // Windows can be late with the list: the chosen language stays in it, or closing the settings would reset the choice.
+        if (s.HandwritingLanguage is { } chosen && !inkLanguages.Contains(chosen)) inkLanguages.Add(chosen);
         var inkLanguage = CompactCombo(inkLanguages.Prepend("Same as Windows").ToArray(), s.HandwritingLanguage is { } il ? inkLanguages.IndexOf(il) + 1 : 0);
         int learned = OwnWriting.Letters.Count;
         var forgetLetters = new Button { Content = learned == 0 ? "None yet" : $"Forget {learned}", IsEnabled = learned > 0, CornerRadius = new CornerRadius(6), HorizontalAlignment = HorizontalAlignment.Right };

@@ -48,6 +48,16 @@ public interface IStrokeRunSink
     void EndRun();
 }
 
+/// <summary>A sink that can also take whole runs as finished Direct2D paths, which saves a call for every point.</summary>
+public interface IPathRunSink : IStrokeRunSink
+{
+    /// <summary>The ID2D1Factory the paths must come from, or 0 to get the runs point by point.</summary>
+    nint Factory { get; }
+
+    /// <summary>One joined ID2D1PathGeometry per run. The sink adds its own references. False when it took none of them.</summary>
+    bool AddPaths(ReadOnlySpan<StrokeRun> runs, ReadOnlySpan<nint> paths);
+}
+
 /// <summary>
 /// Turns a stroke into fill geometry, identically for the screen renderer and the vector exporters.
 /// Round nibs: tangent trapezoids between consecutive circles, plus a circle wherever the outline would
@@ -145,55 +155,91 @@ public sealed class StrokeGeometryBuilder
         fixed (float* pLut = curve.DangerousGetLut())
         fixed (InkPoint* pPts = pts)
         {
-            var np = new Native.NibNative.NativePenParams
-            {
-                Kind = (byte)kind,
-                Flags = (byte)flags,
-                PressureEnabled = dyn.PressureEnabled ? (byte)1 : (byte)0,
-                Pad = 0,
-                Color = color,
-                Width = width,
-                MinWidthRatio = dyn.MinWidthRatio,
-                TiltSensitivity = dyn.TiltSensitivity,
-                SpeedSensitivity = dyn.SpeedSensitivity,
-                InputMin = curve.InputMin,
-                InvSpan = curve.InvSpan,
-                Lut = pLut,
-            };
+            var np = Params(kind, color, width, dyn, flags, pLut);
+            if (sink is IPathRunSink { Factory: not 0 } paths && Native.NibNative.HasPaths && BuildPaths(&np, pPts, pts.Length, paths)) return;
             var res = Native.NibNative.nib_build_stroke_geometry(&np, pPts, pts.Length);
-            if (res.RunCount <= 0 || res.Runs == null) return;
-            var runs = res.Runs;
-            byte* cmds = res.Cmds;
-            float* coords = res.Coords;
-            int coordIdx = 0;
-            for (int r = 0; r < res.RunCount; r++)
+            Replay(res, sink);
+        }
+    }
+
+    /// <summary>The joined outlines of nib_native as they reach Direct2D, for the tests: what <see cref="OutlineMerger"/> makes of the same stroke.</summary>
+    internal static unsafe void BuildJoined(Stroke s, IStrokeRunSink sink)
+    {
+        fixed (float* pLut = s.Dynamics.Curve.DangerousGetLut())
+        fixed (InkPoint* pPts = s.Points)
+        {
+            var np = Params(s.Kind, s.Color, s.Width, s.Dynamics, s.Flags, pLut);
+            Replay(Native.NibNative.nib_build_joined(&np, pPts, s.PointCount), sink);
+        }
+    }
+
+    /// <summary>False when Direct2D or the sink refused: then nothing was added.</summary>
+    private static unsafe bool BuildPaths(Native.NibNative.NativePenParams* np, InkPoint* pts, int count, IPathRunSink sink)
+    {
+        var res = Native.NibNative.nib_build_paths(np, pts, count, sink.Factory);
+        if (res.Count < 0) return false;
+        var paths = new ReadOnlySpan<nint>(res.Paths, res.Count);
+        try
+        {
+            var runs = new StrokeRun[res.Count];
+            for (int r = 0; r < runs.Length; r++) runs[r] = new StrokeRun(res.Runs[r].BaseColor, res.Runs[r].Strength, res.Runs[r].Multiply != 0);
+            return sink.AddPaths(runs, paths);
+        }
+        finally
+        {
+            foreach (nint p in paths) System.Runtime.InteropServices.Marshal.Release(p);
+        }
+    }
+
+    private static unsafe Native.NibNative.NativePenParams Params(PenKind kind, uint color, float width, PenDynamics dyn, StrokeFlags flags, float* lut) => new()
+    {
+        Kind = (byte)kind,
+        Flags = (byte)flags,
+        PressureEnabled = dyn.PressureEnabled ? (byte)1 : (byte)0,
+        Color = color,
+        Width = width,
+        MinWidthRatio = dyn.MinWidthRatio,
+        TiltSensitivity = dyn.TiltSensitivity,
+        SpeedSensitivity = dyn.SpeedSensitivity,
+        InputMin = dyn.Curve.InputMin,
+        InvSpan = dyn.Curve.InvSpan,
+        Lut = lut,
+    };
+
+    private static unsafe void Replay(in Native.NibNative.NativeGeomResult res, IStrokeRunSink sink)
+    {
+        if (res.RunCount <= 0 || res.Runs == null) return;
+        var runs = res.Runs;
+        byte* cmds = res.Cmds;
+        float* coords = res.Coords;
+        int coordIdx = 0;
+        for (int r = 0; r < res.RunCount; r++)
+        {
+            ref readonly var run = ref runs[r];
+            var path = sink.BeginRun(new StrokeRun(run.BaseColor, run.Strength, run.Multiply != 0));
+            uint endCmd = run.CmdStart + run.CmdCount;
+            for (uint c = run.CmdStart; c < endCmd; c++)
             {
-                ref readonly var run = ref runs[r];
-                var path = sink.BeginRun(new StrokeRun(run.BaseColor, run.Strength, run.Multiply != 0));
-                uint endCmd = run.CmdStart + run.CmdCount;
-                for (uint c = run.CmdStart; c < endCmd; c++)
+                switch (cmds[c])
                 {
-                    switch (cmds[c])
-                    {
-                        case 0:
-                            path.BeginFigure(coords[coordIdx], coords[coordIdx + 1]);
-                            coordIdx += 2;
-                            break;
-                        case 1:
-                            path.LineTo(coords[coordIdx], coords[coordIdx + 1]);
-                            coordIdx += 2;
-                            break;
-                        case 2:
-                            path.EndFigure();
-                            break;
-                        case 3:
-                            path.AddCircle(coords[coordIdx], coords[coordIdx + 1], coords[coordIdx + 2]);
-                            coordIdx += 3;
-                            break;
-                    }
+                    case 0:
+                        path.BeginFigure(coords[coordIdx], coords[coordIdx + 1]);
+                        coordIdx += 2;
+                        break;
+                    case 1:
+                        path.LineTo(coords[coordIdx], coords[coordIdx + 1]);
+                        coordIdx += 2;
+                        break;
+                    case 2:
+                        path.EndFigure();
+                        break;
+                    case 3:
+                        path.AddCircle(coords[coordIdx], coords[coordIdx + 1], coords[coordIdx + 2]);
+                        coordIdx += 3;
+                        break;
                 }
-                sink.EndRun();
             }
+            sink.EndRun();
         }
     }
 

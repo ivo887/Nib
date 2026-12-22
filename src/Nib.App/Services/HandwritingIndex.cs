@@ -5,6 +5,7 @@ using System.Threading;
 using System.Threading.Tasks;
 using Nib.Core.Ink;
 using Nib.Core.Model;
+using Nib.Core.Writing;
 using Nib.Storage;
 
 namespace Nib.App.Services;
@@ -20,6 +21,7 @@ internal sealed class HandwritingIndex : IDisposable
     private readonly CancellationTokenSource _stop = new();
     private readonly SemaphoreSlim _work = new(0, 1);
     private readonly Func<string?> _language;
+    private readonly ReadRetries _retries = new();
     private long _lastSave;
 
     public HandwritingIndex(StorageService storage, Func<string?> language, TimeSpan firstAfter)
@@ -52,7 +54,8 @@ internal sealed class HandwritingIndex : IDisposable
             while (true)
             {
                 while (await ReadNextAsync(ct)) await Task.Delay(250, ct);
-                await _work.WaitAsync(ct);
+                int wait = _retries.NextIn(Environment.TickCount64) is { } ms ? (int)Math.Min(ms + 50, int.MaxValue) : Timeout.Infinite;
+                await _work.WaitAsync(wait, ct); // until a page is saved, or one that failed is due again
             }
         }
         catch (OperationCanceledException) { }
@@ -70,19 +73,24 @@ internal sealed class HandwritingIndex : IDisposable
         }
         var (id, modified, strokes) = await _storage.Read(s =>
         {
-            var next = s.PagesToRecognize(1);
-            if (next.Count == 0) return (0L, 0L, Array.Empty<Stroke>());
-            long at = s.PageModifiedMs(next[0]); // before loading: a change in between is read again
-            return (next[0], at, s.LoadPage(next[0])?.Strokes.ToArray() ?? Array.Empty<Stroke>());
+            foreach (long page in s.PagesToRecognize(1 + _retries.Count))
+            {
+                long at = s.PageModifiedMs(page); // before loading: a change in between is read again
+                if (_retries.IsDue(page, at, Environment.TickCount64)) return (page, at, s.LoadPage(page)?.Strokes.ToArray() ?? Array.Empty<Stroke>());
+            }
+            return (0L, 0L, Array.Empty<Stroke>());
         }, ct);
         if (id == 0) return false;
         List<InkWord> words;
         try { words = await Handwriting.ReadAsync(strokes, _language(), onlyWriting: false, ct); }
         catch (Exception e) when (e is not OperationCanceledException)
         {
+            // Not stored as read: the search keeps the words it had.
             CrashLog.Write(e);
-            words = new(); // stored as read, or this page would be tried forever
+            _retries.Failed(id, modified, Environment.TickCount64);
+            return true;
         }
+        _retries.Succeeded(id);
         await _storage.Write(s => { s.SetPageInk(id, modified, words); });
         return true;
     }

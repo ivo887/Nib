@@ -40,33 +40,42 @@ internal static class Handwriting
         catch (Exception) { }
     }
 
-    /// <summary>The installed recognizers, by their Windows names. Cached and enumerated on an MTA thread to avoid mshwrwisp.dll crashes.</summary>
+    private static readonly object s_findingLock = new();
+    private static Task<string[]>? s_finding;
+
+    /// <summary>
+    /// The installed recognizers, by their Windows names. Asked once and kept. The UI thread calls this, so it waits a few
+    /// seconds at most: empty when Windows has not answered by then, and the answer is there for a later call.
+    /// </summary>
     public static List<string> Languages()
     {
         if (Volatile.Read(ref s_languages) is { } cached) return new List<string>(cached);
-        // Enumerate once inside the persistent MTA (SpellCheck.KeepSharedApartment) serialized against active recognition.
-        string[] found = Task.Run(() =>
+        Task<string[]> finding;
+        lock (s_findingLock)
         {
-            s_winInkGate.Wait();
-            try
-            {
-                if (Volatile.Read(ref s_languages) is { } again) return again;
-                var names = new List<string>();
-                try
-                {
-                    var container = s_probeContainer ??= new InkRecognizerContainer();
-                    var all = container.GetRecognizers();
-                    PinLoadedInkingModules();
-                    for (int i = 0; i < all.Count; i++) names.Add(all[i].Name);
-                }
-                catch (Exception e) { CrashLog.Write(e); } // none installed
-                var arr = names.ToArray();
-                Volatile.Write(ref s_languages, arr);
-                return arr;
-            }
-            finally { s_winInkGate.Release(); }
-        }).GetAwaiter().GetResult();
-        return new List<string>(found);
+            if (s_finding is null || s_finding.IsCompleted) s_finding = Task.Run(() => AskWindows(() => Task.FromResult(FindLanguages()), default));
+            finding = s_finding;
+        }
+        try { return finding.Wait(LanguagePatience) ? new List<string>(finding.Result) : new List<string>(); }
+        catch (AggregateException e) { CrashLog.Write(e.InnerException ?? e); return new List<string>(); }
+    }
+
+    /// <summary>Runs on an MTA worker with the gate held, never beside active recognition, to avoid mshwrwisp.dll crashes.</summary>
+    private static string[] FindLanguages()
+    {
+        if (Volatile.Read(ref s_languages) is { } again) return again;
+        var names = new List<string>();
+        try
+        {
+            var container = s_probeContainer ??= new InkRecognizerContainer();
+            var all = container.GetRecognizers();
+            PinLoadedInkingModules();
+            for (int i = 0; i < all.Count; i++) names.Add(all[i].Name);
+        }
+        catch (Exception e) { CrashLog.Write(e); } // none installed
+        var arr = names.ToArray();
+        Volatile.Write(ref s_languages, arr);
+        return arr;
     }
 
     /// <summary>A line of writing: its strokes as points, and what its words say with the strokes of each.</summary>
@@ -76,6 +85,7 @@ internal static class Handwriting
     }
 
     private static readonly TimeSpan Patience = TimeSpan.FromSeconds(10);
+    private static readonly TimeSpan LanguagePatience = TimeSpan.FromSeconds(3);
     private const int Tries = 3;
 
     /// <summary>The letter model knows the letters of English, so the other languages are read by Windows alone.</summary>
@@ -113,13 +123,13 @@ internal static class Handwriting
 
         // The analyzer finds the lines, a recognizer reads them: the analyzer only knows the language of Windows, and its
         // words can't be read in the AOT build (nothing there knows the type of a node).
-        var found = LineMender.Mend(ink, await Retry(() => FindLinesAsync(ink, onlyWriting, ct), ct).ConfigureAwait(false));
+        var found = LineMender.Mend(ink, await AskWindows(() => FindLinesAsync(ink, onlyWriting, ct), ct).ConfigureAwait(false));
         var read = new List<(Vector2[][] Ink, List<ReadWord> Words)>();
         foreach (var line in found)
         {
             ct.ThrowIfCancellationRequested();
             var points = line.Select(i => ink[i]).ToArray();
-            read.Add((points, await Retry(() => ReadLineAsync(points, language, ct), ct).ConfigureAwait(false)));
+            read.Add((points, await AskWindows(() => ReadLineAsync(points, language, ct), ct).ConfigureAwait(false)));
         }
 
         if (!KnowsLetters(language)) return read.Select(r => new Line(r.Ink, r.Words.Select(w => (w.Candidates[0], w.Strokes)).ToList())).ToList();
@@ -129,74 +139,82 @@ internal static class Handwriting
         return read.Select(r => new Line(r.Ink, reader.Read(r.Ink, r.Words))).ToList();
     }
 
-    /// <summary>Windows now and then never answers. Asking again with new objects helps.</summary>
-    private static async Task<T> Retry<T>(Func<Task<T>> ask, CancellationToken ct)
+    /// <summary>
+    /// Asks Windows' handwriting for one thing at a time. Windows now and then never answers: then the gate is opened again, or
+    /// nothing could be read until the next start, and asking again with new objects helps. The wait for the gate doesn't count.
+    /// </summary>
+    private static async Task<T> AskWindows<T>(Func<Task<T>> ask, CancellationToken ct)
     {
         for (int i = 1; ; i++)
-            try { return await ask().WaitAsync(Patience, ct).ConfigureAwait(false); }
-            catch (TimeoutException) when (i < Tries) { }
+        {
+            await s_winInkGate.WaitAsync(ct).ConfigureAwait(false);
+            // On a worker of its own: Windows can also hang before it returns something to wait for.
+            var asked = Task.Run(ask, CancellationToken.None);
+            try
+            {
+                // Not given up on when canceled: "ask" cancels Windows itself, and the next one must not start beside it.
+                return await asked.WaitAsync(Patience, CancellationToken.None).ConfigureAwait(false);
+            }
+            catch (TimeoutException) when (!asked.IsFaulted)
+            {
+                _ = asked.ContinueWith(static t => _ = t.Exception, TaskContinuationOptions.OnlyOnFaulted); // may still fail, unheard
+                ct.ThrowIfCancellationRequested();
+                if (i >= Tries) throw;
+            }
+            finally { s_winInkGate.Release(); }
+        }
     }
 
     private static async Task<List<IReadOnlyList<int>>> FindLinesAsync(List<Vector2[]> ink, bool onlyWriting, CancellationToken ct)
     {
-        await s_winInkGate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        var builder = new InkStrokeBuilder();
+        var analyzer = new InkAnalyzer();
+        var index = new Dictionary<uint, int>();
+        for (int i = 0; i < ink.Count; i++)
         {
-            var builder = new InkStrokeBuilder();
-            var analyzer = new InkAnalyzer();
-            var index = new Dictionary<uint, int>();
-            for (int i = 0; i < ink.Count; i++)
-            {
-                var s = builder.CreateStrokeFromInkPoints(Thin(ink[i]), Matrix3x2.Identity);
-                index[s.Id] = i;
-                analyzer.AddDataForStroke(s);
-                if (onlyWriting) analyzer.SetStrokeDataKind(s.Id, InkAnalysisStrokeKind.Writing);
-            }
-            await analyzer.AnalyzeAsync().AsTask(ct).ConfigureAwait(false);
-            PinLoadedInkingModules();
-            var lines = new List<IReadOnlyList<int>>();
-            var nodes = analyzer.AnalysisRoot.FindNodes(InkAnalysisNodeKind.Line);
-            for (int l = 0; l < nodes.Count; l++)
-            {
-                var ids = nodes[l].GetStrokeIds();
-                var line = new List<int>();
-                for (int i = 0; i < ids.Count; i++) if (index.TryGetValue(ids[i], out int at)) line.Add(at);
-                lines.Add(line);
-            }
-            return lines;
+            var s = builder.CreateStrokeFromInkPoints(Thin(ink[i]), Matrix3x2.Identity);
+            index[s.Id] = i;
+            analyzer.AddDataForStroke(s);
+            if (onlyWriting) analyzer.SetStrokeDataKind(s.Id, InkAnalysisStrokeKind.Writing);
         }
-        finally { s_winInkGate.Release(); }
+        await analyzer.AnalyzeAsync().AsTask(ct).ConfigureAwait(false);
+        PinLoadedInkingModules();
+        var lines = new List<IReadOnlyList<int>>();
+        var nodes = analyzer.AnalysisRoot.FindNodes(InkAnalysisNodeKind.Line);
+        for (int l = 0; l < nodes.Count; l++)
+        {
+            var ids = nodes[l].GetStrokeIds();
+            var line = new List<int>();
+            for (int i = 0; i < ids.Count; i++) if (index.TryGetValue(ids[i], out int at)) line.Add(at);
+            lines.Add(line);
+        }
+        return lines;
     }
 
     private static async Task<List<ReadWord>> ReadLineAsync(Vector2[][] ink, string? language, CancellationToken ct)
     {
-        await s_winInkGate.WaitAsync(ct).ConfigureAwait(false);
-        try
+        // A new recognizer for every line, because it refuses to read a second time.
+        var chosen = (language is null ? null : Choose(language)) ?? new InkRecognizerContainer();
+        var builder = new InkStrokeBuilder();
+        var container = new InkStrokeContainer();
+        foreach (var s in ink) container.AddStroke(builder.CreateStrokeFromInkPoints(Thin(s), Matrix3x2.Identity));
+        var index = new Dictionary<uint, int>();
+        var all = container.GetStrokes();
+        for (int i = 0; i < all.Count; i++) index[all[i].Id] = i;
+        var words = new List<ReadWord>();
+        var read = await chosen.RecognizeAsync(container, InkRecognitionTarget.All).AsTask(ct).ConfigureAwait(false);
+        PinLoadedInkingModules();
+        for (int w = 0; w < read.Count; w++)
         {
-            // A new recognizer for every line, because it refuses to read a second time.
-            var chosen = (language is null ? null : Choose(language)) ?? new InkRecognizerContainer();
-            var builder = new InkStrokeBuilder();
-            var container = new InkStrokeContainer();
-            foreach (var s in ink) container.AddStroke(builder.CreateStrokeFromInkPoints(Thin(s), Matrix3x2.Identity));
-            var index = new Dictionary<uint, int>();
-            var all = container.GetStrokes();
-            for (int i = 0; i < all.Count; i++) index[all[i].Id] = i;
-            var words = new List<ReadWord>();
-            var read = await chosen.RecognizeAsync(container, InkRecognitionTarget.All).AsTask(ct).ConfigureAwait(false);
-            PinLoadedInkingModules();
-            for (int w = 0; w < read.Count; w++)
-            {
-                var texts = read[w].GetTextCandidates();
-                var candidates = new List<string>();
-                for (int i = 0; i < texts.Count; i++) if (!string.IsNullOrWhiteSpace(texts[i])) candidates.Add(texts[i]);
-                var strokes = read[w].GetStrokes();
-                var parts = new List<int>();
-                for (int i = 0; i < strokes.Count; i++) if (index.TryGetValue(strokes[i].Id, out int at)) parts.Add(at);
-                if (candidates.Count > 0 && parts.Count > 0) words.Add(new ReadWord(parts.ToArray(), candidates.ToArray()));
-            }
-            return words;
+            var texts = read[w].GetTextCandidates();
+            var candidates = new List<string>();
+            for (int i = 0; i < texts.Count; i++) if (!string.IsNullOrWhiteSpace(texts[i])) candidates.Add(texts[i]);
+            var strokes = read[w].GetStrokes();
+            var parts = new List<int>();
+            for (int i = 0; i < strokes.Count; i++) if (index.TryGetValue(strokes[i].Id, out int at)) parts.Add(at);
+            if (candidates.Count > 0 && parts.Count > 0) words.Add(new ReadWord(parts.ToArray(), candidates.ToArray()));
         }
-        finally { s_winInkGate.Release(); }
+        return words;
     }
 
     private static InkRecognizerContainer? Choose(string language)

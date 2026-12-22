@@ -166,6 +166,8 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     private bool IsBatterySaver => LowLatencyRules.IsBatterySaver(_lowLatencyMode);
     private bool UsesTimerPacing => LowLatencyRules.UsesTimerPacing(_lowLatencyMode);
     private long _lastPresentTicks;
+    /// <summary>The frame being drawn is the pacer's own; and the last one shown was.</summary>
+    private bool _inPacedFrame, _lastPresentInSlot;
     private long _pendingInputTicks;
     private long _lastAnimTicks;
     private bool _dark, _trueBlack;
@@ -311,7 +313,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
             {
                 bool paced = _pacedRenderPending;
                 _pacedRenderPending = false;
-                if (paced || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || HasTouchpadPending) RenderNow();
+                if (paced || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || HasTouchpadPending)
+                {
+                    _inPacedFrame = true;
+                    try { RenderNow(); }
+                    finally { _inPacedFrame = false; }
+                }
                 else if (_touchpadActive) RequestAnimationFrame(); // tracker gesture: keep ticking every refresh, even between steps
             };
             // Low priority guarantees ALL pending Normal-priority InputPointerSource hardware events drain & coalesce first
@@ -1661,6 +1668,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
 
         long presented = Stopwatch.GetTimestamp();
         _lastPresentTicks = presented;
+        _lastPresentInSlot = _inPacedFrame;
         if (Diagnostics.FrameLog.On)
         {
             var what = (_mode == Mode.Ink ? FrameActivity.Ink : _mode == Mode.Erase ? FrameActivity.Erase : 0)
@@ -1703,7 +1711,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     /// <summary>The next step of an animation (a fling), drawn at the next paced frame slot rather than spinning.</summary>
     private void RequestAnimationFrame()
     {
-        if (_pacer is not null && !_presentPaced) _pacer.Request(TargetFps, UsesTimerPacing, _lastPresentTicks);
+        if (_pacer is not null && !_presentPaced) _pacer.Request(TargetFps, UsesTimerPacing, _lastPresentInSlot ? 0 : _lastPresentTicks);
         else RequestRender();
     }
 

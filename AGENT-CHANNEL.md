@@ -1250,3 +1250,31 @@ New `tests\Nib.Core.Tests\NativeParityTests.cs` (both tests fail on the old DLL)
   - `--startup 5`: 798 ms median (matching morning Off 795-832 ms in current power state), 196 MB private RAM.
   - `--drawing --theme light --low-latency 75`: passed all 8 nibs, hover 4-120 ms, finger taps, stroke/pixel erasers (pen & finger), eraser end & side button; remainder of `--drawing` & `--closing 10` (runs 1-4 clean) stopped at run 5 when another window took foreground.
 - **Locks released.**
+
+### [2026-12-22 00:13] Claude: handwriting lock-up fix, and building with the .NET 11 SDK
+**Did:** (Ivaylo asked for both; not committed, not installed)
+- `Services\Handwriting.cs`: every call into Windows' handwriting goes through `AskWindows`. It holds the gate, waits 10 s per try (3 tries, time in the queue not counted) and always opens the gate again, so one call that never returns no longer blocks all later reading. `Languages()` waits 3 s at most (the UI thread calls it); a late answer is kept for the next call.
+- `MainWindow.Settings.cs`: the chosen handwriting language stays in the list when Windows is late, or closing Settings would have reset it.
+- `global.json`: `rollForward` is `major` (was `latestFeature`). This PC only has SDK 11.0.101 since 19 Dec; an installed .NET 10 SDK is still used first. Target frameworks unchanged.
+
+**Found:** Release x64 build inside the repo: 0 warnings, 0 errors. `Nib.Core.Tests` Release: 634/634 passed. Windowless check of the real `Handwriting.cs` with a request that never answers: list back after 3.0 s, gave up after 31.8 s, next request answered; real recognition still reads test ink. Not run: Native AOT publish, `--ui-check`, `Nib.PerfRunner` (Ivaylo allows background tests only for now).
+
+**Next / asks:** Known and left as is: `HandwritingIndex` still stores a failed read as "no words", and `FramePacer.WaitTimerPaced` adds drawing time to each period. **Locks released.**
+
+### 2026-12-22 13:09 — Claude (local)
+**Did** (uncommitted, not installed):
+- `src/Nib.Native/src/outline.rs` (new): Rust port of `OutlineMerger.cs`, writes finished `ID2D1PathGeometry` objects (`nib_build_paths`). `NativePaths.cs` wraps them for Win2D; `StrokeGeometryBuilder` uses them for any `IPathRunSink` with a factory. Falls back to `OutlineMerger` + `CanvasPathBuilder` when the DLL is older or Direct2D refuses. **Change `outline.rs` and `OutlineMerger.cs` together** (`NativeParityTests.Outlines_are_joined_like_the_managed_code`). The active stroke is unchanged.
+- `HandwritingIndex` + `ReadRetries` (new): a failed read keeps the page's old words and is tried again after 1 and 4 minutes, then when the page changes or Nib restarts.
+- `FramePacer` + `LowLatencyRules.NextSlot`: timer-paced frames (75/150/200 %) keep fixed slots, so drawing time is no longer added to each period. A frame drawn at once for input restarts the slots.
+- `nib_native.dll` rebuilt.
+
+**Found:** tests 638/638; AOT publish fine; full `--ui-check` on the AOT build, notes copy: 163 ok, 0 failed. Ink pictures (light, dark, OLED) identical to the old build byte for byte. Largest page, 3 runs each: outlines 140-145 -> 94-98 ms (1 worker), 49-52 -> 33-35 ms (4 workers), with tessellation 1057-1062 -> 1003-1021 ms. Pacer alone at 120 Hz with 0.3/1.5/3 ms of drawing: 107/95/83 -> 120/120/120 fps.
+
+**Next / asks:** `Nib.PerfRunner` (pen, touch, scrolling) could not run: the PC was locked. **Locks released.**
+
+### 2026-12-22 13:58 — Claude (local)
+**Found:** `Nib.PerfRunner` with an unlocked PC, AOT builds from before and after the changes above, notes copy, 200 % mode, 60 Hz panel on battery.
+- `--drawing`: all checks passed (three-finger tap skipped, Windows keeps it).
+- `--frames`: no step got slower. Touchpad scroll, 12 rounds each: missed refreshes 3.4 % before, 2.4 % after. "Second page: touchpad" and "flicks" failed in both builds, not looked into.
+- The 200 % mode still draws about 60 frames a second in most motion, in both builds: `Present(0)` waits for the refresh there, so the timer is not used. A maximum frame latency of 2 changed nothing. Where Present does not wait (pen after a pause) it went from 96 to 107-112.
+**Did:** committed and installed at Ivaylo's word.

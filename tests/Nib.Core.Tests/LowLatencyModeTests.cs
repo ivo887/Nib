@@ -145,4 +145,28 @@ public sealed class LowLatencyModeTests
         Assert.InRange(DeviceTuner.AutoPredictionMs(60, LowLatencyMode.BatterySaver75), 0f, DeviceTuner.MaxPredictionMs);
         Assert.InRange(DeviceTuner.AutoPredictionMs(120, LowLatencyMode.BatterySaver75), 0f, DeviceTuner.MaxPredictionMs);
     }
+
+    [Fact]
+    public void Drawing_time_does_not_slow_the_frame_rate()
+    {
+        const long period = 8333;
+        long now = 1_000_000, slot = 0;
+        for (int i = 0; i < 1000; i++)
+        {
+            slot = LowLatencyRules.NextSlot(slot, i == 0 ? now : 0, now, period); // the first follows a frame drawn at once
+            Assert.True(slot >= now);
+            now = slot + 300 + i % 5 * 900; // woke a little late, then drew
+        }
+        Assert.Equal(1_000_000 + 1000 * period, slot);
+    }
+
+    [Fact]
+    public void Missed_slots_are_skipped_and_input_frames_restart_them()
+    {
+        Assert.Equal(1300, LowLatencyRules.NextSlot(last: 1000, offSlot: 0, now: 1250, period: 100)); // one slow frame: no burst
+        Assert.Equal(1200, LowLatencyRules.NextSlot(last: 1000, offSlot: 0, now: 1200, period: 100));
+        Assert.Equal(1180, LowLatencyRules.NextSlot(last: 1000, offSlot: 1080, now: 1090, period: 100)); // a full period after it
+        Assert.Equal(1100, LowLatencyRules.NextSlot(last: 1000, offSlot: 900, now: 1010, period: 100)); // older than the last slot
+        Assert.Equal(1100, LowLatencyRules.NextSlot(last: 0, offSlot: 0, now: 1000, period: 100));
+    }
 }

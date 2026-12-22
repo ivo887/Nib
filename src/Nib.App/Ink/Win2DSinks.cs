@@ -121,7 +121,7 @@ internal sealed class StrokeVisual : IDisposable
 /// non-zero fill rule, which unions them exactly (see <see cref="StrokeGeometryBuilder"/>).
 /// Circles become two arcs, so they stay perfectly round at any zoom.
 /// </summary>
-internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
+internal sealed class Win2DRunSink : IPathRunSink, IPathSink
 {
     private readonly ICanvasResourceCreator _creator;
     private CanvasPathBuilder? _builder;
@@ -132,6 +132,18 @@ internal sealed class Win2DRunSink : IStrokeRunSink, IPathSink
     private readonly List<StrokeRun> _runs = new(2);
 
     public Win2DRunSink(ICanvasResourceCreator creator) => _creator = creator;
+
+    private NativePaths? _native;
+
+    /// <summary>Only for strokes that are kept: the one being written is drawn as it comes and is not joined.</summary>
+    public nint Factory => Immediate is null && !TrackBounds ? (_native ??= NativePaths.For(_creator.Device)).Factory : 0;
+
+    public bool AddPaths(ReadOnlySpan<StrokeRun> runs, ReadOnlySpan<nint> paths)
+    {
+        if (!_native!.Wrap(paths, _geometries)) return false;
+        foreach (var run in runs) _runs.Add(run);
+        return true;
+    }
 
     /// <summary>When set, each finished run is drawn immediately instead of collected (active stroke).</summary>
     public Action<CanvasGeometry, StrokeRun>? Immediate { get; set; }

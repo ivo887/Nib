@@ -62,6 +62,14 @@ internal static unsafe class NibNative
     }
 
     [StructLayout(LayoutKind.Sequential)]
+    internal struct NativePathResult
+    {
+        public NativeStrokeRun* Runs;
+        public nint* Paths;
+        public int Count;
+    }
+
+    [StructLayout(LayoutKind.Sequential)]
     internal struct NativeGeomResult
     {
         public NativeStrokeRun* Runs;
@@ -173,6 +181,22 @@ internal static unsafe class NibNative
         }
     }
 
+    /// <summary>Added later than the rest, like <see cref="HasDarkPicture"/>.</summary>
+    internal static readonly bool HasPaths = CheckPaths();
+
+    private static bool CheckPaths()
+    {
+        if (!IsAvailable) return false;
+        try
+        {
+            return nib_build_paths(null, null, 0, 0).Count < 0;
+        }
+        catch
+        {
+            return false;
+        }
+    }
+
     internal static readonly bool HasDense = CheckDense();
 
     private static bool CheckDense()
@@ -221,6 +245,19 @@ internal static unsafe class NibNative
 
     [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
     internal static extern NativeGeomResult nib_build_stroke_geometry(
+        NativePenParams* penParams,
+        InkPoint* points,
+        int pointCount);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern NativePathResult nib_build_paths(
+        NativePenParams* penParams,
+        InkPoint* points,
+        int pointCount,
+        nint factory);
+
+    [DllImport(DllName, CallingConvention = CallingConvention.Cdecl)]
+    internal static extern NativeGeomResult nib_build_joined(
         NativePenParams* penParams,
         InkPoint* points,
         int pointCount);

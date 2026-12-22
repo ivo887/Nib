@@ -2,6 +2,7 @@ using System;
 using System.Diagnostics;
 using System.Runtime.InteropServices;
 using System.Threading;
+using Nib.Core.Model;
 
 namespace Nib.App.Platform;
 
@@ -46,8 +47,8 @@ internal sealed class FramePacer : IDisposable
     private Source _timerSource = Source.Timer;
     private volatile bool _wanted, _disposed, _useTimer;
     private double _refreshHz = 60;
-    private long _anchorTicks;
-    private long _nextDeadlineTicks;
+    private long _offSlotTicks;
+    private long _slotTicks;
     private long _lastTick;
     private int _fastReturns;
     private int _fastTimerReturns;
@@ -56,19 +57,20 @@ internal sealed class FramePacer : IDisposable
     public FramePacer(Action onFrame) => _onFrame = onFrame;
 
     /// <summary>Asks for one call of the frame callback at the next display frame. Call again from each paced frame to keep animating.</summary>
-    public void Request(double refreshHz) => Request(refreshHz, useTimer: false, anchorTicks: 0);
+    public void Request(double refreshHz) => Request(refreshHz, useTimer: false);
 
     /// <summary>
     /// Asks for one call of the frame callback at the next frame slot. When <paramref name="useTimer"/> is true,
     /// bypasses the 1× compositor clock and phase-locks a high-resolution waitable timer to <paramref name="targetHz"/>
     /// (e.g. 75% battery saver, or 150%/200% low latency). Sleeps on an event when idle (0% CPU).
     /// </summary>
-    public void Request(double targetHz, bool useTimer, long anchorTicks = 0)
+    /// <param name="offSlotTicks">When the last frame was shown, if it was not one of the pacer's own; otherwise 0.</param>
+    public void Request(double targetHz, bool useTimer, long offSlotTicks = 0)
     {
         if (_disposed) return;
         if (targetHz > 0) Volatile.Write(ref _refreshHz, targetHz);
         _useTimer = useTimer;
-        if (anchorTicks > 0) Volatile.Write(ref _anchorTicks, anchorTicks);
+        if (offSlotTicks > 0) Volatile.Write(ref _offSlotTicks, offSlotTicks);
         _wanted = true;
         if (_thread is null)
         {
@@ -90,7 +92,6 @@ internal sealed class FramePacer : IDisposable
         while (!_disposed)
         {
             _wake.WaitOne();
-            _nextDeadlineTicks = 0; // fresh phase when waking from idle
             while (_wanted && !_disposed)
             {
                 _wanted = false;
@@ -112,7 +113,7 @@ internal sealed class FramePacer : IDisposable
             WaitTimerPaced(period);
             return;
         }
-        _nextDeadlineTicks = 0;
+        _slotTicks = 0;
         if (_source == Source.CompositorClock)
         {
             try
@@ -148,23 +149,10 @@ internal sealed class FramePacer : IDisposable
         long freq = Stopwatch.Frequency;
         long periodTicks = Math.Max(1, (long)Math.Round(periodMs * freq / 1000.0));
         long now = Stopwatch.GetTimestamp();
-        long anchor = Interlocked.Exchange(ref _anchorTicks, 0);
+        // The slots go on between requests (each frame asks for the next one), so drawing time doesn't stretch the period.
+        _slotTicks = LowLatencyRules.NextSlot(_slotTicks, Interlocked.Exchange(ref _offSlotTicks, 0), now, periodTicks);
 
-        if (_nextDeadlineTicks == 0 || (anchor > 0 && anchor > _nextDeadlineTicks - periodTicks))
-        {
-            _nextDeadlineTicks = (anchor > 0 ? anchor : now) + periodTicks;
-        }
-        else
-        {
-            _nextDeadlineTicks += periodTicks;
-        }
-        if (_nextDeadlineTicks < now)
-        {
-            // Fell behind: resync to a fresh slot instead of firing back-to-back catch-up ticks.
-            _nextDeadlineTicks = now + periodTicks;
-        }
-
-        double remainingMs = (_nextDeadlineTicks - now) * 1000.0 / freq;
+        double remainingMs = (_slotTicks - now) * 1000.0 / freq;
         if (remainingMs >= 0.4)
         {
             if (_timerSource == Source.Timer && !WaitTimer(remainingMs)) _timerSource = Source.Sleep;

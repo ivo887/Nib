@@ -109,6 +109,18 @@ public static class LowLatencyRules
     public static double FramePeriodMs(double refreshHz, LowLatencyMode mode) =>
         1000.0 / TargetFps(refreshHz, mode);
 
+    /// <summary>
+    /// When the next paced frame is due. Frame slots lie one period apart, counted from the last slot, so the time a frame takes
+    /// to draw is not added to the period. Slots that were missed are skipped: no frames in a burst to catch up.
+    /// </summary>
+    /// <param name="last">The last slot, or 0 when there was none.</param>
+    /// <param name="offSlot">When a frame was last shown outside the slots (input draws at once), or 0: the slots continue from it.</param>
+    public static long NextSlot(long last, long offSlot, long now, long period)
+    {
+        long next = offSlot > last ? offSlot + period : last > 0 ? last + period : now + period;
+        return next >= now ? next : next + (now - next + period - 1) / period * period;
+    }
+
     public static string Describe(LowLatencyMode mode, double refreshHz)
     {
         double fps = TargetFps(refreshHz, mode);

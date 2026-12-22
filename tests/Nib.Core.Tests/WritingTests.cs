@@ -160,4 +160,29 @@ public class WritingTests
         Assert.Equal(Enumerable.Range(0, 6), split.SelectMany(s => s.Strokes));
         Assert.Null(new LineReader(LetterNet.Shared, _ => false).Split(ink, "", LineFrame.Of(ink)));
     }
+
+    [Fact]
+    public void A_page_that_could_not_be_read_is_tried_again_later_but_not_forever()
+    {
+        var r = new Nib.Core.Writing.ReadRetries();
+        long now = 0;
+        Assert.True(r.IsDue(7, 100, now));
+        Assert.Null(r.NextIn(now));
+        for (int i = 1; i < Nib.Core.Writing.ReadRetries.Tries; i++)
+        {
+            r.Failed(7, 100, now);
+            Assert.False(r.IsDue(7, 100, now));
+            Assert.True(r.IsDue(8, 100, now)); // the others don't wait for it
+            now += r.NextIn(now)!.Value;
+            Assert.True(r.IsDue(7, 100, now));
+        }
+        r.Failed(7, 100, now);
+        Assert.False(r.IsDue(7, 100, now + 100_000_000));
+        Assert.Null(r.NextIn(now));
+        Assert.True(r.IsDue(7, 101, now)); // changed since
+        r.Failed(7, 101, now);
+        Assert.NotNull(r.NextIn(now));
+        r.Succeeded(7);
+        Assert.Equal(0, r.Count);
+    }
 }

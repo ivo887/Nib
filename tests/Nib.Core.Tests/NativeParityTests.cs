@@ -60,4 +60,56 @@ public sealed class NativeParityTests
             Assert.Equal(MathF.Round(pts[i].TiltX * 10f) * 0.1f, back[i].TiltX);
         }
     }
+
+    /// <summary>Every call a sink gets, optionally joined by the C# code first.</summary>
+    private sealed class CallSink(bool join) : IStrokeRunSink, IPathSink
+    {
+        private readonly OutlineMerger _merger = new();
+        public readonly List<(char Call, float X, float Y, float R)> Calls = new();
+        public IPathSink BeginRun(in StrokeRun run) { Calls.Add(('r', run.FillColor, run.Strength, run.Multiply ? 1 : 0)); return join ? _merger.Begin(this) : this; }
+        public void EndRun() { if (join) _merger.Finish(); }
+        public void BeginFigure(float x, float y) => Calls.Add(('b', x, y, 0));
+        public void LineTo(float x, float y) => Calls.Add(('l', x, y, 0));
+        public void EndFigure() => Calls.Add(('e', 0, 0, 0));
+        public void AddCircle(float cx, float cy, float r) => Calls.Add(('c', cx, cy, r));
+    }
+
+    [Fact]
+    public void Outlines_are_joined_like_the_managed_code()
+    {
+        Assert.True(Nib.Core.Native.NibNative.HasPaths);
+        var rnd = new Random(11);
+        foreach (var kind in Enum.GetValues<PenKind>())
+        foreach (float width in new[] { 0.3f, 1.2f, 4f, 18f })
+        {
+            var (_, dyn) = PenPreset.DefaultsFor(kind);
+            for (int shape = 0; shape < 5; shape++)
+            {
+                var pts = new InkPoint[shape == 0 ? 1 : 160];
+                float x = 100, y = 100;
+                for (int i = 0; i < pts.Length; i++)
+                {
+                    float t = i * 0.12f;
+                    (x, y) = shape switch
+                    {
+                        1 => (100 + i * 1.7f, 100 + 12 * MathF.Sin(t * 2)),
+                        2 => (100 + 6 * MathF.Cos(t * 5), 100 + 6 * MathF.Sin(t * 5)), // turns tighter than a wide nib
+                        3 => (100 + (i / 10 % 2 == 0 ? i % 10 : 10 - i % 10) * 4f, 100 + i * 0.05f), // back and forth over itself
+                        _ => (x + (rnd.NextSingle() - 0.5f) * 5, y + (rnd.NextSingle() - 0.5f) * 5),
+                    };
+                    pts[i] = new InkPoint(x, y, 0.5f + 0.5f * MathF.Sin(t), 40 * MathF.Sin(t * 0.7f), 30 * MathF.Cos(t), -1, i * 5);
+                }
+                var s = new Stroke(1, 1, kind, 0xFF1E3A5F, width, dyn, StrokeFlags.HasPressure | StrokeFlags.HasTilt, pts);
+                CallSink managed = new(join: true), native = new(join: false);
+                new StrokeGeometryBuilder().Build(s, managed);
+                StrokeGeometryBuilder.BuildJoined(s, native);
+                Assert.True(managed.Calls.Count == native.Calls.Count, $"{kind} {width} shape {shape}: {managed.Calls.Count} calls, {native.Calls.Count} native");
+                for (int i = 0; i < native.Calls.Count; i++)
+                {
+                    var (m, n) = (managed.Calls[i], native.Calls[i]);
+                    Assert.True(m.Call == n.Call && MathF.Abs(m.X - n.X) < 1e-3f && MathF.Abs(m.Y - n.Y) < 1e-3f && MathF.Abs(m.R - n.R) < 1e-3f, $"{kind} {width} shape {shape} call {i}: {m} {n}");
+                }
+            }
+        }
+    }
 }
