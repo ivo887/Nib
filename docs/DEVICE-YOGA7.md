@@ -18,7 +18,7 @@ that the tuning works.
 | Touchpad | I²C Precision Touchpad | Two-finger scroll and pinch over the page are run by **Windows itself** in an `InteractionTracker` (`Platform\TouchpadGestureBridge.cs`), as in Edge, then applied 1:1 once per display refresh. The page's own input source takes only pen and touch (a touchpad is a mouse-kind pointer, and with mouse on that source Windows turned the pan into a laggy stream of wheel messages, with beeps). Mouse input reaches the page through XAML instead. While the fingers move, the ink thread stays on the performance cores, and the scrollbars and minimap update when the gesture ends. |
 | Form factor | 360° convertible | **Tablet posture** (keyboard folded back) switches the toolbar to 48-pixel touch-sized buttons. Laptop posture returns it to 40 pixels. The touch keyboard and rotation were already handled. |
 
-You can see what Nib detected in **Settings → This device**. The debug overlay (Ctrl+Alt+Shift+F12)
+You can see what Nib detected in **Settings → Performance → This device**. The debug overlay (Ctrl+Alt+Shift+F12)
 shows the prediction in use and the live performance-mode state.
 
 The defaults chosen from the device (barrel button = lasso, pure black dark pages) apply only the first
@@ -76,7 +76,7 @@ Run the perf gate with the tuned build, once plugged in and once on battery save
 
 ## 5. Checks on the device
 
-- [ ] **Settings → This device** names the Yoga 7 2-in-1 14ILL10 and shows the right panel (resolution,
+- [ ] **Settings → Performance → This device** names the Yoga 7 2-in-1 14ILL10 and shows the right panel (resolution,
   refresh rate, OLED), the pen with 4096 pressure levels (and tilt for the Yoga Pen), and the CPU as
   4 performance + 4 efficiency logical processors.
 - [ ] Debug overlay: hovering the pen shows *performance mode on, high refresh requested, ink thread on

@@ -12,7 +12,7 @@ C# 14 · WinUI 3 (Windows App SDK 2.6.5) · .NET 10 · Win2D · SQLite · Rust (
 - [Build from source](#build-from-source)
 - [Using Nib](#using-nib)
 - [Appearance](#appearance)
-- [Performance profiles](#performance-profiles)
+- [Performance](#performance)
 - [Settings](#settings)
 - [Keyboard shortcuts](#keyboard-shortcuts)
 - [Command-line options](#command-line-options)
@@ -208,9 +208,9 @@ Everything here is in **Settings › Appearance** and applies live.
 | **App theme** | Follow Windows, Light or Dark. |
 | **Accent color** | **Windows accent color** (default; leans a little toward the wallpaper), **Wallpaper colors**, or a **Custom color** from the color picker. It applies to both visual styles. With Wallpaper or Custom, the top bar takes a wash of the chosen color so it blends with the side menu. |
 | **Visual style** | **Automatic** (Aurora with the Immersive profile, Fluent otherwise), **Fluent** or **Aurora**. Ultra Fast always shows Fluent. |
-| **Window material** | Mica, Mica Alt, Acrylic or a solid color (Fluent only; Aurora brings its own backdrop). |
 | **Dark pages** | Show pages inverted in the dark theme (exports keep the real colors), optionally on pure black for OLED panels. |
-| **Animations** | A master switch, plus pane transitions, overlays, smooth canvas zoom and scroll, and press feedback, at Snappy, Normal or Relaxed pace. |
+
+Window material and animations are in **Settings › Performance**, with everything else that costs speed or power.
 
 ### Fluent
 
@@ -237,7 +237,25 @@ Mica, and puts accent indicators where Windows does.
 - **Accessible motion:** touch never moves the light or lifts controls. With Windows' *Animation effects* off, the
   light stays still and nothing lifts. With *Transparency effects* off, surfaces turn solid.
 
-## Performance profiles
+## Performance
+
+Every option that trades speed, battery and visuals is in **Settings › Performance**. **Mode** sets them together:
+
+| Mode | Profile | Frame rate | Boost while writing | Animations |
+|---|---|---|---|---|
+| **Automatic** (default) | Auto | Standard (100%) | On | On |
+| **Fastest ink** | Auto | Ultra-low latency (200%) | On | On |
+| **Save battery** | Ultra Fast | Battery saver (75%) | Off | Off |
+| **Richest visuals** | Immersive | Standard (100%) | On | On |
+
+Every mode uses automatic stroke prediction. You can still change each option below the mode, which then reads **Custom**.
+An option that has no effect with the others is greyed out, with the reason next to it.
+
+**Visual effects** on the same page holds the window material (Mica, Mica Alt, Acrylic or a solid color; Aurora brings its
+own backdrop) and the animations: a master switch, plus pane transitions, overlays, smooth page zoom and scroll, and
+button feedback, at Snappy, Normal or Relaxed pace. **This device** shows the detected hardware and the resulting tuning.
+
+### Profiles
 
 **Settings › Performance › Profile.** Ink latency is the top priority in every profile.
 
@@ -253,7 +271,7 @@ near. Stroke prediction adapts to the display's refresh rate and frame-rate mode
 
 ### Frame rate & power modes
 
-**Settings › Performance › Frame rate / power mode.** Every mode stays at **0% CPU when idle**.
+**Settings › Performance › Frame rate.** Every mode stays at **0% CPU when idle**.
 
 | Mode | Target FPS (60 / 120 Hz) | What it does |
 |---|---|---|
@@ -269,15 +287,15 @@ a 60 Hz screen, most scrolling, zooming and steady writing stays near 60 FPS in 
 
 | Section | What's there |
 |---|---|
-| **Performance** | Profile, boost while writing, frame rate / power mode (75% / 100% / 150% / 200%), stroke prediction, debug overlay. |
+| **Performance** | One mode for everything, then profile, frame rate (75% / 100% / 150% / 200%), boost while writing, stroke prediction, window material, animations, the detected device with its active tuning, debug overlay (see [Performance](#performance)). |
 | **Pen & Tilt** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips, handwriting search and its language. |
 | **Pointer** | Style (nib outline, dot, crosshair, ring, none), size, color, opacity, thickness, center dot, show while drawing, and the Windows cursor over the page. |
 | **Touch** | Draw with finger, palm rejection delay and size, two- and three-finger taps. |
 | **Workspace** | Toolbar position, button size, buttons and their order, side menu side, pinned side menu, section tabs, minimap. |
-| **Appearance** | Theme, accent color, visual style, window material, dark pages, animations (see [Appearance](#appearance)). |
+| **Appearance** | Theme, accent color, visual style, dark pages (see [Appearance](#appearance)). |
 | **Saving & Export** | Notebook folder, backup and restore, automatic backups, how long the recycle bin keeps things, export format, PNG resolution, paper pattern, save location. |
 | **Shortcuts** | Click a box and press the new key combination; duplicates are refused. |
-| **Device** | The detected display, pen and CPU, the active tuning and the prediction horizon. |
+| **About** | Version and data folder. |
 
 ## Keyboard shortcuts
 

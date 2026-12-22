@@ -307,6 +307,79 @@ public sealed partial class MainWindow
         report.AppendLine($"  pointer choices: {string.Join(" | ", combos)} (stored color mode: {Settings.Pointer.ColorMode})");
     }
 
+    /// <summary>Settings > Performance: a mode sets every option, changing an option makes it Custom, and Save keeps the choice.</summary>
+    private async Task CheckPerformanceTabAsync(Func<string, Task> shot, Action<string, bool> check)
+    {
+        var before = PerformanceOptions.From(Settings);
+        var found = new List<FrameworkElement>();
+        void Walk(DependencyObject d)
+        {
+            if (d is ComboBox or ToggleSwitch or ScrollViewer or Button) found.Add((FrameworkElement)d);
+            for (int i = 0, n = VisualTreeHelper.GetChildrenCount(d); i < n; i++) Walk(VisualTreeHelper.GetChild(d, i));
+        }
+        async Task<Task> OpenAsync()
+        {
+            var open = SettingsDialogAsync("Performance");
+            await Task.Delay(750);
+            found.Clear();
+            var popups = VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot);
+            for (int i = 0; i < popups.Count; i++) if (popups[i].Child is { } c) Walk(c);
+            return open;
+        }
+        ComboBox Combo(string first) => found.OfType<ComboBox>().First(c => c.Items.Count > 0 && c.Items[0] is string s && s.StartsWith(first, StringComparison.Ordinal));
+
+        foreach (var (style, theme) in new[] { (VisualStyle.Fluent, ThemeMode.Dark), (VisualStyle.Fluent, ThemeMode.Light), (VisualStyle.Glass, ThemeMode.Dark), (VisualStyle.Glass, ThemeMode.Light) })
+        {
+            UseLook(style, theme);
+            string look = $"{(style == VisualStyle.Glass ? "aurora" : "fluent")}-{theme}".ToLowerInvariant();
+            var open = await OpenAsync();
+            await shot($"performance-{look}-1");
+            var scroller = found.OfType<ScrollViewer>().Where(v => v.ScrollableHeight > 0).OrderByDescending(v => v.ScrollableHeight).First();
+            scroller.ChangeView(null, 430, null, disableAnimation: true);
+            await Task.Delay(300);
+            await shot($"performance-{look}-2");
+            scroller.ChangeView(null, scroller.ScrollableHeight, null, disableAnimation: true);
+            await Task.Delay(300);
+            await shot($"performance-{look}-3");
+            HideDialogs();
+            await open;
+            await Task.Delay(150);
+        }
+
+        UseLook(VisualStyle.Fluent, ThemeMode.Dark);
+        foreach (var mode in PerformancePresets.All)
+        {
+            var open = await OpenAsync();
+            var modes = Combo("Automatic (rec");
+            modes.SelectedIndex = Array.IndexOf(PerformancePresets.All, mode);
+            await Task.Delay(150);
+            await shot($"performance-mode-{mode}".ToLowerInvariant());
+            check($"mode {mode} stays chosen", modes.SelectedIndex == Array.IndexOf(PerformancePresets.All, mode));
+            var save = found.OfType<Button>().First(b => b.Name == "PrimaryButton");
+            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(save)).Invoke();
+            await open;
+            await Task.Delay(300);
+            check($"mode {mode} is saved with all its options", PerformanceOptions.From(Settings) == PerformancePresets.Options(mode));
+        }
+        {
+            var open = await OpenAsync(); // Richest visuals is on
+            Combo("Auto (hardware").SelectedIndex = (int)PerformanceProfile.Balanced;
+            await Task.Delay(150);
+            check("changing one option shows Custom", Combo("Automatic (rec").SelectedIndex == -1);
+            await shot("performance-mode-custom");
+            Combo("Auto (hardware").SelectedIndex = (int)PerformanceProfile.Immersive;
+            await Task.Delay(150);
+            check("changing it back shows the mode again", Combo("Automatic (rec").SelectedIndex == Array.IndexOf(PerformancePresets.All, PerformancePreset.RichestVisuals));
+            HideDialogs();
+            await open;
+            check("Cancel changes nothing", PerformanceOptions.From(Settings) == PerformancePresets.Options(PerformancePreset.RichestVisuals));
+        }
+        (Settings.PerformanceProfile, Settings.LowLatencyMode, Settings.PerformanceModeWhileWriting, Settings.AutoPrediction) = (before.Profile, before.FrameRate, before.BoostWhileWriting, before.AutoPrediction);
+        Settings.Animations = Settings.Animations with { Enabled = before.Animations };
+        ApplyDeviceTuning();
+        ApplyBackdrop();
+    }
+
     private void HideDialogs()
     {
         var popups = VisualTreeHelper.GetOpenPopupsForXamlRoot(Root.XamlRoot);

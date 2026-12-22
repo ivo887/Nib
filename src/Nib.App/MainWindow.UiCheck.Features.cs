@@ -77,6 +77,7 @@ public sealed partial class MainWindow
         string? part = Environment.GetEnvironmentVariable("NIB_UI_PART");
         if (part is { Length: > 0 })
         {
+            if (part == "performance") await CheckPerformanceTabAsync(Shot, Check);
             if (part == "grab") await CheckGrabbingAsync(folder, sec.Id, Shot, Check);
             if (part == "ruler") await CheckRulerAsync(folder, sec.Id, Shot, Check);
             if (part == "links") await CheckLinksAsync(sec.Id, found.Id, Shot, Check);
@@ -124,6 +125,7 @@ public sealed partial class MainWindow
         await CheckTextFormatAsync(found.Id, report, Shot, Check);
         await CheckPressureCurveAsync(Shot);
         await CheckCardsAsync(folder, sec.Id, Shot, Check);
+        await CheckPerformanceTabAsync(Shot, Check);
         await CheckGrabbingAsync(folder, sec.Id, Shot, Check);
         await CheckRulerAsync(folder, sec.Id, Shot, Check);
         await CheckLibraryAsync(folder, sec.Id, Shot, Check);

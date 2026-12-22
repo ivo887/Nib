@@ -21,7 +21,8 @@ namespace Nib.App;
 
 /// <summary>
 /// Reordered, searchable Settings dialog:
-/// Performance · Pen &amp; Tilt · Pointer · Touch · Workspace · Appearance · Saving &amp; Export · Shortcuts · Device.
+/// Performance · Pen &amp; Tilt · Pointer · Touch · Workspace · Appearance · Saving &amp; Export · Shortcuts · About.
+/// Everything that trades speed, power and visuals is on Performance: one mode sets all of it, each option can be changed below.
 /// Every setting card can be found via live cross-section search while keeping live control bindings intact.
 /// </summary>
 public sealed partial class MainWindow
@@ -36,7 +37,7 @@ public sealed partial class MainWindow
         "Appearance",
         "Saving & Export",
         "Shortcuts",
-        "Device",
+        "About",
     };
 
     private static readonly string[] SettingsGlyphs =
@@ -49,7 +50,7 @@ public sealed partial class MainWindow
         "\uE790", // Color / Appearance
         "\uE74E", // Save
         "\uE765", // Keyboard
-        "\uE7F8", // System / Device
+        "\uE946", // Info
     };
 
     private static int ResolveSettingsTab(string? openTab)
@@ -61,7 +62,7 @@ public sealed partial class MainWindow
         {
             "pen" or "tilt" => 1,
             "toolbar" or "layout" => 4,
-            "animations" => 5,
+            "animations" or "device" or "battery" => 0,
             "saving" or "export" => 6,
             _ => Math.Max(0, Array.FindIndex(SettingsTabs, t => t.Contains(openTab, StringComparison.OrdinalIgnoreCase))),
         };
@@ -207,7 +208,8 @@ public sealed partial class MainWindow
             });
             for (int i = 0; i < children.Length; i++)
             {
-                if (i > 0 && children[i] is Grid && children[i - 1] is Grid)
+                // A note between two rows belongs to the first one; it may be hidden, and the rows still need their divider.
+                if (children[i] is Grid && (i > 0 && children[i - 1] is Grid || i > 1 && children[i - 1] is TextBlock && children[i - 2] is Grid))
                     inner.Children.Add(new Rectangle { Height = 1, Fill = rowDivider, Margin = new Thickness(0, 1, 0, 1) });
                 inner.Children.Add(children[i]);
             }
@@ -235,6 +237,10 @@ public sealed partial class MainWindow
 
         // ===== 0. Performance =====
         var perfTab = Tab();
+        // Not one of the modes: nothing is selected and the box says "Custom".
+        var perfPreset = CompactCombo(PerformancePresets.All.Select(PerformancePresets.Name), 0);
+        perfPreset.PlaceholderText = PerformancePresets.Name(PerformancePreset.Custom);
+        AutomationProperties_SetName(perfPreset, "Performance mode");
         var perfProfile = CompactCombo(
             new[]
             {
@@ -244,7 +250,7 @@ public sealed partial class MainWindow
                 "Immersive (Aurora style, richest visuals)",
             },
             (int)s.PerformanceProfile);
-        var perfSummary = new TextBlock { Opacity = 0.78, TextWrapping = TextWrapping.Wrap, FontSize = 11.5, Margin = new Thickness(0, 4, 0, 0) };
+        var perfSummary = Hint("");
         var perfMode = CompactToggle(s.PerformanceModeWhileWriting);
         var pacingModes = new[] { LowLatencyMode.BatterySaver75, LowLatencyMode.Off, LowLatencyMode.Fps150, LowLatencyMode.Fps200 };
         int initialPacing = Array.IndexOf(pacingModes, s.LowLatencyMode);
@@ -255,24 +261,51 @@ public sealed partial class MainWindow
         LowLatencyMode SelectedPacing() => pacingModes[Math.Clamp(lowLatency.SelectedIndex, 0, pacingModes.Length - 1)];
         var autoPrediction = CompactToggle(s.AutoPrediction);
         var (predictionHost, prediction) = CompactSlider(0, 30, 1, s.PredictionMs, " ms");
-        prediction.IsEnabled = !s.AutoPrediction;
-        autoPrediction.Toggled += (_, _) => prediction.IsEnabled = !autoPrediction.IsOn;
         var debugToggle = CompactToggle(s.DebugOverlay);
 
-        Card(perfTab, 0, "Performance mode",
-            "performance ultra fast light resources speed ram vram battery lunar lake 256v 8250u uhd 620 cpu gpu",
-            SettingRow("Profile", "Select speed and memory budget", perfProfile),
-            perfSummary,
-            Hint("Ultra Fast disables backdrop blur, floating overlay translucency, UI animations and wallpaper decoding while keeping pen-to-pixel ink latency minimal. "
-                + "Immersive keeps every translucent surface on (even on battery saver) and switches the Automatic visual style to Aurora; ink latency is the same as Balanced."));
+        var backdrop = CompactCombo(new[] { "Mica (wallpaper tint)", "Mica Alt (richer tint)", "Acrylic (translucent)", "Solid color (lowest GPU)" }, (int)s.Backdrop);
+        var materialNote = Hint("");
+        var anim = s.Animations ?? new AnimationSettings();
+        var animEnabled = CompactToggle(anim.Enabled);
+        var animPanes = CompactToggle(anim.PaneTransitions);
+        var animOverlays = CompactToggle(anim.OverlaysAndPopups);
+        var animCanvas = CompactToggle(anim.CanvasMotion);
+        var animMicro = CompactToggle(anim.MicroInteractions);
+        var animSpeed = CompactCombo(new[] { "Snappy (120 ms)", "Normal (175 ms)", "Relaxed (250 ms)" }, (int)anim.Speed);
+        var animNote = Hint("The Ultra Fast profile turns animations off.");
+        var boostNote = Hint("Off while the frame rate is Battery saver.");
+        var deviceInfoText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.86, FontSize = 12, IsTextSelectionEnabled = true };
 
-        Card(perfTab, 0, "Ink latency & responsiveness",
-            "prediction latency p-core refresh rate drr 120hz boost writing performance low latency 150 200 fps frame rate oversample hz battery saver 75 eco power",
-            SettingRow("Boost while writing", "Raise display refresh rate and pin ink to P-cores", perfMode),
-            SettingRow("Frame rate / power mode", "75% battery saver, 100% standard, or 150%/200% low latency", lowLatency),
-            SettingRow("Auto stroke prediction", $"Adapt horizon to display ({DeviceTuner.AutoPredictionMs(_device.RefreshHz, s.LowLatencyMode):0} ms at {_device.RefreshHz:0} Hz)", autoPrediction),
-            SettingRow("Fixed prediction horizon", "0 ms disables lookahead prediction", predictionHost),
-            Hint("Battery saver (75%) enables EcoQoS, skips 120 Hz DRR boost, widens hover deadband, trims idle GPU surfaces after 3 s, and uses solid overlays & lean caches. 150% and 200% pace active frames with a high-res timer for minimal pen-to-screen latency. Idle CPU usage is 0% in every mode."));
+        Card(perfTab, 0, "Performance mode",
+            "performance mode preset automatic fastest ink save battery richest visuals custom speed power",
+            SettingRow("Mode", "Sets profile, frame rate, boost, prediction and animations together", perfPreset),
+            perfSummary);
+
+        Card(perfTab, 0, "Speed & power",
+            "performance profile ultra fast balanced immersive light resources speed ram vram cpu gpu prediction latency p-core refresh rate drr 120hz boost writing low latency 150 200 fps frame rate oversample hz battery saver 75 eco power",
+            SettingRow("Profile", "Memory, background work and how much the interface may use the GPU", perfProfile),
+            SettingRow("Frame rate", "An upper limit: Windows often holds Nib to the display's own rate", lowLatency),
+            SettingRow("Boost while writing", "Raise the display's refresh rate and keep ink on the fast CPU cores", perfMode),
+            boostNote,
+            SettingRow("Automatic stroke prediction", "Draws slightly ahead of the pen, matched to the display and frame rate", autoPrediction),
+            SettingRow("Prediction distance", "Used when automatic is off; 0 ms turns prediction off", predictionHost));
+
+        Card(perfTab, 0, "Visual effects",
+            "window material mica acrylic solid backdrop animation smooth motion transitions panes drawers overlays toast zoom scroll inertia micro speed snappy",
+            SettingRow("Window material", "Backdrop behind the window's bars and panels", backdrop),
+            materialNote,
+            SettingRow("Animations", "Smooth motion of the interface and the page", animEnabled),
+            animNote,
+            SettingRow("Panes & drawers", "Side menu, section tabs and settings", animPanes),
+            SettingRow("Overlays & popups", "Messages, selection bar, minimap and toolbar", animOverlays),
+            SettingRow("Page zoom & scroll", "Eased zoom steps, arrow keys and flings", animCanvas),
+            SettingRow("Button feedback", "Buttons press down; in Aurora also hover lift and pointer light", animMicro),
+            SettingRow("Animation speed", null, animSpeed));
+
+        Card(perfTab, 0, "This device",
+            $"device hardware tuning cpu gpu pen digitizer display oled refresh {_device.ModelName} {_device.CpuName}",
+            Hint("What Nib found, and what the options above make of it."),
+            deviceInfoText);
 
         Card(perfTab, 0, "Diagnostics",
             "debug overlay fps latency telemetry tilt readout",
@@ -744,7 +777,7 @@ public sealed partial class MainWindow
         // ===== 5. Appearance & Animations =====
         var appearanceTab = Tab();
         var theme = CompactCombo(new[] { "Use system setting", "Light", "Dark" }, (int)s.Theme);
-        var visualStyle = CompactCombo(new[] { "Automatic (follows performance profile)", "Fluent (Windows 11)", "Aurora (floating glass)" }, (int)s.Style);
+        var visualStyle = CompactCombo(new[] { "Automatic (follows the performance profile)", "Fluent (Windows 11)", "Aurora (floating glass)" }, (int)s.Style);
         var styleNote = Hint("");
         // Accent color for every style: Windows accent (default) or a custom color picked with the same picker the pens use.
         uint auroraCustom = s.AccentColor ?? DesignTokens.AccentArgb(false);
@@ -770,9 +803,6 @@ public sealed partial class MainWindow
         void SyncAuroraPick() => auroraPick.Visibility = auroraMode.SelectedIndex == (int)AccentSource.Custom ? Visibility.Visible : Visibility.Collapsed;
         auroraMode.SelectionChanged += (_, _) => SyncAuroraPick();
         SyncAuroraPick();
-        var backdrop = CompactCombo(new[] { "Mica (wallpaper tint)", "Mica Alt (richer tint)", "Acrylic (translucent)", "Solid color (lowest GPU)" }, (int)s.Backdrop);
-        var materialRow = SettingRow("Window material", "Backdrop texture behind window chrome", backdrop);
-        var backdropPerfNote = Hint("Ultra Fast performance mode overrides window material to Solid color for lowest GPU overhead.");
         var invert = CompactToggle(s.InvertPagesInDarkTheme);
         var oled = CompactToggle(s.OledBlackPages);
         // Dependent options read as unavailable instead of silently doing nothing: dark pages only exist in a dark theme
@@ -787,66 +817,73 @@ public sealed partial class MainWindow
         invert.Toggled += (_, _) => SyncPageToggles();
         SyncPageToggles();
 
-        Card(appearanceTab, 5, "Theme & material",
-            "theme light dark mica acrylic solid backdrop oled pure black invert paper",
+        Card(appearanceTab, 5, "Theme & style",
+            "theme light dark accent aurora fluent style oled pure black invert paper",
             SettingRow("App theme", "Follow Windows or lock Light / Dark", theme),
             auroraRow,
             SettingRow("Visual style", "Fluent chrome, or Aurora's floating glass in your accent color", visualStyle),
             styleNote,
-            materialRow,
-            backdropPerfNote,
             SettingRow("Dark pages in dark theme", "Invert paper & ink colors on screen (exports keep real colors)", invert),
             SettingRow("Pure black dark pages", "Switch off black pixels on OLED panels", oled));
 
-        var anim = s.Animations ?? new AnimationSettings();
-        var animEnabled = CompactToggle(anim.Enabled);
-        var animPanes = CompactToggle(anim.PaneTransitions);
-        var animOverlays = CompactToggle(anim.OverlaysAndPopups);
-        var animCanvas = CompactToggle(anim.CanvasMotion);
-        var animMicro = CompactToggle(anim.MicroInteractions);
-        var animSpeed = CompactCombo(new[] { "Snappy (120 ms)", "Normal (175 ms)", "Relaxed (250 ms)" }, (int)anim.Speed);
-        var animPerfNote = Hint("Animations are paused while Ultra Fast performance mode is active.");
-
-        void SyncPerfAndAnimStates()
+        // Every performance option goes through here: the mode shows what the options amount to, and options that can't have an
+        // effect are greyed out with the reason instead of silently doing nothing.
+        PerformanceOptions ReadPerformance() => new((PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex), SelectedPacing(), perfMode.IsOn, autoPrediction.IsOn, animEnabled.IsOn);
+        bool settingMode = false;
+        void SyncPerformance()
         {
-            var chosenProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
-            var chosenPacing = SelectedPacing();
-            var previewSettings = new AppSettings { PerformanceProfile = chosenProfile, LowLatencyMode = chosenPacing };
-            perfSummary.Text = "Active tuning: " + DeviceTuner.ComputeTuning(_device, previewSettings).Summary;
-            bool ultra = chosenProfile == PerformanceProfile.UltraFast;
-            var shownStyle = VisualStyleRules.Resolve((VisualStyle)Math.Max(0, visualStyle.SelectedIndex), chosenProfile);
-            bool automatic = visualStyle.SelectedIndex == (int)VisualStyle.Auto;
-            styleNote.Text = ultra && visualStyle.SelectedIndex == (int)VisualStyle.Glass
-                ? "Ultra Fast always shows Fluent: Aurora needs translucency and blur."
-                : shownStyle == VisualStyle.Glass
-                    ? (automatic ? "Showing Aurora because the performance profile is Immersive. " : "")
-                      + "Aurora uses your accent color; pages and ink keep their own colors. Pointer light and hover lift follow Animations and Windows' animation setting."
-                    : automatic
-                        ? "Showing Fluent. Automatic shows Aurora only with the Immersive performance profile (Performance > Profile); pick Aurora here to use it with any profile."
-                        : "Showing Fluent.";
-            // Aurora brings its own backdrop, so the material choice only matters for Fluent.
-            materialRow.Visibility = shownStyle == VisualStyle.Glass ? Visibility.Collapsed : Visibility.Visible;
-            backdropPerfNote.Visibility = ultra ? Visibility.Visible : Visibility.Collapsed;
-            animPerfNote.Visibility = ultra ? Visibility.Visible : Visibility.Collapsed;
-            animEnabled.IsEnabled = !ultra;
-            bool sub = !ultra && animEnabled.IsOn;
-            animPanes.IsEnabled = animOverlays.IsEnabled = animCanvas.IsEnabled = animMicro.IsEnabled = animSpeed.IsEnabled = sub;
-        }
-        perfProfile.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
-        lowLatency.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
-        visualStyle.SelectionChanged += (_, _) => SyncPerfAndAnimStates();
-        animEnabled.Toggled += (_, _) => SyncPerfAndAnimStates();
-        SyncPerfAndAnimStates();
+            if (settingMode) return;
+            var options = ReadPerformance();
+            var mode = PerformancePresets.Of(options);
+            settingMode = true;
+            perfPreset.SelectedIndex = Array.IndexOf(PerformancePresets.All, mode); // -1 for Custom
+            settingMode = false;
+            perfSummary.Text = PerformancePresets.Describe(mode);
 
-        Card(appearanceTab, 5, "Animations",
-            "animation smooth motion transitions panes drawers overlays toast zoom scroll inertia micro speed snappy",
-            SettingRow("Enable smooth animations", "GPU-composited UI & canvas motion", animEnabled),
-            animPerfNote,
-            SettingRow("Pane & drawer transitions", "Navigator drawer, section tabs & settings", animPanes),
-            SettingRow("Overlays & popups", "Toasts, selection bar, minimap & toolbar dock", animOverlays),
-            SettingRow("Smooth canvas zoom & scroll", "Eased zoom steps, arrow keys & fling inertia", animCanvas),
-            SettingRow("Tactile button press feedback", "Press-down scale on buttons; in Glass also hover lift and pointer light", animMicro),
-            SettingRow("Animation speed", "Base transition pacing", animSpeed));
+            var preview = new AppSettings { PerformanceProfile = options.Profile, LowLatencyMode = options.FrameRate, AutoPrediction = options.AutoPrediction, PredictionMs = (float)prediction.Value };
+            deviceInfoText.Text = string.Join("\n", DeviceTuner.Describe(_device, preview));
+
+            perfMode.IsEnabled = options.BoostApplies;
+            boostNote.Visibility = options.BoostApplies ? Visibility.Collapsed : Visibility.Visible;
+            prediction.IsEnabled = !options.AutoPrediction;
+
+            var picked = (VisualStyle)Math.Max(0, visualStyle.SelectedIndex);
+            bool aurora = VisualStyleRules.Resolve(picked, options.Profile) == VisualStyle.Glass;
+            bool solid = DeviceTuner.ComputeTuning(_device, preview).ForceSolidBackdrop;
+            backdrop.IsEnabled = !aurora && !solid;
+            materialNote.Text = aurora ? "Aurora brings its own backdrop." : "Solid color for now: the profile or frame rate above saves power, or Windows battery saver is on.";
+            materialNote.Visibility = backdrop.IsEnabled ? Visibility.Collapsed : Visibility.Visible;
+
+            animEnabled.IsEnabled = options.AnimationsApply;
+            animNote.Visibility = options.AnimationsApply ? Visibility.Collapsed : Visibility.Visible;
+            animPanes.IsEnabled = animOverlays.IsEnabled = animCanvas.IsEnabled = animMicro.IsEnabled = animSpeed.IsEnabled = options.AnimationsApply && options.Animations;
+
+            styleNote.Text = picked == VisualStyle.Glass && !aurora
+                ? "The Ultra Fast profile always shows Fluent: Aurora needs translucency and blur."
+                : aurora
+                    ? (picked == VisualStyle.Auto ? "Showing Aurora because the performance profile is Immersive. " : "")
+                      + "Aurora uses your accent color; pages and ink keep their own colors. Pointer light and hover lift follow Performance > Animations and Windows' animation setting."
+                    : picked == VisualStyle.Auto
+                        ? "Showing Fluent. Automatic shows Aurora only with the Immersive profile (Performance > Profile); pick Aurora here to use it with any other profile but Ultra Fast."
+                        : "Showing Fluent.";
+        }
+        perfPreset.SelectionChanged += (_, _) =>
+        {
+            if (settingMode || perfPreset.SelectedIndex < 0) return;
+            var o = PerformancePresets.Options(PerformancePresets.All[perfPreset.SelectedIndex]);
+            settingMode = true;
+            perfProfile.SelectedIndex = (int)o.Profile;
+            lowLatency.SelectedIndex = Array.IndexOf(pacingModes, o.FrameRate);
+            perfMode.IsOn = o.BoostWhileWriting;
+            autoPrediction.IsOn = o.AutoPrediction;
+            animEnabled.IsOn = o.Animations;
+            settingMode = false;
+            SyncPerformance();
+        };
+        foreach (var combo in new[] { perfProfile, lowLatency, visualStyle }) combo.SelectionChanged += (_, _) => SyncPerformance();
+        foreach (var toggle in new[] { perfMode, autoPrediction, animEnabled }) toggle.Toggled += (_, _) => SyncPerformance();
+        prediction.ValueChanged += (_, _) => SyncPerformance();
+        SyncPerformance();
 
         // ===== 6. Saving & Export =====
         var savingTab = Tab();
@@ -1084,30 +1121,9 @@ public sealed partial class MainWindow
         }
         var shortcutError = new TextBlock { Foreground = Brush(0xFFD13438), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
 
-        // ===== 8. Device =====
-        var deviceTab = Tab();
-        var deviceInfoText = new TextBlock
-        {
-            Text = string.Join("\n", DeviceTuner.Describe(_device, s)),
-            TextWrapping = TextWrapping.Wrap, Opacity = 0.86, IsTextSelectionEnabled = true,
-        };
-        void UpdateDevicePreview()
-        {
-            var previewSettings = new AppSettings
-            {
-                PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex),
-                LowLatencyMode = SelectedPacing(),
-                AutoPrediction = autoPrediction.IsOn,
-                PredictionMs = (float)prediction.Value,
-            };
-            deviceInfoText.Text = string.Join("\n", DeviceTuner.Describe(_device, previewSettings));
-        }
-        perfProfile.SelectionChanged += (_, _) => UpdateDevicePreview();
-        lowLatency.SelectionChanged += (_, _) => UpdateDevicePreview();
-        Card(deviceTab, 8, "This device & hardware tuning",
-            $"device hardware cpu gpu pen digitizer display oled refresh lunar lake 256v 8250u {_device.ModelName} {_device.CpuName}",
-            deviceInfoText);
-        Card(deviceTab, 8, "About Nib",
+        // ===== 8. About =====
+        var aboutTab = Tab();
+        Card(aboutTab, 8, "About Nib",
             "about version data folder",
             new TextBlock
             {
@@ -1116,7 +1132,7 @@ public sealed partial class MainWindow
             });
 
         // ===== Assemble navigation + live cross-section search =====
-        var panels = new[] { perfTab, penTab, pointerTab, touchTab, workspaceTab, appearanceTab, savingTab, shortcutTab, deviceTab };
+        var panels = new[] { perfTab, penTab, pointerTab, touchTab, workspaceTab, appearanceTab, savingTab, shortcutTab, aboutTab };
         // Capture exact original order in each tab so search can lift matching cards and cleanly restore them.
         var homeOrders = panels.ToDictionary(panel => panel, panel => panel.Children.ToList());
 

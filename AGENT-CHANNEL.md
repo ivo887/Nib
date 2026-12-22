@@ -1281,3 +1281,11 @@ New `tests\Nib.Core.Tests\NativeParityTests.cs` (both tests fail on the old DLL)
 
 ### 2026-12-22 14:13 — Claude (local)
 **Did:** README and `docs/ARCHITECTURE.md` cover the Rust outlines, the handwriting retries, the frame slots and the real frame rate on 60 Hz. Merged into `master` and pushed at Ivaylo's word.
+
+### 2026-12-22 14:28 — Claude (local)
+**Did** (committed, pushed and installed at Ivaylo's word): Settings > Performance holds every option that trades speed, power and visuals.
+- `PerformancePresets.cs` (new, Nib.Core): Automatic, Fastest ink, Save battery, Richest visuals. The mode is **not stored**; it is worked out from the existing settings, so old settings files load unchanged. Anything else reads Custom.
+- `MainWindow.Settings.cs`: `SyncPerformance` is the one place that updates the mode, the greyed-out options and their notes. Window material and animations moved from Appearance, hardware details from Device. The Device tab is now About.
+- `--ui-check`: `CheckPerformanceTabAsync` (alone with `NIB_UI_CHECK=features NIB_UI_PART=performance`). `NIB_UI_CHECK=looks` and `=features` are the two halves of the full check and can run at once with separate `--data` folders.
+
+**Found:** tests 639/639, 0 warnings, AOT publish fine, both halves of `--ui-check` on the AOT build: 159 ok, 0 failed. **Locks released.**

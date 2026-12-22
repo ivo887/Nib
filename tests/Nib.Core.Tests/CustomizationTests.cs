@@ -98,6 +98,23 @@ public class CustomizationTests
     }
 
     [Fact]
+    public void Performance_modes_are_recognized_from_their_options()
+    {
+        foreach (var mode in PerformancePresets.All) Assert.Equal(mode, PerformancePresets.Of(PerformancePresets.Options(mode)));
+        Assert.Equal(PerformancePreset.Automatic, PerformancePresets.Of(PerformanceOptions.From(new AppSettings())));
+
+        var auto = PerformancePresets.Options(PerformancePreset.Automatic);
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { Profile = PerformanceProfile.Balanced }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { FrameRate = LowLatencyMode.Fps150 }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { BoostWhileWriting = false }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { AutoPrediction = false }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { Animations = false }));
+        // Options that can't have an effect don't count.
+        var saver = PerformancePresets.Options(PerformancePreset.SaveBattery);
+        Assert.Equal(PerformancePreset.SaveBattery, PerformancePresets.Of(saver with { BoostWhileWriting = true, Animations = true }));
+    }
+
+    [Fact]
     public void PerformanceAndAnimationSettingsSurviveJsonRoundTrip()
     {
         var s = new AppSettings

@@ -174,7 +174,8 @@ public sealed partial class MainWindow
             await CheckSurfacesAsync(folder, report);
             await CheckWindowSizesAndModesAsync(folder, report);
             await CheckLargeNotebookAsync(folder, report);
-            await CheckFeaturesAsync(folder, report);
+            // NIB_UI_CHECK=looks leaves the features to a second run, so both halves can run at once.
+            if (Environment.GetEnvironmentVariable("NIB_UI_CHECK") != "looks") await CheckFeaturesAsync(folder, report);
         }
         catch (Exception e)
         {
