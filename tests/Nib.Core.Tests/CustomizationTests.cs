@@ -109,9 +109,35 @@ public class CustomizationTests
         Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { BoostWhileWriting = false }));
         Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { AutoPrediction = false }));
         Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { Animations = false }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(auto with { AntiAliasing = AntiAliasing.Off }));
+        Assert.Equal(PerformancePreset.Custom, PerformancePresets.Of(PerformancePresets.Options(PerformancePreset.FastestInk) with { VerticalSync = true }));
         // Options that can't have an effect don't count.
+        Assert.Equal(PerformancePreset.Automatic, PerformancePresets.Of(auto with { VerticalSync = true }));
         var saver = PerformancePresets.Options(PerformancePreset.SaveBattery);
         Assert.Equal(PerformancePreset.SaveBattery, PerformancePresets.Of(saver with { BoostWhileWriting = true, Animations = true }));
+    }
+
+    [Fact]
+    public void A_custom_performance_mix_survives_saving()
+    {
+        var mine = PerformancePresets.Options(PerformancePreset.FastestInk) with { VerticalSync = true, Animations = false, AntiAliasing = AntiAliasing.Samples16 };
+        var s = new AppSettings { CustomPerformance = mine };
+        mine.ApplyTo(s);
+        var back = NibJson.DeserializeSettings(NibJson.Serialize(s))!;
+        Assert.Equal(mine, back.CustomPerformance);
+        Assert.Equal(mine, PerformanceOptions.From(back));
+        Assert.Null(NibJson.DeserializeSettings("{}")!.CustomPerformance);
+    }
+
+    [Fact]
+    public void Performance_estimates_order_the_presets()
+    {
+        var by = PerformancePresets.All.ToDictionary(p => p, p => PerformancePresets.Options(p).Estimate());
+        Assert.All(by.Values, e => Assert.All(new[] { e.Smoothness, e.Visuals, e.Power }, v => Assert.InRange(v, 1, 5)));
+        Assert.Equal(PerformancePreset.FastestInk, by.MaxBy(e => e.Value.Smoothness).Key);
+        Assert.Equal(PerformancePreset.RichestVisuals, by.MaxBy(e => e.Value.Visuals).Key);
+        Assert.Equal(PerformancePreset.SaveBattery, by.MinBy(e => e.Value.Power).Key);
+        Assert.True(by[PerformancePreset.FastestInk].Power > by[PerformancePreset.Automatic].Power);
     }
 
     [Fact]

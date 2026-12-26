@@ -379,6 +379,49 @@ public class GestureTests
     }
 
     [Fact]
+    public void Panning_reports_only_what_the_page_edge_allowed()
+    {
+        var v = new ViewController();
+        v.SetPage(new PageLayout { Mode = PageMode.Fixed }, new ViewState(1f, 0, 0));
+        v.SetViewport(400, 300);
+        v.SetOffset(0, -200);
+        Assert.Equal(-30f, TouchpadTrackerMath.PanBy(v, new System.Numerics.Vector2(0, -30)).Y, 2);
+        v.SetOffset(0, 1e6f); // the top edge
+        float top = v.State.OffsetY;
+        v.SetOffset(0, top - 5);
+        var moved = TouchpadTrackerMath.PanBy(v, new System.Numerics.Vector2(0, 40));
+        Assert.Equal(5f, moved.Y, 2);
+        v.Pan(-moved.X, -moved.Y); // paying it back ends where it began
+        Assert.Equal(top - 5, v.State.OffsetY, 2);
+        Assert.Equal(0f, TouchpadTrackerMath.PanBy(v, default).Y);
+    }
+
+    [Theory]
+    [InlineData(1, 1f)] [InlineData(2, 1f)] [InlineData(2, 1.3f)] [InlineData(4, 0.8f)]
+    public void A_touchpad_step_spread_over_frames_moves_the_view_like_the_whole_step(int frames, float zoom)
+    {
+        var whole = new ViewController(); whole.SetPage(new PageLayout { Mode = PageMode.Infinite }, new ViewState(1.2f, 30, -40));
+        var spread = new ViewController(); spread.SetPage(new PageLayout { Mode = PageMode.Infinite }, new ViewState(1.2f, 30, -40));
+        whole.ZoomAt(zoom, 200, 150); whole.Pan(37, -81);
+        float px = 37, py = -81, z = zoom;
+        for (int left = frames; left > 0; left--)
+        {
+            TouchpadTrackerMath.TakeShare(ref px, ref py, ref z, left, out float dx, out float dy, out float f);
+            Assert.True(MathF.Abs(dx) + MathF.Abs(dy) > 1);
+            spread.ZoomAt(f, 200, 150); spread.Pan(dx, dy);
+        }
+        Assert.Equal((0f, 0f, 1f), (px, py, z));
+        Assert.Equal(whole.State.Zoom, spread.State.Zoom, 3);
+        Assert.Equal(whole.State.OffsetX, spread.State.OffsetX, 2);
+        Assert.Equal(whole.State.OffsetY, spread.State.OffsetY, 2);
+    }
+
+    [Theory]
+    [InlineData(60, 60, 1)] [InlineData(45, 60, 1)] [InlineData(90, 60, 2)] [InlineData(120, 60, 2)] [InlineData(119.88, 59.94, 2)] [InlineData(240, 120, 2)] [InlineData(240, 60, 4)]
+    public void Touchpad_steps_are_spread_only_above_the_refresh_rate(double fps, double hz, int frames) =>
+        Assert.Equal(frames, TouchpadTrackerMath.FramesPerStep(fps, hz));
+
+    [Fact]
     public void TouchpadTrackerMath_accumulated_steps_applied_once_as_ZoomAt_then_Pan_match_applying_each_step()
     {
         // The ink engine coalesces tracker steps that arrive between two frames (Accumulate) and then applies them as one

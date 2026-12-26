@@ -202,7 +202,8 @@ public sealed partial class MainWindow
         e.SetDarkMode(_darkPages, Settings.OledBlackPages);
         e.SetThemeColors(DesignTokens.DeskArgb(false), DesignTokens.DeskArgb(true), DesignTokens.AccentArgb(false), DesignTokens.AccentArgb(true), _paperDark);
         e.SetRefreshRate(Win32.RefreshRate(_windows.Hwnd));
-        e.SetLowLatencyMode(Settings.LowLatencyMode);
+        e.SetLowLatencyMode(Settings.LowLatencyMode, Settings.VerticalSync);
+        e.SetAntiAliasing(Settings.AntiAliasing);
         e.SetWheelScrollScale(Win32.WheelScrollScale());
         e.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning);
         e.SetCanvasMotion(Settings.Animations.AllowCanvas(Settings.PerformanceProfile), Settings.Animations.DurationMs);

@@ -78,6 +78,7 @@ public sealed partial class MainWindow
         if (part is { Length: > 0 })
         {
             if (part == "performance") await CheckPerformanceTabAsync(Shot, Check);
+            if (part == "aa") await CheckAntiAliasingAsync(folder, report);
             if (part == "grab") await CheckGrabbingAsync(folder, sec.Id, Shot, Check);
             if (part == "ruler") await CheckRulerAsync(folder, sec.Id, Shot, Check);
             if (part == "links") await CheckLinksAsync(sec.Id, found.Id, Shot, Check);

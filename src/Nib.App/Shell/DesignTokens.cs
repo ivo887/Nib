@@ -59,7 +59,7 @@ internal static class DesignTokens
 
     private static SolidColorBrush s_keycapBgLight = null!, s_keycapBgDark = null!;
 
-    // Window material (Settings → Appearance → Window material). The four options used to look almost identical: every
+    // Window material (Settings → Performance → Window material). The four options used to look almost identical: every
     // chrome surface laid a ~55%-opaque gray over the system backdrop, and menus/drawers were forced solid in all modes.
     private static BackdropKind s_material = BackdropKind.Mica;
     private static bool s_solidOverlays;
@@ -68,7 +68,7 @@ internal static class DesignTokens
     private static AcrylicBrush s_panelAcrylicLight = null!, s_panelAcrylicDark = null!;
     private static SolidColorBrush s_keycapFgLight = null!, s_keycapFgDark = null!;
 
-    // Glass visual style (Settings > Appearance > Visual style; the Immersive profile's default). Its palette replaces the
+    // Glass visual style (Settings > Performance > Visual style; the Immersive profile's default). Its palette replaces the
     // accent/wallpaper theme, and its surfaces are thinner, brighter-edged glass. Fluent values are restored on switch back.
     private static bool s_glass;
     private static GlassColors s_glassColors = GlassPalette.Default;
@@ -347,7 +347,7 @@ internal static class DesignTokens
     private static SolidColorBrush s_shellTintLight = null!, s_shellTintDark = null!, s_shellTintAcrylicLight = null!, s_shellTintAcrylicDark = null!;
 
     /// <summary>
-    /// The accent does not follow Windows (Settings > Appearance > Accent color is Wallpaper or Custom): primary buttons, which
+    /// The accent does not follow Windows (Settings > Look & layout > Accent color is Wallpaper or Custom): primary buttons, which
     /// WinUI otherwise colors from the Windows accent in its own dictionary, get Nib's accent, and the see-through top bar
     /// gets a wash of the chosen hue (<see cref="ShellChrome"/>), since Mica itself can only follow Windows and the wallpaper.
     /// </summary>

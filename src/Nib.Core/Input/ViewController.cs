@@ -448,6 +448,14 @@ public sealed class WheelScrollAnimator
 /// </summary>
 public static class TouchpadTrackerMath
 {
+    /// <summary>Pans the view and returns how far it went, which the edges of the page can limit.</summary>
+    public static Vector2 PanBy(ViewController view, Vector2 by)
+    {
+        var before = new Vector2(view.State.OffsetX, view.State.OffsetY);
+        view.Pan(by.X, by.Y);
+        return new Vector2(view.State.OffsetX, view.State.OffsetY) - before;
+    }
+
     public static bool ComputeStep(
         Vector2 prevPosition,
         float prevScale,
@@ -504,6 +512,31 @@ public static class TouchpadTrackerMath
             accPanX += stepPanX;
             accPanY += stepPanY;
         }
+    }
+
+    /// <summary>How many frames one touchpad step (one per refresh) is spread over, so that every frame above the refresh rate moves.</summary>
+    public static int FramesPerStep(double targetFps, double refreshHz) =>
+        targetFps > refreshHz && refreshHz > 1 ? (int)Math.Clamp(Math.Ceiling(targetFps / refreshHz - 0.05), 1, 8) : 1;
+
+    /// <summary>
+    /// Takes one of <paramref name="frames"/> equal shares out of the accumulator. Taking them all, each applied as ZoomAt then Pan,
+    /// moves the view exactly as the whole step does.
+    /// </summary>
+    public static void TakeShare(ref float accPanX, ref float accPanY, ref float accZoom, int frames, out float panDx, out float panDy, out float zoomFactor)
+    {
+        if (frames <= 1)
+        {
+            (panDx, panDy, zoomFactor) = (accPanX, accPanY, accZoom);
+            accPanX = accPanY = 0f;
+            accZoom = 1f;
+            return;
+        }
+        zoomFactor = MathF.Abs(accZoom - 1f) > 1e-6f ? MathF.Pow(accZoom, 1f / frames) : 1f;
+        panDx = accPanX / frames;
+        panDy = accPanY / frames;
+        accZoom /= zoomFactor;
+        accPanX -= panDx * accZoom; // the zoom still to come scales the pan already done
+        accPanY -= panDy * accZoom;
     }
 }
 

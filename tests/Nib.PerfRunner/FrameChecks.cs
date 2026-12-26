@@ -30,6 +30,9 @@ internal static class FrameChecks
         "second page: touchpad", "second page: flicks", "second page: fingers", "second page: pen",
     };
 
+    /// <summary>--vsync: the frame rate modes above the display's rate wait for it.</summary>
+    public static bool VerticalSync;
+
     public static int Run(string app, string outDir, string notes, string? only, int rounds, bool maximize, Nib.Core.Model.LowLatencyMode lowLatency, Func<string, string, string, Action<IntPtr, JsonElement>?, PerfMeasurements> runApp)
     {
         var csv = new StringBuilder("step,round,atMs,shownForMs,missedRefreshes,frameMs,drawMs,presentMs,activity,tiles,gc,uiStallMs,inputGapMs" + Environment.NewLine);
@@ -52,6 +55,8 @@ internal static class FrameChecks
                     : new System.Text.Json.Nodes.JsonObject();
                 string llKey = node.FirstOrDefault(p => p.Key.Equals("lowLatencyMode", StringComparison.OrdinalIgnoreCase)).Key ?? "LowLatencyMode";
                 node[llKey] = lowLatency.ToString();
+                string vsKey = node.FirstOrDefault(p => p.Key.Equals("verticalSync", StringComparison.OrdinalIgnoreCase)).Key ?? "VerticalSync";
+                node[vsKey] = VerticalSync;
                 if (step == "finger drawing")
                 {
                     string key = node.FirstOrDefault(p => p.Key.Equals("fingerDraws", StringComparison.OrdinalIgnoreCase)).Key ?? "FingerDraws";

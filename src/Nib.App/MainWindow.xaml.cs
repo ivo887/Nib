@@ -140,8 +140,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         catch (Exception) { }
 
         StartupClock.Mark("WindowPlaced");
-        ApplyTheme();
-        ApplyBackdrop();
+        ApplyBackdrop(); // and the theme
         StartupClock.Mark("Themed");
         BuildToolbar();
         StartupClock.Mark("ToolbarBuilt");
@@ -347,7 +346,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         }
         bool allowCanvasMotion = Settings.Animations.AllowCanvas(Settings.PerformanceProfile);
         EachEngine(x => x.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning));
-        EachEngine(x => x.SetLowLatencyMode(Settings.LowLatencyMode));
+        EachEngine(x => x.SetLowLatencyMode(Settings.LowLatencyMode, Settings.VerticalSync));
+        EachEngine(x => x.SetAntiAliasing(Settings.AntiAliasing));
         EachEngine(x => x.SetCanvasMotion(allowCanvasMotion, Settings.Animations.DurationMs));
         _touchpadBridge?.SetInertiaEnabled(allowCanvasMotion);
         _side?.Touchpad.SetInertia(allowCanvasMotion);
@@ -427,7 +427,8 @@ public sealed partial class MainWindow : Window, IInkEngineHost
         _engine.SetThemeColors(DesignTokens.DeskArgb(false), DesignTokens.DeskArgb(true), DesignTokens.AccentArgb(false), DesignTokens.AccentArgb(true), _paperDark = DesignTokens.PaperDarkArgb());
         WireLibrary();
         _engine.SetRefreshRate(Win32.RefreshRate(_windows.Hwnd));
-        _engine.SetLowLatencyMode(Settings.LowLatencyMode);
+        _engine.SetLowLatencyMode(Settings.LowLatencyMode, Settings.VerticalSync);
+        _engine.SetAntiAliasing(Settings.AntiAliasing);
         _engine.SetWheelScrollScale(Win32.WheelScrollScale());
         _engine.ConfigureDevice(Settings.PerformanceModeWhileWriting, CpuTopology.PerformanceCores(_device.Cores), _tuning);
         _engine.SetCanvasMotion(allowCanvasMotion, Settings.Animations.DurationMs);
@@ -449,6 +450,7 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     {
         double ms = StartupClock.SinceProcessStartMs;
         StartupClock.Mark("FirstWritableFrame");
+        _firstFrameShown = true;
         // Precision Touchpad pan/pinch over the page is run by Windows itself (InteractionTracker), like Edge and XAML scrolling.
         if (_engine is not null && _touchpadBridge is null)
         {
@@ -1830,16 +1832,29 @@ public sealed partial class MainWindow : Window, IInkEngineHost
     private uint _lastBreadcrumbColor;
     private (uint Primary, uint Secondary, bool Dark, bool Glass)? _lastSearchStops;
 
-    /// <summary>The chrome style showing: Glass by default under the Immersive profile (Settings > Appearance > Visual style).</summary>
+    /// <summary>The chrome style showing: Glass by default under the Immersive profile (Settings > Performance > Visual style).</summary>
     private bool GlassStyle => VisualStyleRules.Resolve(Settings.Style, Settings.PerformanceProfile) == VisualStyle.Glass;
+
+    /// <summary>What the colors were last made from, until the first frame is shown.</summary>
+    private object? _startupLook;
+    private bool _firstFrameShown;
 
     private void ApplyDynamicTopBarColors()
     {
         bool dark = Root.ActualTheme == ElementTheme.Dark;
+        if (!_firstFrameShown)
+        {
+            // The parts of the start (theme, device check, wallpaper, storage) each ask for the colors, usually the same ones again:
+            // about 11 ms each time, before the page is there.
+            var look = (dark, _darkPages, EffectiveBackdrop(), GlassStyle, UiAnimator.MicroEnabled, _tuning.SolidOverlays, (_wallpaperColors, _section?.Color, _toolbar, _engine,
+                TryGetSystemColor(UIColorType.Accent, 0xFF2B6CB0), Settings.AccentSource, Settings.AccentColor));
+            if (look.Equals(_startupLook)) return;
+            _startupLook = look;
+        }
         bool solidShell = EffectiveBackdrop() == BackdropKind.None;
         bool glass = GlassStyle;
         uint sysAccent = TryGetSystemColor(UIColorType.Accent, 0xFF2B6CB0);
-        // Settings > Appearance > Accent color, for every style: the Windows accent (leaning toward the wallpaper, the original
+        // Settings > Look & layout > Accent color, for every style: the Windows accent (leaning toward the wallpaper, the original
         // look), the wallpaper's own colors, or a custom color taken as picked. Wallpaper falls back to Windows until sampled.
         uint? customAccent = Settings.AccentSource == AccentSource.Custom ? Settings.AccentColor : null;
         var wall = Settings.AccentSource == AccentSource.Wallpaper ? _wallpaperColors : null;

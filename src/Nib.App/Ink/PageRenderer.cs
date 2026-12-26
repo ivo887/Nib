@@ -42,7 +42,6 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
     private int _workerParallelism = 4;
     private bool _skipPaperShadow;
     private bool _simplePointerHalo;
-    private bool _syncIntervalZeroFailed;
     public LowLatencyMode LowLatencyMode { get; set; } = LowLatencyMode.Off;
     public double TargetFps { get; set; } = 60.0;
     private const float PageSwitchBudgetMs = 60f;
@@ -54,8 +53,11 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
     private const int MaxNewCoarseTilesWhileMoving = 1;
 
     private CanvasDevice _device;
-    private CanvasSwapChain? _swap;
-    internal CanvasSwapChain? SwapChain => _swap;
+    private PageSwapChain? _swap;
+    internal PageSwapChain? SwapChain => _swap;
+    public bool CanTear => _swap is { CanTear: true };
+    /// <summary>Show frames without waiting for the display (needs <see cref="CanTear"/>).</summary>
+    public bool PresentAtOnce { get; set; }
     /// <summary>How long handing over the last frame took: a few tenths of a millisecond, or most of a refresh when it waited for the display.</summary>
     internal float LastPresentMs { get; private set; }
     private readonly TileCache _tiles;
@@ -195,23 +197,58 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
 
     // ------------------------------------------------------------------ setup
 
-    public void AttachSwapChain(CanvasSwapChain swap, float w, float h, float scale)
+    public void AttachSwapChain(PageSwapChain swap, float w, float h, float scale)
     {
+        _swap?.Dispose();
         _swap = swap;
         _w = w; _h = h; _scale = scale;
         UpdateBudget();
         _forceComplete = true;
     }
 
-    public void Resize(float w, float h, float scale)
+    /// <summary>False when the swap chain has to be made again for the new size.</summary>
+    public bool Resize(float w, float h, float scale)
     {
-        if (_swap is null) return;
-        if (w == _w && h == _h && scale == _scale) return;
+        if (_swap is null) return true;
+        if (w == _w && h == _h && scale == _scale) return true;
         _w = MathF.Max(w, 1); _h = MathF.Max(h, 1); _scale = scale;
-        _swap.ResizeBuffers(_w, _h, 96f * _scale);
+        bool resized = _swap.Resize(_w, _h, 96f * _scale);
         ResetWet();
         UpdateBudget();
         _forceComplete = true; // resize must never show blank areas
+        return resized;
+    }
+
+    /// <summary>Smoothing of ink edges. The stroke being written always has Direct2D's own (or none); it gets the chosen level when it is finished.</summary>
+    public AntiAliasing AntiAliasing
+    {
+        get => _antiAliasing;
+        set
+        {
+            if (value == _antiAliasing) return;
+            _antiAliasing = value;
+            _tiles.Clear();
+            DropLargeTile();
+        }
+    }
+
+    private AntiAliasing _antiAliasing;
+    private readonly CanvasRenderTarget?[] _largeTiles = new CanvasRenderTarget?[2]; // one tile at 2 and at 4 times the size, shared by all of them
+
+    private void DropLargeTile()
+    {
+        for (int i = 0; i < _largeTiles.Length; i++)
+        {
+            _largeTiles[i]?.Dispose();
+            _largeTiles[i] = null;
+        }
+    }
+
+    private CanvasRenderTarget LargeTile(int scale)
+    {
+        ref var tile = ref _largeTiles[scale == 2 ? 0 : 1];
+        if (tile is not null && !ReferenceEquals(tile.Device, _device)) { tile.Dispose(); tile = null; }
+        return tile ??= new CanvasRenderTarget(_device, TileMath.TileSize * scale, TileMath.TileSize * scale, 96f);
     }
 
     public void ApplyTuning(HardwareTuning tuning)
@@ -234,6 +271,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
     public void TrimIdleMemory()
     {
         _tiles.TrimPool();
+        DropLargeTile();
         if (Wet is null && _wet is not null)
         {
             _wetBrush?.Dispose();
@@ -300,6 +338,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         _wetBrush?.Dispose();
         _wetBrush = null;
         _wet?.Dispose(); _wet = null;
+        _swap?.Dispose();
         _swap = null;
         _forceComplete = true;
     }
@@ -687,12 +726,40 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
 
     // ------------------------------------------------------------------ tiles
 
-    private void RasterTile(TileKey key, TileEntry entry, bool allowTessellate = true)
+    /// <param name="ss">Supersampling: drawn this many times larger in each direction, then scaled down into the tile.</param>
+    private void RasterTile(TileKey key, TileEntry entry, bool allowTessellate = true, int ss = 1)
+    {
+        if (ss <= 1)
+        {
+            RasterTile(key, entry, entry.Target, allowTessellate, 1);
+            return;
+        }
+        var large = LargeTile(ss);
+        if (RasterTile(key, entry, large, allowTessellate, ss) is not { } drawn) return;
+        // Halved until it fits: linear filtering then averages blocks of 2 x 2 pixels exactly.
+        for (var from = large; ss > 1; ss /= 2)
+        {
+            var to = ss == 2 ? entry.Target : LargeTile(ss / 2);
+            double k = ss / 2;
+            using (var ds = to.CreateDrawingSession())
+            {
+                ds.Antialiasing = CanvasAntialiasing.Aliased;
+                ds.Blend = CanvasBlend.Copy;
+                ds.DrawImage(from, new Rect(drawn.X * k, drawn.Y * k, drawn.Width * k, drawn.Height * k),
+                    new Rect(drawn.X * ss, drawn.Y * ss, drawn.Width * ss, drawn.Height * ss), 1f, CanvasImageInterpolation.Linear);
+            }
+            from = to;
+        }
+    }
+
+    /// <returns>The part of the tile that was painted, in tile pixels; null for nothing.</returns>
+    private Rect? RasterTile(TileKey key, TileEntry entry, CanvasRenderTarget target, bool allowTessellate, int ss)
     {
         var page = _page!;
         float ppu = TileMath.PixelsPerUnit(key.ZoomKey);
+        var painted = new Rect(0, 0, TileMath.TileSize, TileMath.TileSize);
         var rect = TileMath.TileRect(key.X, key.Y, ppu);
-        using var ds = entry.Target.CreateDrawingSession();
+        using var ds = target.CreateDrawingSession();
         // A patch (an eraser sweep) repaints only its own pixels: clip to them and look up only what touches them.
         RectF? patch = entry.Dirty ? entry.DirtyRect : null;
         // Cleared first: measuring a text for the first time can add a sheet and mark this very tile again.
@@ -705,12 +772,13 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
             float ox = key.X * (float)TileMath.TileSize, oy = key.Y * (float)TileMath.TileSize;
             float x0 = MathF.Max(0, MathF.Floor(pr.Left * ppu - ox) - 1), y0 = MathF.Max(0, MathF.Floor(pr.Top * ppu - oy) - 1);
             float x1 = MathF.Min(TileMath.TileSize, MathF.Ceiling(pr.Right * ppu - ox) + 1), y1 = MathF.Min(TileMath.TileSize, MathF.Ceiling(pr.Bottom * ppu - oy) + 1);
-            if (x1 <= x0 || y1 <= y0) return;
-            clip = ds.CreateLayer(1f, new Windows.Foundation.Rect(x0, y0, x1 - x0, y1 - y0));
+            if (x1 <= x0 || y1 <= y0) return null;
+            painted = new Rect(x0, y0, x1 - x0, y1 - y0);
+            clip = ds.CreateLayer(1f, new Rect(x0 * ss, y0 * ss, (x1 - x0) * ss, (y1 - y0) * ss));
             rect = RectF.FromXYWH((x0 + ox) / ppu, (y0 + oy) / ppu, (x1 - x0) / ppu, (y1 - y0) / ppu);
         }
         ds.Clear(DeskColor);
-        ds.Transform = Matrix3x2.CreateScale(ppu) * Matrix3x2.CreateTranslation(-key.X * TileMath.TileSize, -key.Y * TileMath.TileSize);
+        ds.Transform = Matrix3x2.CreateScale(ppu * ss) * Matrix3x2.CreateTranslation(-key.X * TileMath.TileSize * ss, -key.Y * TileMath.TileSize * ss);
 
         var layout = page.Layout;
         if (layout.Mode == PageMode.Fixed && !_skipPaperShadow)
@@ -755,12 +823,14 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         _paintPpu = ppu;
         _paintTessellate = allowTessellate;
         _paintBlend = CanvasBlend.SourceOver;
+        if (AntiAliasing == AntiAliasing.Off) ds.Antialiasing = CanvasAntialiasing.Aliased;
         _order.Paint(layout, _query, _textQuery, page.Images, this);
         ResetPaintBlend();
         _paintTo = null;
 
         clip?.Dispose();
         if (entry.Dirty) _markedWhilePainting = true;
+        return painted;
     }
 
     /// <summary>A tile went stale while it was painted: the frame has to be followed by another.</summary>
@@ -838,12 +908,23 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         }
     }
 
-    private void ApplyPendingAdds(TileKey key, TileEntry entry)
+    private void ApplyPendingAdds(TileKey key, TileEntry entry, int ss = 1)
     {
         if (entry.PendingAdds is null) return;
         float ppu = TileMath.PixelsPerUnit(key.ZoomKey);
+        if (ss > 1)
+        {
+            // Supersampled ink can't be added on top of the finished tile: paint the part under the new strokes again.
+            var area = RectF.Empty;
+            foreach (var s in entry.PendingAdds) area = area.Union(s.Bounds);
+            entry.Dirty = true;
+            entry.DirtyRect = area.Inflate(2f / ppu);
+            RasterTile(key, entry, allowTessellate: false, ss);
+            return;
+        }
         using var ds = entry.Target.CreateDrawingSession();
         ds.Transform = Matrix3x2.CreateScale(ppu) * Matrix3x2.CreateTranslation(-key.X * TileMath.TileSize, -key.Y * TileMath.TileSize);
+        if (AntiAliasing == AntiAliasing.Off) ds.Antialiasing = CanvasAntialiasing.Aliased;
         var activeBlend = CanvasBlend.SourceOver;
         // Never synchronously tessellate on the ink thread when committing rapid strokes: use already-warmed fills or direct FillGeometry.
         foreach (var s in entry.PendingAdds)
@@ -876,6 +957,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
             : (PanGestureActive ? MathF.Max(budget * 1.35f, frameMs * 0.50f) : MathF.Max(budget * 1.55f, frameMs * 0.72f));
         bool allowTessellate = !ZoomGestureActive && !PanGestureActive && !IsErasing;
         bool pending = false;
+        int ss = AntiAliasingRules.Scale(AntiAliasing);
         int dirtyRastered = 0, coarseRastered = 0, newRastered = 0;
         ds.Antialiasing = CanvasAntialiasing.Aliased; // tile edges meet exactly: no seams
 
@@ -891,7 +973,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
                 // defer overflow dirty tiles to the next VSync frame instead of blowing past the frame deadline.
                 if (dirtyRastered == 0 || !IsErasing || ElapsedMs(startTicks) < budget * 1.5f)
                 {
-                    RasterTile(tk, entry, allowTessellate);
+                    RasterTile(tk, entry, allowTessellate, ss);
                     dirtyRastered++;
                 }
                 else
@@ -904,7 +986,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
                 if (ElapsedMs(startTicks) < budget && (!PanGestureActive || newRastered < MaxNewTilesWhileMoving))
                 {
                     entry = _tiles.Add(tk);
-                    RasterTile(tk, entry, allowTessellate);
+                    RasterTile(tk, entry, allowTessellate, ss);
                     newRastered++;
                     have = true;
                 }
@@ -915,7 +997,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
                     continue;
                 }
             }
-            if (entry.PendingAdds is not null) ApplyPendingAdds(tk, entry);
+            if (entry.PendingAdds is not null) ApplyPendingAdds(tk, entry, ss);
             DrawTileImage(ds, view, entry.Target, tileRect);
         }
         ds.Antialiasing = CanvasAntialiasing.Antialiased;
@@ -1110,6 +1192,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
             using (_wetSession = _wet!.CreateDrawingSession())
             {
                 _wetSession.Transform = view.PageToScreen;
+                if (AntiAliasing == AntiAliasing.Off) _wetSession.Antialiasing = CanvasAntialiasing.Aliased;
                 if (asOnePiece) _wetSession.Blend = CanvasBlend.Copy;
                 _wetBuilder.BakeAll(_wetSink);
             }
@@ -1157,7 +1240,9 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         ds.Transform = view.PageToScreen;
         if (asOnePiece) ds.Blend = CanvasBlend.Copy;
         _wetLiveSession = ds;
+        if (AntiAliasing == AntiAliasing.Off) ds.Antialiasing = CanvasAntialiasing.Aliased;
         _wetBuilder.EmitLiveTail(CollectionsMarshal.AsSpan(Predicted), _wetLiveSink);
+        ds.Antialiasing = CanvasAntialiasing.Antialiased;
         _wetLiveSession = null;
         ds.Transform = oldTransform;
         if (layer is not null)
@@ -1555,7 +1640,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         }
         _tiles.Frame++;
         bool pending;
-        using (var ds = _swap.CreateDrawingSession(DeskColor))
+        using (var ds = _swap.Canvas.CreateDrawingSession(DeskColor))
         {
             pending = DrawTiles(ds, view, start);
             DrawWet(ds, view);
@@ -1564,21 +1649,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
         double renderMs = ElapsedMs(start);
         long drawn = Stopwatch.GetTimestamp();
         Diagnostics.FrameLog.Drawn = drawn;
-        // Always present with syncInterval=0 (with safe fallback) so DWM replaces superseded frames instead of
-        // draining a 3-buffer FIFO backlog; FramePacer keeps Off mode at 1x display Hz via DCompositionWaitForCompositorClock.
-        if (!_syncIntervalZeroFailed)
-        {
-            try { _swap.Present(0); }
-            catch (Exception e) when (e is ArgumentException or NotSupportedException or COMException)
-            {
-                _syncIntervalZeroFailed = true;
-                _swap.Present();
-            }
-        }
-        else
-        {
-            _swap.Present();
-        }
+        _swap.Present(PresentAtOnce);
         LastPresentMs = ElapsedMs(drawn);
         RememberHover();
 
@@ -1634,6 +1705,7 @@ internal sealed partial class PageRenderer : IPageObserver, IPagePainter, IDispo
     {
         _page?.RemoveObserver(this);
         _tiles.Dispose();
+        DropLargeTile();
         Images.Dispose();
         _lassoGeom?.Dispose();
         _wetBrush?.Dispose();

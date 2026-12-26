@@ -111,6 +111,69 @@ public sealed partial class MainWindow
         }
     }
 
+    /// <summary>
+    /// Every anti-aliasing level against the same ink drawn eight times larger and averaged: how far its edges are off, what a full
+    /// repaint costs, and whether a stroke added to a finished tile looks as if it had always been there.
+    /// </summary>
+    private async Task CheckAntiAliasingAsync(string folder, StringBuilder report)
+    {
+        report.AppendLine("== anti-aliasing");
+        const StrokeFlags Flags = StrokeFlags.HasPressure | StrokeFlags.HasTilt;
+        const int W = 640, H = 420, Large = 8;
+        using var device = new CanvasDevice();
+        var layout = new PageLayout { Mode = PageMode.Infinite, Background = new BackgroundSpec { Kind = BackgroundKind.Blank } };
+        var strokes = new List<Stroke>();
+        for (int i = 0; i < s_allNibs.Length; i++)
+            strokes.Add(new Stroke(i + 1, i + 1, s_allNibs[i], 0xFF202020u, i % 2 == 0 ? 1.5f : 3f, PenDynamics.Default, Flags, CheckStroke(20, 40 + i * 48, 590)));
+        var extra = new Stroke(100, 100, PenKind.Ballpoint, 0xFF1F6FEBu, 2f, PenDynamics.Default, Flags, CheckStroke(60, 200, 420));
+
+        byte[] Draw(AntiAliasing level, float zoom, int w, int h, bool addLast, out double paintMs)
+        {
+            using var target = new CanvasRenderTarget(device, w, h, 96);
+            using var r = new PageRenderer(device) { AntiAliasing = level };
+            var page = Nib.Core.Model.Page.Load(1, 1, "aa", layout, addLast ? strokes : strokes.Append(extra).ToList(), Array.Empty<TextContainer>());
+            r.SetPage(page);
+            r.View = new Nib.Core.Input.ViewState(zoom, 0f, 0f);
+            r.RenderTo(target);
+            r.SetDarkMode(true, false); r.SetDarkMode(false, false); // drops the tiles, keeps the geometry
+            _ = target.GetPixelBytes(0, 0, 1, 1);
+            long t0 = Stopwatch.GetTimestamp();
+            r.RenderTo(target);
+            _ = target.GetPixelBytes(0, 0, 1, 1); // waits for the GPU
+            paintMs = Stopwatch.GetElapsedTime(t0).TotalMilliseconds;
+            if (addLast) { page.BatchReplaceStrokes(null, new[] { extra }); r.RenderTo(target); }
+            return target.GetPixelBytes();
+        }
+
+        byte[] big = Draw(AntiAliasing.Standard, Large, W * Large, H * Large, addLast: false, out _);
+        var ideal = new double[W * H];
+        for (int y = 0; y < H * Large; y++)
+            for (int x = 0; x < W * Large; x++) ideal[y / Large * W + x / Large] += big[(y * W * Large + x) * 4 + 1];
+        for (int i = 0; i < ideal.Length; i++) ideal[i] /= Large * Large;
+
+        using var sheet = new CanvasRenderTarget(device, W * 2, H, 96);
+        using (var ds = sheet.CreateDrawingSession())
+        {
+            ds.Clear(Microsoft.UI.Colors.White);
+            for (int n = 0; n < AntiAliasingRules.All.Length; n++)
+            {
+                var level = AntiAliasingRules.All[n];
+                byte[] a = Draw(level, 1f, W, H, addLast: false, out double ms), b = Draw(level, 1f, W, H, addLast: true, out _);
+                double sum = 0; int edges = 0, addedOff = 0;
+                for (int i = 0; i < ideal.Length; i++)
+                {
+                    if (ideal[i] is > 4 and < 251) { sum += Math.Pow(a[i * 4 + 1] - ideal[i], 2); edges++; }
+                    if (Math.Abs(a[i * 4 + 1] - b[i * 4 + 1]) > 8) addedOff++;
+                }
+                report.AppendLine($"  {AntiAliasingRules.Name(level)}: edges off by {Math.Sqrt(sum / Math.Max(1, edges)):0.0} of 255, repaint {ms:0.0} ms");
+                report.AppendLine($"  {(addedOff == 0 ? "ok  " : "FAIL")} {AntiAliasingRules.Name(level)}: a stroke added later looks the same ({addedOff} pixels differ)");
+                using var picture = CanvasBitmap.CreateFromBytes(device, a, W, H, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized);
+                ds.DrawImage(picture, new Rect(n % 2 * W, n / 2 * (H / 2), W - 8, H / 2 - 8), new Rect(180, 30, (W - 8) / 5.0, (H / 2 - 8) / 5.0), 1f, CanvasImageInterpolation.NearestNeighbor);
+            }
+        }
+        await sheet.SaveAsync(Path.Combine(folder, "anti-aliasing.png"));
+    }
+
     /// <summary>A title must end up on the page it was typed on, however quickly the next page follows.</summary>
     private async Task CheckTitlesAsync(StringBuilder report)
     {
@@ -314,7 +377,7 @@ public sealed partial class MainWindow
         var found = new List<FrameworkElement>();
         void Walk(DependencyObject d)
         {
-            if (d is ComboBox or ToggleSwitch or ScrollViewer or Button) found.Add((FrameworkElement)d);
+            if (d is ScrollViewer or Button or Border { Tag: Shell.OptionStepper }) found.Add((FrameworkElement)d);
             for (int i = 0, n = VisualTreeHelper.GetChildrenCount(d); i < n; i++) Walk(VisualTreeHelper.GetChild(d, i));
         }
         async Task<Task> OpenAsync()
@@ -326,7 +389,12 @@ public sealed partial class MainWindow
             for (int i = 0; i < popups.Count; i++) if (popups[i].Child is { } c) Walk(c);
             return open;
         }
-        ComboBox Combo(string first) => found.OfType<ComboBox>().First(c => c.Items.Count > 0 && c.Items[0] is string s && s.StartsWith(first, StringComparison.Ordinal));
+        void Click(Button b) => ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(b)).Invoke();
+        string NameOf(DependencyObject d) => Microsoft.UI.Xaml.Automation.AutomationProperties.GetName(d);
+        Button Tile(PerformancePreset preset) => found.OfType<Button>().First(b => b.Tag is PerformancePreset p && p == preset);
+        bool Chosen(PerformancePreset preset) => found.OfType<Button>().Where(b => b.Tag is PerformancePreset && NameOf(b).EndsWith("selected", StringComparison.Ordinal)).Select(b => (PerformancePreset)b.Tag).SequenceEqual(new[] { preset });
+        // The arrow to the next choice, named after the option and what it is now.
+        Button Next(string option) => found.OfType<Button>().First(b => NameOf(b).StartsWith(option + ": ", StringComparison.Ordinal));
 
         foreach (var (style, theme) in new[] { (VisualStyle.Fluent, ThemeMode.Dark), (VisualStyle.Fluent, ThemeMode.Light), (VisualStyle.Glass, ThemeMode.Dark), (VisualStyle.Glass, ThemeMode.Light) })
         {
@@ -347,35 +415,53 @@ public sealed partial class MainWindow
         }
 
         UseLook(VisualStyle.Fluent, ThemeMode.Dark);
+        Settings.CustomPerformance = null;
+        async Task SaveAsync(Task open)
+        {
+            Click(found.OfType<Button>().First(b => b.Name == "PrimaryButton"));
+            await open;
+            await Task.Delay(300);
+        }
         foreach (var mode in PerformancePresets.All)
         {
             var open = await OpenAsync();
-            var modes = Combo("Automatic (rec");
-            modes.SelectedIndex = Array.IndexOf(PerformancePresets.All, mode);
+            Click(Tile(mode));
             await Task.Delay(150);
             await shot($"performance-mode-{mode}".ToLowerInvariant());
-            check($"mode {mode} stays chosen", modes.SelectedIndex == Array.IndexOf(PerformancePresets.All, mode));
-            var save = found.OfType<Button>().First(b => b.Name == "PrimaryButton");
-            ((Microsoft.UI.Xaml.Automation.Provider.IInvokeProvider)new Microsoft.UI.Xaml.Automation.Peers.ButtonAutomationPeer(save)).Invoke();
-            await open;
-            await Task.Delay(300);
-            check($"mode {mode} is saved with all its options", PerformanceOptions.From(Settings) == PerformancePresets.Options(mode));
+            check($"preset {mode} shows as chosen", Chosen(mode));
+            await SaveAsync(open);
+            check($"preset {mode} is saved with all its options", PerformanceOptions.From(Settings) == PerformancePresets.Options(mode));
         }
+        var quality = PerformancePresets.Options(PerformancePreset.RichestVisuals); // chosen last
         {
-            var open = await OpenAsync(); // Richest visuals is on
-            Combo("Auto (hardware").SelectedIndex = (int)PerformanceProfile.Balanced;
+            var open = await OpenAsync();
+            Click(Next("Frame rate limit"));
             await Task.Delay(150);
-            check("changing one option shows Custom", Combo("Automatic (rec").SelectedIndex == -1);
+            check("changing one option shows Custom", Chosen(PerformancePreset.Custom));
             await shot("performance-mode-custom");
-            Combo("Auto (hardware").SelectedIndex = (int)PerformanceProfile.Immersive;
-            await Task.Delay(150);
-            check("changing it back shows the mode again", Combo("Automatic (rec").SelectedIndex == Array.IndexOf(PerformancePresets.All, PerformancePreset.RichestVisuals));
+            Click(Next("V-Sync"));
+            Click(Tile(PerformancePreset.Automatic));
+            check("a preset replaces it", Chosen(PerformancePreset.Automatic));
             HideDialogs();
             await open;
-            check("Cancel changes nothing", PerformanceOptions.From(Settings) == PerformancePresets.Options(PerformancePreset.RichestVisuals));
+            check("Cancel changes nothing", PerformanceOptions.From(Settings) == quality && Settings.CustomPerformance is null);
         }
-        (Settings.PerformanceProfile, Settings.LowLatencyMode, Settings.PerformanceModeWhileWriting, Settings.AutoPrediction) = (before.Profile, before.FrameRate, before.BoostWhileWriting, before.AutoPrediction);
-        Settings.Animations = Settings.Animations with { Enabled = before.Animations };
+        var mine = quality with { FrameRate = LowLatencyMode.Fps150, VerticalSync = true };
+        {
+            var open = await OpenAsync();
+            Click(Next("Frame rate limit"));
+            Click(Next("V-Sync"));
+            Click(Tile(PerformancePreset.Automatic));
+            await SaveAsync(open);
+            check("a custom mix is remembered behind a preset", Settings.CustomPerformance == mine && PerformanceOptions.From(Settings) == PerformancePresets.Options(PerformancePreset.Automatic));
+            open = await OpenAsync();
+            Click(Tile(PerformancePreset.Custom));
+            check("Custom brings it back", Chosen(PerformancePreset.Custom));
+            await SaveAsync(open);
+            check("and saves it", PerformanceOptions.From(Settings) == mine);
+        }
+        before.ApplyTo(Settings);
+        Settings.CustomPerformance = null;
         ApplyDeviceTuning();
         ApplyBackdrop();
     }

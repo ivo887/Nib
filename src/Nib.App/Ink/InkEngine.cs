@@ -161,7 +161,15 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     /// </summary>
     private bool _presentPaced;
     private LowLatencyMode _lowLatencyMode;
-    private double TargetFps => LowLatencyRules.TargetFps(_lastRefreshHz, _lowLatencyMode);
+    /// <summary>For Nib.PerfRunner's --hz: frame rates as on a display with this refresh rate, to check them without having one.</summary>
+    private static readonly double s_testHz = double.TryParse(Environment.GetEnvironmentVariable("NIB_TEST_HZ"), System.Globalization.CultureInfo.InvariantCulture, out var hz) ? hz : 0;
+    private double TargetFps => LowLatencyRules.TargetFps(s_testHz > 0 ? s_testHz : _lastRefreshHz, _lowLatencyMode);
+    private bool _verticalSync;
+    /// <summary>
+    /// Frames are shown the moment they are done instead of at the next refresh. Only above the refresh rate: at or below it, waiting
+    /// costs no frames, and whole pictures look better.
+    /// </summary>
+    private bool PresentsAtOnce => IsOversampled && !_verticalSync && _renderer is { CanTear: true };
     private bool IsOversampled => LowLatencyRules.IsOversampled(_lowLatencyMode);
     private bool IsBatterySaver => LowLatencyRules.IsBatterySaver(_lowLatencyMode);
     private bool UsesTimerPacing => LowLatencyRules.UsesTimerPacing(_lowLatencyMode);
@@ -277,7 +285,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
             DeviceDescription = desc;
             Services.StartupClock.Mark("GraphicsDevice");
             _device.DeviceLost += OnDeviceLost;
-            _renderer = new PageRenderer(_device) { Tags = _tags, WetPoints = () => _processor.PointSpan, LowLatencyMode = _lowLatencyMode, TargetFps = TargetFps };
+            _renderer = new PageRenderer(_device) { Tags = _tags, WetPoints = () => _processor.PointSpan, AntiAliasing = _antiAliasing, LowLatencyMode = _lowLatencyMode, TargetFps = TargetFps };
             _renderer.PostToInk = a => _ink.TryEnqueue(() => a());
             _renderer.NeedFrame = RequestPacedRender;
             _renderer.Images.Store = Pictures;
@@ -314,6 +322,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
                 bool paced = _pacedRenderPending;
                 _pacedRenderPending = false;
                 if (paced || _inertia.IsActive || _viewAnimActive || _wheel.IsActive || HasTouchpadPending)
+                {
+                    _inPacedFrame = true;
+                    try { RenderNow(); }
+                    finally { _inPacedFrame = false; }
+                }
+                else if (_touchpadActive && BridgeTouchpadStep())
                 {
                     _inPacedFrame = true;
                     try { RenderNow(); }
@@ -377,18 +391,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
     private void CreateSwapChain(float w, float h, float scale)
     {
         _w = MathF.Max(w, 1); _h = MathF.Max(h, 1); _scale = scale;
-        // Opaque (alpha "ignore"): the page always covers the panel, and an opaque swap chain lets the
-        // compositor skip blending it and, on GPUs that support it (Intel Xe2 does), scan it out from a
-        // hardware overlay plane instead of copying it into the desktop image.
-        // 3 buffers with MaximumFrameLatency=1 prevents CreateDrawingSession from kernel-blocking on the ink thread when a
-        // frame finishes ahead of VBlank, while MaximumFrameLatency=1 still caps presentation latency to 1 frame.
-        var swap = new CanvasSwapChain(_device!, _w, _h, 96f * scale,
-            Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, 3, CanvasAlphaMode.Ignore);
+        var swap = PageSwapChain.Create(_device!, _w, _h, 96f * scale);
         _renderer!.AttachSwapChain(swap, _w, _h, scale);
         _view.RasterScale = scale;
         _view.SetViewport(_w, _h);
         // The XAML property must be set on the UI thread; rendering into it from here is fine.
-        Platform.UiTimers.Post(_ui, () => _panel.SwapChain = swap);
+        Platform.UiTimers.Post(_ui, () => _panel.SwapChain = swap.Canvas);
     }
 
     /// <summary>
@@ -513,7 +521,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         _view.RasterScale = ns;
         try
         {
-            _renderer!.Resize(_w, _h, _scale);
+            if (!_renderer!.Resize(_w, _h, _scale)) CreateSwapChain(_w, _h, _scale);
             _view.SetViewport(_w, _h);
         }
         catch (Exception e) when (DeviceLost(e)) { _view.SetViewport(_w, _h); }
@@ -565,17 +573,29 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         });
     }
 
-    public void SetLowLatencyMode(LowLatencyMode mode)
+    public void SetAntiAliasing(AntiAliasing level) => _ink.TryEnqueue(() =>
+    {
+        _antiAliasing = level;
+        if (_renderer is null || _renderer.AntiAliasing == level) return;
+        _renderer.AntiAliasing = level;
+        RequestRender();
+    });
+
+    private AntiAliasing _antiAliasing;
+
+    /// <param name="verticalSync">Never show half a new picture, which holds the frame rate to the display's in the modes above it.</param>
+    public void SetLowLatencyMode(LowLatencyMode mode, bool verticalSync)
     {
         PerfCounters.Instance.LowLatencyMode = mode;
         PerfCounters.Instance.TargetFps = LowLatencyRules.TargetFps(_lastRefreshHz, mode);
         _ink.TryEnqueue(() =>
         {
             _lowLatencyMode = mode;
+            _verticalSync = verticalSync;
             double fps = TargetFps;
             PerfCounters.Instance.LowLatencyMode = mode;
             PerfCounters.Instance.TargetFps = fps;
-            if (LowLatencyRules.UsesTimerPacing(mode)) _presentPaced = false;
+            _presentPaced = false;
             ThreadTuning.SetPowerSaving(LowLatencyRules.IsBatterySaver(mode));
             if (!LowLatencyRules.IsBatterySaver(mode)) _idleTrimTimer?.Stop();
             if (_renderer is not null)
@@ -1466,7 +1486,8 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         {
             double sinceMs = (Stopwatch.GetTimestamp() - _lastPresentTicks) * 1000.0 / Stopwatch.Frequency;
             double frameMs = 1000.0 / TargetFps;
-            if (sinceMs < frameMs * 0.72)
+            // On the timer (every mode but the display's own rate) a frame slot is a promise: no frames in between, so the cap holds.
+            if (sinceMs < frameMs * (UsesTimerPacing ? 0.95 : 0.72))
             {
                 _pacedRenderPending = true;
                 RequestAnimationFrame();
@@ -1661,10 +1682,12 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
         bool continuous = _inertia.IsActive || _viewAnimActive || _wheel.IsActive || touchpadWasPending || _touchpadActive;
         double inputAgeMs = _pendingInputTicks != 0 ? (now - _pendingInputTicks) * 1000.0 / Stopwatch.Frequency : 0;
         bool more;
+        bool atOnce = _renderer.PresentAtOnce = PresentsAtOnce;
         try { more = _renderer.Render(continuous, inputAgeMs); }
         catch (Exception e) when (DeviceLost(e)) { return; } // recovery is queued; it draws the next frame
         LastFrameWidth = _renderer.Width;
-        _presentPaced = _renderer.LastPresentMs > 250.0 / Math.Max(TargetFps, 30.0); // a quarter of a frame slot
+        // Never in the 75 % mode: following the display there would go over its cap.
+        _presentPaced = !atOnce && !IsBatterySaver && _renderer.LastPresentMs > 250.0 / Math.Max(TargetFps, 30.0); // a quarter of a frame slot
 
         long presented = Stopwatch.GetTimestamp();
         _lastPresentTicks = presented;
@@ -1675,7 +1698,7 @@ internal sealed partial class InkEngine : ITouchGestureHandler, IDisposable
                 | (_gestures.IsManipulating ? FrameActivity.Gesture : 0) | (_inertia.IsActive ? FrameActivity.Fling : 0)
                 | (wheelWasActive ? FrameActivity.Wheel : 0) | (_viewAnimActive ? FrameActivity.ViewAnimation : 0)
                 | (more ? FrameActivity.Tiles : 0) | (_touchpadActive ? FrameActivity.Touchpad : 0);
-            Diagnostics.FrameLog.Frame(_renderer.SwapChain, frameStart, presented, inputAgeMs, what);
+            Diagnostics.FrameLog.Frame(_renderer.SwapChain?.Canvas, frameStart, presented, inputAgeMs, what);
         }
         if (_pendingInputTicks != 0)
         {

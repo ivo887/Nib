@@ -93,7 +93,7 @@ public sealed partial class MainWindow
                 AppendHitReport(report);
             }
             await SaveSheetAsync(Path.Combine(folder, "sheet-aurora.png"), glassTiles);
-            // A custom accent (Settings > Appearance > Accent color) instead of the Windows accent.
+            // A custom accent (Settings > Look & layout > Accent color) instead of the Windows accent.
             Settings.Theme = ThemeMode.Dark; Settings.NavigatorPinned = true; Settings.AccentColor = 0xFF00A86Bu; Settings.AccentSource = AccentSource.Custom;
             ApplyBackdrop(); ApplyResponsiveLayout(instantNav: true);
             await Task.Delay(600);
@@ -170,6 +170,7 @@ public sealed partial class MainWindow
             await (await CaptureRootAsync()).SaveAsync(Path.Combine(folder, "title-focused.png"));
 
             await CheckInkAsync(folder, report);
+            await CheckAntiAliasingAsync(folder, report);
             await CheckTitlesAsync(report);
             await CheckSurfacesAsync(folder, report);
             await CheckWindowSizesAndModesAsync(folder, report);

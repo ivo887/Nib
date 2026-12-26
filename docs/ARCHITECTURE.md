@@ -92,7 +92,14 @@ Nib.sln
 * **The 75, 150 and 200 % modes run on a timer with fixed slots** (`LowLatencyRules.NextSlot`), so the time a frame takes to
   draw is not added to the period. Missed slots are skipped, and a frame drawn at once for input restarts them. When
   `Present(0)` itself waits for the display, that wait is the pacing and the timer is not used (`InkEngine._presentPaced`).
-  On a 60 Hz panel this keeps most motion near 60 frames a second in the 200 % mode; writing after a pause reaches about 110.
+* **Above the refresh rate, frames are presented with tearing allowed.** On a composition swap chain a plain `Present(0)` still
+  waits about one refresh, whatever the buffer count, swap effect or frame latency, which held the 150 and 200 % modes to the
+  display's rate. `PageSwapChain` therefore creates the chain through DXGI with `ALLOW_TEARING` (Win2D can't) and presents with
+  `DXGI_PRESENT_ALLOW_TEARING`, unless V-Sync is on in Settings. The other modes present as before. Where tearing is not supported
+  the plain Win2D chain is used. A resize goes through DXGI too; a DPI change makes a new chain.
+* **Touchpad steps are shared out.** Touchpad positions arrive once per refresh, so in the faster modes each step is spread over
+  the frames until the next one (`TouchpadTrackerMath.TakeShare`). When the next step is late, a steady scroll goes on for one frame
+  and the following step is shortened by as much (`BridgeTouchpadStep`).
 * **Tool changes apply on the next stroke.** The UI replaces an immutable `ToolState` reference. The
   ink thread reads it at pointer-down. Nothing waits on a dispatcher.
 * **The UI thread only does UI work.** Disk I/O, page loading, export and settings writes run
@@ -115,7 +122,9 @@ Each frame, in order:
    from a coarser level (key − 64) instead of leaving gaps. A tile holds the background, highlighter
    and ink, and text. Tiles go through LRU eviction with a budget derived from the viewport, and render
    targets are pooled, so panning allocates no GPU memory in steady state. Tiles are drawn aliased at
-   pixel-snapped rectangles, so no seams appear.
+   pixel-snapped rectangles, so no seams appear. With supersampling (`AntiAliasing`), the painted part of a tile is drawn into a
+   shared target 2 or 4 times larger and halved into the tile with linear filtering, which averages the pixels exactly; new
+   strokes then repaint the area under them instead of being drawn on top.
 2. **Committed strokes are baked into tiles.** A finished stroke is queued onto the tiles it touches as
    a pending add and drawn on top of them in the same frame the wet stroke disappears, so nothing
    flickers and no re-rasterization is needed. Erase and move operations invalidate only the affected

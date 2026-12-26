@@ -118,9 +118,9 @@ In Visual Studio, open `Nib.sln`, choose **x64** or **ARM64**, set **Nib.App** a
 |---|---|
 | **Top bar** | ☰ shows or hides the side menu. Next to it are the notebook › section breadcrumb and the page title (click to rename). The search pill in the middle opens Ctrl+K search. On the right are zoom (shown while zoomed), the page and view menu, and Settings. |
 | **Side menu** | Left column: the notebook switcher (with a menu to create, rename, recolor, move, export or delete notebooks), Recent, Starred, Tags, and the sections of the current notebook with their color dots. Right column: the pages of the section you're browsing, with title and last-edited time; subpages are indented. Clicking a section browses it without leaving your page, and clicking a page opens it. Drag pages to reorder them, or drop them on a section to move them; sections reorder the same way. The search box at the top searches every notebook. **Pin** it beside the page (wide windows), or let it **float** over the page with a soft edge shadow. It can sit on the left or the right. |
-| **Toolbar** | A floating dock over the page. Drag its handle to the top, bottom, left or right edge. Choose its buttons and their order in Settings › Workspace. |
+| **Toolbar** | A floating dock over the page. Drag its handle to the top, bottom, left or right edge. Choose its buttons and their order in Settings › Look & layout. |
 | **Minimap** | A small overview in the corner when the page is zoomed in or larger than the window. Drag the frame to move around the page. |
-| **Section tabs** | An optional strip of section tabs above the page (View menu or Settings › Workspace). |
+| **Section tabs** | An optional strip of section tabs above the page (View menu or Settings › Look & layout). |
 | **Focus mode (F11)** | Hides the top bar and side menu. The toolbar becomes a dock that also carries navigation, zoom, the side menu and an exit button. |
 
 ### Tools
@@ -193,24 +193,24 @@ any notebook, or run commands such as new page, background, toolbar position, fo
 
 - Export a page, section or notebook as **PDF** (vector ink, highlighter and pencil blended like on screen),
   **PNG** (96 to 600 dpi) or **SVG**, with or without the paper pattern. Exports either ask where to save or go
-  straight to a folder (Settings › Saving & Export).
+  straight to a folder (Settings › Saving & export).
 - Back up all notebooks to one `.nibpkg` file and restore from it.
-- An automatic backup once a day keeps the last 7 (Settings › Saving & Export).
+- An automatic backup once a day keeps the last 7 (Settings › Saving & export).
 - Move the notebook folder to another drive or OneDrive. Network drives are refused, because the database can be
   damaged there.
 
 ## Appearance
 
-Everything here is in **Settings › Appearance** and applies live.
+The theme and accent color are in **Settings › Look & layout**, the visual style in **Settings › Performance**. All apply live.
 
 | Setting | Choices |
 |---|---|
 | **App theme** | Follow Windows, Light or Dark. |
 | **Accent color** | **Windows accent color** (default; leans a little toward the wallpaper), **Wallpaper colors**, or a **Custom color** from the color picker. It applies to both visual styles. With Wallpaper or Custom, the top bar takes a wash of the chosen color so it blends with the side menu. |
-| **Visual style** | **Automatic** (Aurora with the Immersive profile, Fluent otherwise), **Fluent** or **Aurora**. Ultra Fast always shows Fluent. |
+| **Visual style** | **Auto** (Aurora with the Immersive profile, Fluent otherwise), **Fluent** or **Aurora**. Ultra Fast always shows Fluent. |
 | **Dark pages** | Show pages inverted in the dark theme (exports keep the real colors), optionally on pure black for OLED panels. |
 
-Window material and animations are in **Settings › Performance**, with everything else that costs speed or power.
+The visual style, window material and animations are in **Settings › Performance**, with everything else that costs speed or power.
 
 ### Fluent
 
@@ -239,39 +239,55 @@ Mica, and puts accent indicators where Windows does.
 
 ## Performance
 
-Every option that trades speed, battery and visuals is in **Settings › Performance**. **Mode** sets them together:
+**Settings › Performance** works like a game's graphics menu. Pick a preset, or change any option with its arrows (or the
+← and → keys):
 
-| Mode | Profile | Frame rate | Boost while writing | Animations |
-|---|---|---|---|---|
-| **Automatic** (default) | Auto | Standard (100%) | On | On |
-| **Fastest ink** | Auto | Ultra-low latency (200%) | On | On |
-| **Save battery** | Ultra Fast | Battery saver (75%) | Off | Off |
-| **Richest visuals** | Immersive | Standard (100%) | On | On |
+| Preset | Quality profile | Anti-aliasing | Frame rate limit | V-Sync | Boost while writing | Animations |
+|---|---|---|---|---|---|---|
+| **Auto** (default) | Auto | Standard | The display's own | – | On | On |
+| **Battery** | Ultra Fast | Standard | 75% | – | Off | Off |
+| **Performance** | Auto | Standard | 200% | Off | On | On |
+| **Quality** | Immersive | SSAA 4× | The display's own | – | On | On |
+| **Custom** | Your own mix, remembered when you try a preset | | | | | |
 
-Every mode uses automatic stroke prediction. You can still change each option below the mode, which then reads **Custom**.
-An option that has no effect with the others is greyed out, with the reason next to it.
+Changing an option switches to **Custom**. The Smoothness, Visuals and Power use bars estimate what the options come to; they are
+not measurements. An option that has no effect with the others is greyed out, with the reason next to it.
 
-**Visual effects** on the same page holds the window material (Mica, Mica Alt, Acrylic or a solid color; Aurora brings its
-own backdrop) and the animations: a master switch, plus pane transitions, overlays, smooth page zoom and scroll, and
-button feedback, at Snappy, Normal or Relaxed pace. **This device** shows the detected hardware and the resulting tuning.
+The window material is Mica, Mica Alt, Acrylic or a solid color (Aurora brings its own backdrop). Animations have a master switch,
+plus pane transitions, overlays, smooth page zoom and scroll, and button feedback, at Snappy, Normal or Relaxed pace.
+**This device** shows the detected hardware and the resulting tuning.
 
 ### Profiles
 
-**Settings › Performance › Profile.** Ink latency is the top priority in every profile.
+**Settings › Performance › Quality profile.** Ink latency is the top priority in every profile.
 
 | Profile | What it does |
 |---|---|
 | **Auto** (default) | Tuned to the detected hardware. On Lunar Lake (Core Ultra 200V) the ink thread is pinned to the P-cores while writing, there are 4 workers and the display refresh rate is boosted. On a 15 W ULV CPU (i5-8250U, UHD 620) it uses 2 workers, a lean tile cache and thermal-safe pacing, and it backs off on battery saver. |
 | **Balanced** | Full visual quality with low-latency ink on any PC. |
 | **Ultra Fast** | The lowest CPU, GPU and memory use: solid chrome and overlays, animations off, no wallpaper decoding, a throttled minimap and a lean cache. |
-| **Immersive** | Balanced's ink and cache budgets, every translucent surface kept on (even on battery saver), and the Aurora style under Automatic. |
+| **Immersive** | Balanced's ink and cache budgets, every translucent surface kept on (even on battery saver), and the Aurora style when the visual style is Auto. |
 
 *Boost while writing* raises the display refresh rate and pins ink to the performance cores while the pen is
 near. Stroke prediction adapts to the display's refresh rate and frame-rate mode automatically, or you can set a fixed horizon.
 
+### Anti-aliasing
+
+**Settings › Performance › Anti-aliasing** sets how smooth the edges of ink are on screen. Exports are not affected.
+
+| Level | What it does | Average edge error |
+|---|---|---|
+| **Off** | Hard pixel edges. | 44 of 255 |
+| **Standard** (default) | Direct2D's own smoothing. | 10 |
+| **SSAA 4×** | Draws finished ink at twice the size in each direction and scales it down. | 3 |
+| **SSAA 16×** | The same at four times the size. | 0.6 |
+
+The error compares each level with the same strokes drawn eight times larger. Finished ink is kept in tiles, so supersampling costs
+only when tiles are drawn, not on every frame. The stroke under the pen has Standard smoothing and gets the chosen level when you lift the pen.
+
 ### Frame rate & power modes
 
-**Settings › Performance › Frame rate.** Every mode stays at **0% CPU when idle**.
+**Settings › Performance › Frame rate limit.** The menu shows the FPS for your display. Every mode stays at **0% CPU when idle**.
 
 | Mode | Target FPS (60 / 120 Hz) | What it does |
 |---|---|---|
@@ -280,20 +296,22 @@ near. Stroke prediction adapts to the display's refresh rate and frame-rate mode
 | **Low latency (150%)** | 90 / 180 FPS | Oversampled high-resolution timer pacing with `Present(0)` so DWM always scans out the freshest frame before VBlank. |
 | **Ultra-low latency (200%)** | 120 / 240 FPS | Maximum responsiveness for fast ink, erase, pan and zoom on active frames; zero overhead while idle. |
 
-The target is an upper limit. When Windows makes Nib wait for each display refresh, frames come at the refresh rate instead: on
-a 60 Hz screen, most scrolling, zooming and steady writing stays near 60 FPS in the 150% and 200% modes.
+**V-Sync** matters only in the 150% and 200% modes. Off (the default), each frame is shown the moment it is ready, like in a game,
+so the page follows the pen and fingers more closely, but fast motion can show a tear line. On, pictures are always whole, and
+Windows holds most motion to the display's own rate.
+
+Measured on a 60 Hz screen at 200% (target 120): 117–120 FPS for writing, erasing, scrolling and zooming. With the 240 FPS target
+of a 120 Hz screen, simulated on the same PC: 240 FPS for touchpad scrolling and 215 for writing.
 
 ## Settings
 
 | Section | What's there |
 |---|---|
-| **Performance** | One mode for everything, then profile, frame rate (75% / 100% / 150% / 200%), boost while writing, stroke prediction, window material, animations, the detected device with its active tuning, debug overlay (see [Performance](#performance)). |
-| **Pen & Tilt** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips, handwriting search and its language. |
+| **Performance** | Presets or a custom mix: frame rate limit (75% / 100% / 150% / 200%), V-Sync, quality profile, boost while writing, stroke prediction, anti-aliasing, visual style, window material, animations, the detected device with its active tuning, debug overlay (see [Performance](#performance)). |
+| **Look & layout** | Theme, accent color, dark pages (see [Appearance](#appearance)), toolbar position, button size, buttons and their order, side menu side, pinned side menu, section tabs, minimap. |
+| **Pen & touch** | Eraser type and size, barrel button, shape snapping (hold time, angle lock), tilt on or off, dead zone, axis flips, handwriting search and its language, draw with finger, palm rejection delay and size, two- and three-finger taps. |
 | **Pointer** | Style (nib outline, dot, crosshair, ring, none), size, color, opacity, thickness, center dot, show while drawing, and the Windows cursor over the page. |
-| **Touch** | Draw with finger, palm rejection delay and size, two- and three-finger taps. |
-| **Workspace** | Toolbar position, button size, buttons and their order, side menu side, pinned side menu, section tabs, minimap. |
-| **Appearance** | Theme, accent color, visual style, dark pages (see [Appearance](#appearance)). |
-| **Saving & Export** | Notebook folder, backup and restore, automatic backups, how long the recycle bin keeps things, export format, PNG resolution, paper pattern, save location. |
+| **Saving & export** | Notebook folder, backup and restore, automatic backups, how long the recycle bin keeps things, export format, PNG resolution, paper pattern, save location. |
 | **Shortcuts** | Click a box and press the new key combination; duplicates are refused. |
 | **About** | Version and data folder. |
 

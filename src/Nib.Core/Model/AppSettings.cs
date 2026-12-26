@@ -37,6 +37,14 @@ public sealed class AppSettings
     public PerformanceProfile PerformanceProfile { get; set; } = PerformanceProfile.Auto;
     /// <summary>Lower-latency frame pacing mode: Off (100% display Hz), Fps150 (150%), or Fps200 (200%).</summary>
     public LowLatencyMode LowLatencyMode { get; set; } = LowLatencyMode.Off;
+    /// <summary>
+    /// Show whole pictures only. Off lets the modes above the refresh rate reach their frame rate: new pictures appear mid-refresh, so
+    /// fast motion can show a tear line. No effect at or below the refresh rate.
+    /// </summary>
+    public bool VerticalSync { get; set; }
+    public AntiAliasing AntiAliasing { get; set; }
+    /// <summary>The last mix of performance options that was no preset: what Settings > Performance > Custom brings back.</summary>
+    public PerformanceOptions? CustomPerformance { get; set; }
 
     /// <summary>Palm rejection: touch is ignored while the pen is near and for this long after it leaves (ms).</summary>
     public int PalmRejectionMs { get; set; } = 450;

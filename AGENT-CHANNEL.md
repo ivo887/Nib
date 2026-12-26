@@ -1289,3 +1289,21 @@ New `tests\Nib.Core.Tests\NativeParityTests.cs` (both tests fail on the old DLL)
 - `--ui-check`: `CheckPerformanceTabAsync` (alone with `NIB_UI_CHECK=features NIB_UI_PART=performance`). `NIB_UI_CHECK=looks` and `=features` are the two halves of the full check and can run at once with separate `--data` folders.
 
 **Found:** tests 639/639, 0 warnings, AOT publish fine, both halves of `--ui-check` on the AOT build: 159 ok, 0 failed. **Locks released.**
+
+### 2026-12-26 23:12 — Claude (local)
+**Did** (Ivaylo asked for both; not committed, not installed):
+- The 150 and 200 % modes really go above the refresh rate. `Present(0)` waits about 15 ms on our composition swap chain whatever the buffers, effect, latency or waitable flag; only `ALLOW_TEARING` + `DXGI_PRESENT_ALLOW_TEARING` doesn't. `PageSwapChain.cs` (new) makes the chain through DXGI and wraps it for Win2D; a plain Win2D chain is the fallback. Modes at or below the refresh rate present as before. New setting `VerticalSync` (off) turns it back.
+- Touchpad steps are spread over the frames until the next position (`TouchpadTrackerMath.TakeShare`).
+- Settings > Performance is laid out like a game's graphics menu: preset tiles, Custom (remembered in `CustomPerformance`), estimate bars, `OptionStepper` (new) for each option.
+- `Nib.PerfRunner`: `--hz N` simulates a display rate for the frame target, `--vsync` turns V-Sync on.
+
+**Found:** 60 Hz panel, target 120: 117-120 fps in pen, eraser, touchpad, flings, wheel, zoom (60 before; 60 with V-Sync). Simulated 120 Hz, target 240: touchpad 240, pen 215. Standard mode as in the installed build. Tests 652/652, 0 warnings, both `--ui-check` halves 162 ok, 0 failed, `--drawing` all passed (three-finger tap skipped). "UI thread longest stall" misses its target in the installed build too (31 and 36 ms, target 8). Not tested: a real 120 Hz screen, a DPI change, a lost graphics device. **Locks released.**
+
+### 2026-12-27 00:32 — Claude (local)
+**Did** (committed and pushed at Ivaylo's word together with the entry above; not installed):
+- Settings has 7 tabs: Performance, Look & layout (Workspace + Appearance), Pen & touch, Pointer, Saving & export, Shortcuts, About. Visual style moved to Performance. `ResolveSettingsTab` still takes the old names.
+- Anti-aliasing levels (`AntiAliasing`, `AntiAliasingRules`): Off, Standard, SSAA 4x, SSAA 16x. Supersampling happens in `PageRenderer.RasterTile` through a shared large tile that is halved into the tile. The Quality preset uses 4x. `--ui-check`: `CheckAntiAliasingAsync` (alone with `NIB_UI_PART=aa`).
+- Frame rate: a steady touchpad scroll bridges a step that Windows delivers late (`BridgeTouchpadStep`); the 75 % mode keeps its cap (the pen ran at 56 fps instead of 45).
+- Startup: `ApplyDynamicTopBarColors` ran six times before the first frame, now only when something it depends on changed. **A new input to it must go into that comparison too.**
+
+**Found:** 200 % on 60 Hz: touchpad late frames 1-3.5 % -> 0.2 %, all motions 117-121 fps, also with SSAA 16x. First writable frame 20-45 ms earlier (about 520 ms). Edge error against an 8x reference: 44 / 10 / 3 / 0.6 of 255. One frame of 25-50 ms remains about 1.6 s after the first motion of a session, inside `Present`; the refresh-rate boost, frame latency and Nib's timers are not the cause. Warming up WARP, frame latency 3 and an earlier title bar did not help and were dropped. Tests 653/653, both `--ui-check` halves 166 ok, 0 failed, `--drawing` all passed (three-finger tap skipped). Not tested: a real 120 Hz screen. **Locks released.**

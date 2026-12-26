@@ -64,6 +64,7 @@ internal sealed partial class InkEngine
             if (!_tpHasPending) _tpCursor = cursor;
             TouchpadTrackerMath.Accumulate(ref _tpPanX, ref _tpPanY, ref _tpZoom, panDx, panDy, zoomFactor, _tpCursor);
             _tpHasPending = true;
+            _tpFrames = PresentsAtOnce && _touchpadActive ? TouchpadTrackerMath.FramesPerStep(TargetFps, _lastRefreshHz) : 1;
         }
         if (Interlocked.CompareExchange(ref _tpWakeQueued, 1, 0) == 0)
         {
@@ -86,7 +87,7 @@ internal sealed partial class InkEngine
         _touchpadActive = false;
         _ink.TryEnqueue(DispatcherQueuePriority.High, () =>
         {
-            if (StepTouchpadPending()) PostViewIfEditing();
+            if (StepTouchpadPending(all: true)) PostViewIfEditing();
             _touchpadZooming = false;
             ScheduleSettle();
             NotifyScrollState(force: true);
@@ -94,18 +95,26 @@ internal sealed partial class InkEngine
         });
     }
 
-    /// <summary>Render-frame step (ink thread): applies every pending tracker step at once.</summary>
-    private bool StepTouchpadPending()
+    /// <summary>Frames left to spread the pending steps over. Windows reports a touchpad once per refresh; faster frames would show no motion in between.</summary>
+    private int _tpFrames = 1;
+
+    /// <summary>Render-frame step (ink thread): applies the pending tracker steps, or this frame's share of them above the refresh rate.</summary>
+    private bool StepTouchpadPending(bool all = false)
     {
         float dx, dy, zoom;
         Vector2 c;
         lock (_tpGate)
         {
+            if (all && _tpBridged) _tpHasPending = true; // give back what was moved ahead
             if (!_tpHasPending) return false;
-            dx = _tpPanX; dy = _tpPanY; zoom = _tpZoom; c = _tpCursor;
-            _tpPanX = _tpPanY = 0f;
-            _tpZoom = 1f;
-            _tpHasPending = false;
+            _tpBridged = false;
+            c = _tpCursor;
+            int frames = all ? 1 : Math.Max(1, _tpFrames);
+            TouchpadTrackerMath.TakeShare(ref _tpPanX, ref _tpPanY, ref _tpZoom, frames, out dx, out dy, out zoom);
+            _tpFrames = frames - 1;
+            _tpHasPending = frames > 1;
+            _tpSteady = zoom == 1f && new Vector2(dx, dy) is var now && now.LengthSquared() >= 1f && Vector2.Dot(now, _tpShare) >= 0.8f * _tpShare.LengthSquared();
+            _tpShare = zoom == 1f ? new Vector2(dx, dy) : default;
         }
         if (MathF.Abs(zoom - 1f) > 1e-6f)
         {
@@ -116,6 +125,30 @@ internal sealed partial class InkEngine
             ScheduleSettle();
         }
         if (dx != 0f || dy != 0f) _view.Pan(dx, dy);
+        return true;
+    }
+
+    private Vector2 _tpShare;            // what the last frame moved
+    private bool _tpSteady, _tpBridged;  // that was no slower than the one before; the view is one share ahead of the fingers
+
+    /// <summary>
+    /// Above the refresh rate Windows' next step sometimes comes just after the frame that needs it, which left that frame out. A
+    /// steady scroll goes on for that one frame, and the step that follows is shortened by as much. False when there is nothing to bridge.
+    /// </summary>
+    private bool BridgeTouchpadStep()
+    {
+        if (!PresentsAtOnce) return false;
+        lock (_tpGate)
+        {
+            if (_tpHasPending) return true;
+            if (_tpBridged) { _tpHasPending = true; _tpFrames = 1; return true; } // no step came: back to where the fingers are
+            if (!_tpSteady) return false;
+            _tpSteady = false;
+            var moved = TouchpadTrackerMath.PanBy(_view, _tpShare); // less than the share at the edge of the page
+            if (moved == default) return false;
+            _tpBridged = true;
+            TouchpadTrackerMath.Accumulate(ref _tpPanX, ref _tpPanY, ref _tpZoom, -moved.X, -moved.Y, 1f, _tpCursor);
+        }
         return true;
     }
 

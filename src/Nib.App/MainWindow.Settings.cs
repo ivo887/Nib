@@ -21,8 +21,8 @@ namespace Nib.App;
 
 /// <summary>
 /// Reordered, searchable Settings dialog:
-/// Performance · Pen &amp; Tilt · Pointer · Touch · Workspace · Appearance · Saving &amp; Export · Shortcuts · About.
-/// Everything that trades speed, power and visuals is on Performance: one mode sets all of it, each option can be changed below.
+/// Performance · Look &amp; layout · Pen &amp; touch · Pointer · Saving &amp; export · Shortcuts · About.
+/// Everything that trades speed, power and visuals is on Performance, laid out like a game's graphics menu: presets, Custom, and one stepper per option.
 /// Every setting card can be found via live cross-section search while keeping live control bindings intact.
 /// </summary>
 public sealed partial class MainWindow
@@ -30,12 +30,10 @@ public sealed partial class MainWindow
     private static readonly string[] SettingsTabs =
     {
         "Performance",
-        "Pen & Tilt",
+        "Look & layout",
+        "Pen & touch",
         "Pointer",
-        "Touch",
-        "Workspace",
-        "Appearance",
-        "Saving & Export",
+        "Saving & export",
         "Shortcuts",
         "About",
     };
@@ -43,11 +41,9 @@ public sealed partial class MainWindow
     private static readonly string[] SettingsGlyphs =
     {
         "\uE945", // SpeedHigh
+        "\uE790", // Color
         "\uE76D", // InkingTool / Pen
         "\uE8B0", // Pointer
-        "\uE815", // Touch
-        "\uE700", // Workspace / Navigation
-        "\uE790", // Color / Appearance
         "\uE74E", // Save
         "\uE765", // Keyboard
         "\uE946", // Info
@@ -60,10 +56,10 @@ public sealed partial class MainWindow
             if (string.Equals(SettingsTabs[i], openTab, StringComparison.OrdinalIgnoreCase)) return i;
         return openTab.ToLowerInvariant() switch
         {
-            "pen" or "tilt" => 1,
-            "toolbar" or "layout" => 4,
             "animations" or "device" or "battery" => 0,
-            "saving" or "export" => 6,
+            "toolbar" or "layout" or "workspace" or "appearance" or "theme" => 1,
+            "pen" or "tilt" or "touch" => 2,
+            "saving" or "export" => 4,
             _ => Math.Max(0, Array.FindIndex(SettingsTabs, t => t.Contains(openTab, StringComparison.OrdinalIgnoreCase))),
         };
     }
@@ -237,70 +233,120 @@ public sealed partial class MainWindow
 
         // ===== 0. Performance =====
         var perfTab = Tab();
-        // Not one of the modes: nothing is selected and the box says "Custom".
-        var perfPreset = CompactCombo(PerformancePresets.All.Select(PerformancePresets.Name), 0);
-        perfPreset.PlaceholderText = PerformancePresets.Name(PerformancePreset.Custom);
-        AutomationProperties_SetName(perfPreset, "Performance mode");
-        var perfProfile = CompactCombo(
-            new[]
+        OptionStepper Stepper(string name, int selected, params string[] choices) => new(name, choices, selected, dark);
+        OptionStepper Switch(string name, bool on) => new(name, on, dark);
+
+        // The presets, as tiles: the one that is on has the accent. Below them, what the options come to.
+        var presetTiles = new Dictionary<PerformancePreset, Button>();
+        var presetGrid = new Grid { ColumnSpacing = 8, Margin = new Thickness(0, 4, 0, 6) };
+        foreach (var (preset, glyph) in new[]
+        {
+            (PerformancePreset.Automatic, "\uE950"), (PerformancePreset.SaveBattery, "\uE83F"), (PerformancePreset.FastestInk, "\uEC4A"),
+            (PerformancePreset.RichestVisuals, "\uE790"), (PerformancePreset.Custom, "\uE9E9"),
+        })
+        {
+            var face = new StackPanel { Spacing = 6 };
+            face.Children.Add(new FontIcon { Glyph = glyph, FontSize = 20 });
+            face.Children.Add(new TextBlock { Text = PerformancePresets.Name(preset), FontSize = 12.5, HorizontalAlignment = HorizontalAlignment.Center });
+            var tile = new Button
             {
-                "Auto (hardware-tuned)",
-                "Balanced (full visuals)",
-                "Ultra Fast (lowest overhead)",
-                "Immersive (Aurora style, richest visuals)",
-            },
-            (int)s.PerformanceProfile);
+                Content = face, HorizontalAlignment = HorizontalAlignment.Stretch, Height = 74, Padding = new Thickness(2), CornerRadius = new CornerRadius(8),
+                Background = DesignTokens.InputWell(dark), BorderThickness = new Thickness(1.5), Tag = preset,
+            };
+            presetGrid.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(tile, presetGrid.Children.Count);
+            presetGrid.Children.Add(tile);
+            presetTiles[preset] = tile;
+        }
         var perfSummary = Hint("");
-        var perfMode = CompactToggle(s.PerformanceModeWhileWriting);
+        var meterRow = new Grid { ColumnSpacing = 24, Margin = new Thickness(0, 8, 0, 2) };
+        Action<int> Meter(string name)
+        {
+            var bars = new Grid { ColumnSpacing = 3, Height = 5 };
+            for (int i = 0; i < 5; i++)
+            {
+                bars.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+                var bar = new Rectangle { RadiusX = 2, RadiusY = 2 };
+                Grid.SetColumn(bar, i);
+                bars.Children.Add(bar);
+            }
+            var cell = new StackPanel { Spacing = 5 };
+            cell.Children.Add(new TextBlock { Text = name, FontSize = 11.5, Opacity = 0.78 });
+            cell.Children.Add(bars);
+            meterRow.ColumnDefinitions.Add(new ColumnDefinition { Width = new GridLength(1, GridUnitType.Star) });
+            Grid.SetColumn(cell, meterRow.Children.Count);
+            meterRow.Children.Add(cell);
+            return level =>
+            {
+                for (int i = 0; i < 5; i++) ((Rectangle)bars.Children[i]).Fill = i < level ? DesignTokens.AccentBrush(dark) : DesignTokens.SubtleBorder(dark);
+                AutomationProperties_SetName(cell, $"{name}: {level} of 5");
+            };
+        }
+        var smoothMeter = Meter("Smoothness");
+        var visualMeter = Meter("Visuals");
+        var powerMeter = Meter("Power use");
+
+        var perfProfile = Stepper("Quality profile", (int)s.PerformanceProfile, "Auto", "Balanced", "Ultra Fast", "Immersive");
         var pacingModes = new[] { LowLatencyMode.BatterySaver75, LowLatencyMode.Off, LowLatencyMode.Fps150, LowLatencyMode.Fps200 };
         int initialPacing = Array.IndexOf(pacingModes, s.LowLatencyMode);
-        if (initialPacing < 0) initialPacing = 1;
-        var lowLatency = CompactCombo(
-            pacingModes.Select(m => LowLatencyRules.Describe(m, _device.RefreshHz)).ToArray(),
-            initialPacing);
-        LowLatencyMode SelectedPacing() => pacingModes[Math.Clamp(lowLatency.SelectedIndex, 0, pacingModes.Length - 1)];
-        var autoPrediction = CompactToggle(s.AutoPrediction);
+        var lowLatency = Stepper("Frame rate limit", initialPacing < 0 ? 1 : initialPacing,
+            pacingModes.Select(m => $"{LowLatencyRules.TargetFps(_device.RefreshHz, m):0} FPS" + (m == LowLatencyMode.Off ? " (display)" : "")).ToArray());
+        LowLatencyMode SelectedPacing() => pacingModes[lowLatency.SelectedIndex];
+        var verticalSync = Switch("V-Sync", s.VerticalSync);
+        var perfMode = Switch("Boost while writing", s.PerformanceModeWhileWriting);
+        var autoPrediction = Stepper("Stroke prediction", s.AutoPrediction ? 0 : 1, "Auto", "Manual");
         var (predictionHost, prediction) = CompactSlider(0, 30, 1, s.PredictionMs, " ms");
-        var debugToggle = CompactToggle(s.DebugOverlay);
+        var debugToggle = Switch("Performance overlay", s.DebugOverlay);
 
-        var backdrop = CompactCombo(new[] { "Mica (wallpaper tint)", "Mica Alt (richer tint)", "Acrylic (translucent)", "Solid color (lowest GPU)" }, (int)s.Backdrop);
+        var antiAliasing = Stepper("Anti-aliasing", Math.Max(0, Array.IndexOf(AntiAliasingRules.All, s.AntiAliasing)), AntiAliasingRules.All.Select(AntiAliasingRules.Name).ToArray());
+        var visualStyle = Stepper("Visual style", (int)s.Style, "Auto", "Fluent", "Aurora");
+        var styleNote = Hint("");
+        var backdrop = Stepper("Window material", (int)s.Backdrop, "Mica", "Mica Alt", "Acrylic", "Solid color");
         var materialNote = Hint("");
         var anim = s.Animations ?? new AnimationSettings();
-        var animEnabled = CompactToggle(anim.Enabled);
-        var animPanes = CompactToggle(anim.PaneTransitions);
-        var animOverlays = CompactToggle(anim.OverlaysAndPopups);
-        var animCanvas = CompactToggle(anim.CanvasMotion);
-        var animMicro = CompactToggle(anim.MicroInteractions);
-        var animSpeed = CompactCombo(new[] { "Snappy (120 ms)", "Normal (175 ms)", "Relaxed (250 ms)" }, (int)anim.Speed);
+        var animEnabled = Switch("Animations", anim.Enabled);
+        var animPanes = Switch("Panes & drawers", anim.PaneTransitions);
+        var animOverlays = Switch("Overlays & popups", anim.OverlaysAndPopups);
+        var animCanvas = Switch("Page zoom & scroll", anim.CanvasMotion);
+        var animMicro = Switch("Button feedback", anim.MicroInteractions);
+        var animSpeed = Stepper("Animation speed", (int)anim.Speed, "Snappy", "Normal", "Relaxed");
         var animNote = Hint("The Ultra Fast profile turns animations off.");
-        var boostNote = Hint("Off while the frame rate is Battery saver.");
+        var boostNote = Hint("Off while the frame rate is below the display's.");
+        var syncNote = Hint("");
         var deviceInfoText = new TextBlock { TextWrapping = TextWrapping.Wrap, Opacity = 0.86, FontSize = 12, IsTextSelectionEnabled = true };
 
-        Card(perfTab, 0, "Performance mode",
-            "performance mode preset automatic fastest ink save battery richest visuals custom speed power",
-            SettingRow("Mode", "Sets profile, frame rate, boost, prediction and animations together", perfPreset),
-            perfSummary);
+        Card(perfTab, 0, "Preset",
+            "performance mode preset automatic auto fastest ink performance save battery richest visuals quality custom speed power graphics",
+            presetGrid, perfSummary, meterRow);
 
-        Card(perfTab, 0, "Speed & power",
-            "performance profile ultra fast balanced immersive light resources speed ram vram cpu gpu prediction latency p-core refresh rate drr 120hz boost writing low latency 150 200 fps frame rate oversample hz battery saver 75 eco power",
-            SettingRow("Profile", "Memory, background work and how much the interface may use the GPU", perfProfile),
-            SettingRow("Frame rate", "An upper limit: Windows often holds Nib to the display's own rate", lowLatency),
-            SettingRow("Boost while writing", "Raise the display's refresh rate and keep ink on the fast CPU cores", perfMode),
+        Card(perfTab, 0, "Frame rate & ink",
+            "prediction latency p-core refresh rate drr 120hz 240 boost writing performance low latency 150 200 fps frame rate limit vsync v-sync vertical sync tearing oversample hz battery saver 75 eco power",
+            SettingRow("Frame rate limit", "While something moves; Nib draws nothing when idle", lowLatency.Element),
+            SettingRow("V-Sync", "Whole pictures only. Off shows new frames at once, with a possible tear line in fast motion", verticalSync.Element),
+            syncNote,
+            SettingRow("Boost while writing", "Raise the display's refresh rate and keep ink on the fast CPU cores", perfMode.Element),
             boostNote,
-            SettingRow("Automatic stroke prediction", "Draws slightly ahead of the pen, matched to the display and frame rate", autoPrediction),
-            SettingRow("Prediction distance", "Used when automatic is off; 0 ms turns prediction off", predictionHost));
+            SettingRow("Stroke prediction", "Draws slightly ahead of the pen; Auto matches the display and frame rate", autoPrediction.Element),
+            SettingRow("Prediction distance", "For Manual; 0 ms turns prediction off", predictionHost));
 
-        Card(perfTab, 0, "Visual effects",
-            "window material mica acrylic solid backdrop animation smooth motion transitions panes drawers overlays toast zoom scroll inertia micro speed snappy",
-            SettingRow("Window material", "Backdrop behind the window's bars and panels", backdrop),
-            materialNote,
-            SettingRow("Animations", "Smooth motion of the interface and the page", animEnabled),
+        Card(perfTab, 0, "Graphics quality",
+            "performance profile ultra fast balanced immersive light resources speed ram vram cpu gpu window material mica acrylic solid backdrop anti-aliasing antialiasing aa ssaa supersampling smooth edges ink visual style appearance aurora fluent glass",
+            SettingRow("Quality profile", "Memory, background work and how much the interface may use the GPU", perfProfile.Element),
+            SettingRow("Anti-aliasing", "Smooth ink edges. SSAA draws finished ink larger and scales it down", antiAliasing.Element),
+            SettingRow("Visual style", "Windows' Fluent look, or Aurora's floating glass; Auto follows the quality profile", visualStyle.Element),
+            styleNote,
+            SettingRow("Window material", "Backdrop behind the window's bars and panels", backdrop.Element),
+            materialNote);
+
+        Card(perfTab, 0, "Animations",
+            "animation smooth motion transitions panes drawers overlays toast zoom scroll inertia micro speed snappy",
+            SettingRow("Animations", "Smooth motion of the interface and the page", animEnabled.Element),
             animNote,
-            SettingRow("Panes & drawers", "Side menu, section tabs and settings", animPanes),
-            SettingRow("Overlays & popups", "Messages, selection bar, minimap and toolbar", animOverlays),
-            SettingRow("Page zoom & scroll", "Eased zoom steps, arrow keys and flings", animCanvas),
-            SettingRow("Button feedback", "Buttons press down; in Aurora also hover lift and pointer light", animMicro),
-            SettingRow("Animation speed", null, animSpeed));
+            SettingRow("Panes & drawers", "Side menu, section tabs and settings", animPanes.Element),
+            SettingRow("Overlays & popups", "Messages, selection bar, minimap and toolbar", animOverlays.Element),
+            SettingRow("Page zoom & scroll", "Eased zoom steps, arrow keys and flings", animCanvas.Element),
+            SettingRow("Button feedback", "Buttons press down; in Aurora also hover lift and pointer light", animMicro.Element),
+            SettingRow("Animation speed", null, animSpeed.Element));
 
         Card(perfTab, 0, "This device",
             $"device hardware tuning cpu gpu pen digitizer display oled refresh {_device.ModelName} {_device.CpuName}",
@@ -309,9 +355,9 @@ public sealed partial class MainWindow
 
         Card(perfTab, 0, "Diagnostics",
             "debug overlay fps latency telemetry tilt readout",
-            SettingRow("Developer performance overlay", MenuKit.WithShortcut("Live FPS, latency & tilt", "DebugOverlay"), debugToggle));
+            SettingRow("Developer performance overlay", MenuKit.WithShortcut("Live FPS, latency & tilt", "DebugOverlay"), debugToggle.Element));
 
-        // ===== 1. Pen & Tilt =====
+        // ===== 2. Pen & touch =====
         var penTab = Tab();
         var tiltCfg = s.Tilt;
         var tiltOn = CompactToggle(tiltCfg.Enabled);
@@ -438,7 +484,7 @@ public sealed partial class MainWindow
         tiltOn.Toggled += (_, _) => TiltEnable();
         TiltEnable();
 
-        Card(penTab, 1, "Pen tilt",
+        Card(penTab, 2, "Pen tilt",
             "tilt angle lean shade azimuth invert flip dead zone fountain pencil brush calligraphy marker watercolor",
             SettingRow("Use pen tilt", "Fountain, Pencil, Brush, Calligraphy, Marker & Watercolor respond to lean", tiltOn),
             SettingRow("Upright dead zone", "Ignore minor lean around upright", tiltDeadHost),
@@ -449,7 +495,7 @@ public sealed partial class MainWindow
 
         var eraserMode = CompactCombo(new[] { "Stroke (whole strokes)", "Pixel (part of a stroke)" }, (int)s.EraserMode);
         var (eraserSizeHost, eraserSize) = CompactSlider(4, 60, 1, s.EraserSize, " px");
-        Card(penTab, 1, "Eraser",
+        Card(penTab, 2, "Eraser",
             "eraser stroke pixel size radius",
             SettingRow("Eraser type", "Erase whole strokes or parts of a stroke", eraserMode),
             SettingRow("Eraser diameter", "Screen DIPs regardless of zoom", eraserSizeHost));
@@ -459,7 +505,7 @@ public sealed partial class MainWindow
         snapHold.IsEnabled = s.ShapeSnap;
         snapOn.Toggled += (_, _) => snapHold.IsEnabled = snapOn.IsOn;
         var snapAngles = CompactToggle(s.SnapLineAngles);
-        Card(penTab, 1, "Shape & line snapping",
+        Card(penTab, 2, "Shape & line snapping",
             "shape snap line arrow circle ellipse triangle rectangle star heart polygon curve hold angle lock",
             SettingRow("Hold-to-snap when using Pen", "Pause pen at the end of a line or shape to snap", snapOn),
             SettingRow("Hold delay", "Time stationary before snapping", snapHoldHost),
@@ -482,17 +528,17 @@ public sealed partial class MainWindow
             forgetLetters.Content = "None yet";
             forgetLetters.IsEnabled = false;
         };
-        Card(penTab, 1, "Handwriting",
+        Card(penTab, 2, "Handwriting",
             "learn correct letters teach forget handwriting recognition ocr search ink to text convert language read words",
             SettingRow("Find handwriting in the search", "Nib reads your pages in the background, only on this computer", readInk),
             SettingRow("Handwriting language", "Add a language in Windows settings to see it here", inkLanguage),
             SettingRow("Letters learned from you", "Select some English handwriting, then choose Correct what Nib reads in its menu", forgetLetters));
 
-        Card(penTab, 1, "Pen hardware",
+        Card(penTab, 2, "Pen hardware",
             "barrel button side button eraser lasso right click",
             SettingRow("Barrel button action", "Action while holding stylus side button", barrel));
 
-        // ===== 2. Pointer =====
+        // ===== 3. Pointer =====
         var p = s.Pointer.Sanitized();
         var pointerTab = Tab();
         var preview = new Canvas { Width = 150, Height = 90 };
@@ -628,7 +674,7 @@ public sealed partial class MainWindow
         centerDot.Toggled += (_, _) => DrawPreview();
         DrawPreview();
 
-        Card(pointerTab, 2, "Hover pointer & cursor",
+        Card(pointerTab, 3, "Hover pointer & cursor",
             "pointer cursor hover nib dot crosshair ring hidden windows cross preview",
             Hint("Preview (a 5 DIP pen, ink shown beside it)"),
             previewBox,
@@ -636,7 +682,7 @@ public sealed partial class MainWindow
             SettingRow("Windows system cursor", "Override OS pointer on canvas", sysCursor),
             SettingRow("Show while drawing", "Keep pointer visible after contact", showWhileDrawing));
 
-        Card(pointerTab, 2, "Pointer size & styling",
+        Card(pointerTab, 3, "Pointer size & styling",
             "pointer size fixed color hex opacity thickness center dot",
             SettingRow("Pointer sizing", "Match active nib or use a fixed size", sizeMode),
             SettingRow("Fixed size", "Diameter in screen pixels", fixedSizeHost),
@@ -647,25 +693,24 @@ public sealed partial class MainWindow
             SettingRow("Stroke thickness", "Outline line width", lineWidthHost),
             SettingRow("Center contact dot", "Exact point indicator", centerDot));
 
-        // ===== 3. Touch =====
-        var touchTab = Tab();
+        // ----- Touch, after the pen -----
         var touchDraws = CompactToggle(s.TouchDraws);
         var (palmMsHost, palmMs) = CompactSlider(0, 1500, 50, s.PalmRejectionMs, " ms");
         var (palmSizeHost, palmSize) = CompactSlider(20, 80, 1, s.PalmSizeDips, " px");
         var twoTap = CompactToggle(s.TwoFingerTapUndo);
         var threeTap = CompactToggle(s.ThreeFingerTapRedo);
 
-        Card(touchTab, 3, "Finger input", "touch finger draw scroll pan",
+        Card(penTab, 2, "Finger input", "touch finger draw scroll pan",
             SettingRow("Draw with finger", "When on, two fingers scroll the canvas", touchDraws));
-        Card(touchTab, 3, "Palm rejection", "palm rejection touch grace delay size hand",
+        Card(penTab, 2, "Palm rejection", "palm rejection touch grace delay size hand",
             SettingRow("Palm rejection delay", "Grace period after pen leaves range", palmMsHost),
             SettingRow("Palm width threshold", "Ignore contacts larger than this", palmSizeHost));
-        Card(touchTab, 3, "Touch gestures", "gestures two finger undo three finger redo tap",
+        Card(penTab, 2, "Touch gestures", "gestures two finger undo three finger redo tap",
             SettingRow("Two-finger tap", "Undo last action", twoTap),
             SettingRow("Three-finger tap", "Redo last undone action. Needs \"Three- and four-finger touch gestures\" turned off in Windows Settings, under Touch", threeTap));
 
-        // ===== 4. Workspace =====
-        var workspaceTab = Tab();
+        // ===== 1. Look & layout =====
+        var lookTab = Tab();
         var dock = CompactCombo(new[] { "Top", "Bottom", "Left", "Right" }, (int)s.ToolbarDock);
         int[] sizes = { 0, 32, 40, 48, 56 };
         var btnSize = CompactCombo(new[] { "Auto (larger in tablet mode)", "Small (32 px)", "Medium (40 px)", "Large (48 px)", "Extra large (56 px)" },
@@ -675,8 +720,8 @@ public sealed partial class MainWindow
         var showTabs = CompactToggle(s.ShowSectionTabs);
         var showMinimap = CompactToggle(s.ShowMinimap);
 
-        Card(workspaceTab, 4, "Layout & navigator",
-            "toolbar dock position button size left handed sidebar navigator pin overlay tabs minimap",
+        Card(lookTab, 1, "Layout & navigator",
+            "workspace toolbar dock position button size left handed sidebar navigator pin overlay tabs minimap",
             SettingRow("Toolbar position", "Dock edge (Left/Right avoids your writing hand)", dock),
             SettingRow("Toolbar button size", "Touch/pen hit target sizing", btnSize),
             SettingRow("Left-handed layout", "Open navigator drawer on the right side", sidebarRight),
@@ -769,16 +814,13 @@ public sealed partial class MainWindow
         rowButtons.Children.Add(addDivider);
         rowButtons.Children.Add(resetToolbar);
 
-        Card(workspaceTab, 4, "Toolbar buttons",
+        Card(lookTab, 1, "Toolbar buttons",
             "customize toolbar buttons reorder divider pen highlighter eraser lasso text shapes undo redo zoom focus",
             Hint("Tick what you want, then move it up or down. Navigator, Search, Zoom, View and Settings stay in the top bar."),
             rowHost, rowButtons);
 
-        // ===== 5. Appearance & Animations =====
-        var appearanceTab = Tab();
+        // ----- Theme, above the layout -----
         var theme = CompactCombo(new[] { "Use system setting", "Light", "Dark" }, (int)s.Theme);
-        var visualStyle = CompactCombo(new[] { "Automatic (follows the performance profile)", "Fluent (Windows 11)", "Aurora (floating glass)" }, (int)s.Style);
-        var styleNote = Hint("");
         // Accent color for every style: Windows accent (default) or a custom color picked with the same picker the pens use.
         uint auroraCustom = s.AccentColor ?? DesignTokens.AccentArgb(false);
         var auroraMode = CompactCombo(new[] { "Windows accent color", "Wallpaper colors", "Custom color" }, (int)s.AccentSource);
@@ -817,32 +859,45 @@ public sealed partial class MainWindow
         invert.Toggled += (_, _) => SyncPageToggles();
         SyncPageToggles();
 
-        Card(appearanceTab, 5, "Theme & style",
-            "theme light dark accent aurora fluent style oled pure black invert paper",
+        Card(lookTab, 1, "Theme",
+            "appearance theme light dark accent color oled pure black invert paper",
             SettingRow("App theme", "Follow Windows or lock Light / Dark", theme),
             auroraRow,
-            SettingRow("Visual style", "Fluent chrome, or Aurora's floating glass in your accent color", visualStyle),
-            styleNote,
             SettingRow("Dark pages in dark theme", "Invert paper & ink colors on screen (exports keep real colors)", invert),
             SettingRow("Pure black dark pages", "Switch off black pixels on OLED panels", oled));
+        lookTab.Children.Move((uint)(lookTab.Children.Count - 1), 0); // the theme comes first
 
         // Every performance option goes through here: the mode shows what the options amount to, and options that can't have an
         // effect are greyed out with the reason instead of silently doing nothing.
-        PerformanceOptions ReadPerformance() => new((PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex), SelectedPacing(), perfMode.IsOn, autoPrediction.IsOn, animEnabled.IsOn);
-        bool settingMode = false;
+        PerformanceOptions ReadPerformance() => new((PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex), SelectedPacing(), perfMode.IsOn, autoPrediction.SelectedIndex == 0, animEnabled.IsOn, verticalSync.IsOn, AntiAliasingRules.All[antiAliasing.SelectedIndex]);
+        bool settingMode = false, customOpen = false; // customOpen: Custom was clicked, though nothing differs from a preset yet
+        var customOptions = s.CustomPerformance;
         void SyncPerformance()
         {
             if (settingMode) return;
             var options = ReadPerformance();
-            var mode = PerformancePresets.Of(options);
-            settingMode = true;
-            perfPreset.SelectedIndex = Array.IndexOf(PerformancePresets.All, mode); // -1 for Custom
-            settingMode = false;
+            var matching = PerformancePresets.Of(options);
+            if (matching == PerformancePreset.Custom) customOptions = options;
+            var mode = customOpen ? PerformancePreset.Custom : matching;
+            foreach (var (preset, tile) in presetTiles)
+            {
+                tile.BorderBrush = preset == mode ? DesignTokens.AccentBrush(dark) : DesignTokens.CardBorder(dark);
+                tile.Background = preset == mode ? DesignTokens.AccentSubtleFill(dark) : DesignTokens.InputWell(dark);
+                AutomationProperties_SetName(tile, PerformancePresets.Name(preset) + " preset" + (preset == mode ? ", selected" : ""));
+            }
             perfSummary.Text = PerformancePresets.Describe(mode);
+            var (smooth, visuals, power) = options.Estimate();
+            smoothMeter(smooth);
+            visualMeter(visuals);
+            powerMeter(power);
 
             var preview = new AppSettings { PerformanceProfile = options.Profile, LowLatencyMode = options.FrameRate, AutoPrediction = options.AutoPrediction, PredictionMs = (float)prediction.Value };
             deviceInfoText.Text = string.Join("\n", DeviceTuner.Describe(_device, preview));
 
+            verticalSync.IsEnabled = options.VerticalSyncApplies;
+            syncNote.Text = !options.VerticalSyncApplies ? "Only for frame rates above the display's. At this one, pictures are always whole."
+                : $"With V-Sync on, Nib mostly stays at the display's {_device.RefreshHz:0} FPS.";
+            syncNote.Visibility = options.VerticalSyncApplies && !options.VerticalSync ? Visibility.Collapsed : Visibility.Visible;
             perfMode.IsEnabled = options.BoostApplies;
             boostNote.Visibility = options.BoostApplies ? Visibility.Collapsed : Visibility.Visible;
             prediction.IsEnabled = !options.AutoPrediction;
@@ -861,31 +916,37 @@ public sealed partial class MainWindow
             styleNote.Text = picked == VisualStyle.Glass && !aurora
                 ? "The Ultra Fast profile always shows Fluent: Aurora needs translucency and blur."
                 : aurora
-                    ? (picked == VisualStyle.Auto ? "Showing Aurora because the performance profile is Immersive. " : "")
-                      + "Aurora uses your accent color; pages and ink keep their own colors. Pointer light and hover lift follow Performance > Animations and Windows' animation setting."
+                    ? (picked == VisualStyle.Auto ? "Showing Aurora because the quality profile is Immersive. " : "")
+                      + "Aurora uses your accent color; pages and ink keep their own colors. Pointer light and hover lift follow the animations below and Windows' animation setting."
                     : picked == VisualStyle.Auto
-                        ? "Showing Fluent. Automatic shows Aurora only with the Immersive profile (Performance > Profile); pick Aurora here to use it with any other profile but Ultra Fast."
+                        ? "Showing Fluent. Auto shows Aurora only with the Immersive quality profile; pick Aurora here to use it with any other profile but Ultra Fast."
                         : "Showing Fluent.";
         }
-        perfPreset.SelectionChanged += (_, _) =>
+        void SetPerformance(PerformanceOptions o)
         {
-            if (settingMode || perfPreset.SelectedIndex < 0) return;
-            var o = PerformancePresets.Options(PerformancePresets.All[perfPreset.SelectedIndex]);
             settingMode = true;
             perfProfile.SelectedIndex = (int)o.Profile;
             lowLatency.SelectedIndex = Array.IndexOf(pacingModes, o.FrameRate);
+            verticalSync.IsOn = o.VerticalSync;
+            antiAliasing.SelectedIndex = Array.IndexOf(AntiAliasingRules.All, o.AntiAliasing);
             perfMode.IsOn = o.BoostWhileWriting;
-            autoPrediction.IsOn = o.AutoPrediction;
+            autoPrediction.SelectedIndex = o.AutoPrediction ? 0 : 1;
             animEnabled.IsOn = o.Animations;
             settingMode = false;
-            SyncPerformance();
-        };
-        foreach (var combo in new[] { perfProfile, lowLatency, visualStyle }) combo.SelectionChanged += (_, _) => SyncPerformance();
-        foreach (var toggle in new[] { perfMode, autoPrediction, animEnabled }) toggle.Toggled += (_, _) => SyncPerformance();
+        }
+        foreach (var (preset, tile) in presetTiles)
+            tile.Click += (_, _) =>
+            {
+                customOpen = preset == PerformancePreset.Custom;
+                if (!customOpen) SetPerformance(PerformancePresets.Options(preset));
+                else if (customOptions is { } mine) SetPerformance(mine);
+                SyncPerformance();
+            };
+        foreach (var option in new[] { perfProfile, lowLatency, verticalSync, antiAliasing, perfMode, autoPrediction, animEnabled, visualStyle }) option.Changed += SyncPerformance;
         prediction.ValueChanged += (_, _) => SyncPerformance();
         SyncPerformance();
 
-        // ===== 6. Saving & Export =====
+        // ===== 4. Saving & Export =====
         var savingTab = Tab();
         ContentDialog? settingsDialog = null;
         bool restartRequested = false;
@@ -954,7 +1015,7 @@ public sealed partial class MainWindow
                 () => DataLocation.ScheduleMove(from, to, copyData: !DataLocation.HasNotebooks(to)));
         };
 
-        Card(savingTab, 6, "Notebook storage folder",
+        Card(savingTab, 4, "Notebook storage folder",
             "storage folder location data path onedrive dropbox sync database",
             folderText,
             Hint("Notebooks and settings live together in this folder. Point it at OneDrive or Dropbox to sync between PCs (open Nib on one PC at a time)."),
@@ -987,7 +1048,7 @@ public sealed partial class MainWindow
                 () => DataLocation.ScheduleRestore(package, data));
         });
 
-        Card(savingTab, 6, "Backup & restore",
+        Card(savingTab, 4, "Backup & restore",
             "backup restore nibpkg archive copy",
             Hint("A backup is a single .nibpkg file holding every notebook. Restoring keeps a copy of your current notebooks."),
             backupButtons);
@@ -1036,7 +1097,7 @@ public sealed partial class MainWindow
         chooseAuto.Click += (_, _) => Run(async () => { var f = await ExportService.PickFolder(_windows.Hwnd); if (f is not null) { autoFolder = f; ShowAutoBackups(); } });
         clearAuto.Click += (_, _) => { autoFolder = null; ShowAutoBackups(); };
 
-        Card(savingTab, 6, "Automatic backups",
+        Card(savingTab, 4, "Automatic backups",
             "automatic backup daily every day schedule keep history restore folder",
             SettingRow("Back up every day", "Once a day while you use Nib. Only pages that changed take up more space", autoBackup),
             SettingRow("Keep", "Older automatic backups are deleted", autoKeep),
@@ -1045,7 +1106,7 @@ public sealed partial class MainWindow
 
         int[] binDays = { 0, 30, 60, 180 };
         var binKeep = CompactCombo(new[] { "Never", "After 30 days", "After 60 days", "After 180 days" }, Math.Max(0, Array.IndexOf(binDays, s.RecycleBinDays)));
-        Card(savingTab, 6, "Recycle bin",
+        Card(savingTab, 4, "Recycle bin",
             "recycle bin trash deleted restore purge empty",
             SettingRow("Delete for good", "How long deleted pages, sections and notebooks can be restored", binKeep));
 
@@ -1065,7 +1126,7 @@ public sealed partial class MainWindow
         chooseExport.Click += (_, _) => Run(async () => { var f = await ExportService.PickFolder(_windows.Hwnd); if (f is not null) { exportFolder = f; ShowExportFolder(); } });
         clearExport.Click += (_, _) => { exportFolder = null; ShowExportFolder(); };
 
-        Card(savingTab, 6, "Exporting pages",
+        Card(savingTab, 4, "Exporting pages",
             "export pdf png svg dpi resolution background paper documents folder",
             SettingRow("Default export format", "Format used by Export page / section / notebook", exportFormat),
             SettingRow("PNG resolution", "Pixel density for raster exports", pngDpi),
@@ -1073,7 +1134,7 @@ public sealed partial class MainWindow
             SettingRow("Ask where to save", "Choose folder and filename on each export", askWhere),
             exportFolderText, exportFolderButtons);
 
-        // ===== 7. Shortcuts =====
+        // ===== 5. Shortcuts =====
         var shortcutTab = Tab();
         shortcutTab.Children.Add(Hint("Click a box and press the new shortcut. Use Reset to restore the default. The number keys 1 to 9 also pick tools, Backspace deletes what is selected, the arrow keys move it (with Shift in bigger steps), and Enter opens a selected note."));
         var gestureBoxes = new List<(string Action, string Default, TextBox Box)>();
@@ -1112,7 +1173,7 @@ public sealed partial class MainWindow
             searchIndex.Add(new SearchableCard
             {
                 TabIndex = 7,
-                Section = SettingsTabs[7],
+                Section = SettingsTabs[5],
                 Title = labelText,
                 SearchText = $"shortcuts keyboard hotkey keymap {labelText} {current} {def} {action}".ToLowerInvariant(),
                 HomePanel = shortcutTab,
@@ -1121,9 +1182,9 @@ public sealed partial class MainWindow
         }
         var shortcutError = new TextBlock { Foreground = Brush(0xFFD13438), TextWrapping = TextWrapping.Wrap, Visibility = Visibility.Collapsed };
 
-        // ===== 8. About =====
+        // ===== 6. About =====
         var aboutTab = Tab();
-        Card(aboutTab, 8, "About Nib",
+        Card(aboutTab, 6, "About Nib",
             "about version data folder",
             new TextBlock
             {
@@ -1132,7 +1193,7 @@ public sealed partial class MainWindow
             });
 
         // ===== Assemble navigation + live cross-section search =====
-        var panels = new[] { perfTab, penTab, pointerTab, touchTab, workspaceTab, appearanceTab, savingTab, shortcutTab, aboutTab };
+        var panels = new[] { perfTab, lookTab, penTab, pointerTab, savingTab, shortcutTab, aboutTab };
         // Capture exact original order in each tab so search can lift matching cards and cleanly restore them.
         var homeOrders = panels.ToDictionary(panel => panel, panel => panel.Children.ToList());
 
@@ -1298,7 +1359,7 @@ public sealed partial class MainWindow
         };
         ShowTab(ResolveSettingsTab(openTab));
 
-        // Fixed width: the dialog used to size to each section's text, so switching Performance → Appearance shrank it by
+        // Fixed width: the dialog used to size to each section's text, so switching Performance → another one shrank it by
         // ~130 px and the whole dialog jumped sideways. One width for every section (clamped for narrow windows).
         double settingsWidth = Math.Clamp((Root.ActualWidth > 0 ? Root.ActualWidth : 1200) - 120, 560, 860);
         var split = new Grid { ColumnSpacing = 18, Width = settingsWidth };
@@ -1361,10 +1422,8 @@ public sealed partial class MainWindow
         }
 
         // ===== Apply =====
-        s.PerformanceProfile = (PerformanceProfile)Math.Max(0, perfProfile.SelectedIndex);
-        s.PerformanceModeWhileWriting = perfMode.IsOn;
-        s.LowLatencyMode = SelectedPacing();
-        s.AutoPrediction = autoPrediction.IsOn;
+        ReadPerformance().ApplyTo(s);
+        s.CustomPerformance = customOptions;
         s.PredictionMs = (float)prediction.Value;
         s.DebugOverlay = debugToggle.IsOn;
         _debug.Toggle(s.DebugOverlay);

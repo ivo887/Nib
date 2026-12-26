@@ -41,6 +41,8 @@ for (int i = 0; i < args.Length; i++)
                 _ => Nib.Core.Model.LowLatencyMode.Off,
             };
             break;
+        case "--hz": Environment.SetEnvironmentVariable("NIB_TEST_HZ", args[++i]); break; // frame rates as on such a display
+        case "--vsync": FrameChecks.VerticalSync = true; break;
         case "--only": only = args[++i]; break;
         case "--startup": startup = int.Parse(args[++i]); break;
     }
