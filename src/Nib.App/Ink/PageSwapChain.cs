@@ -53,13 +53,35 @@ internal sealed unsafe class PageSwapChain : IDisposable
         try
         {
             native = CreateTearing(device, Pixels(w, dpi), Pixels(h, dpi));
-            if (native != IntPtr.Zero) return new PageSwapChain(Wrap(device, native, dpi), native);
+            if (native != IntPtr.Zero)
+            {
+                UndoDisplayScale(native, dpi);
+                return new PageSwapChain(Wrap(device, native, dpi), native);
+            }
         }
         catch (Exception e) when (e is COMException or DllNotFoundException or EntryPointNotFoundException or InvalidCastException or ArgumentException)
         {
             if (native != IntPtr.Zero) Marshal.Release(native);
         }
         return new PageSwapChain(new CanvasSwapChain(device, w, h, dpi, Windows.Graphics.DirectX.DirectXPixelFormat.B8G8R8A8UIntNormalized, (int)Buffers, CanvasAlphaMode.Ignore), IntPtr.Zero);
+    }
+
+    /// <summary>
+    /// The panel enlarges its swap chain by the display's scale, and this one already has a pixel for every pixel of the display.
+    /// Win2D undoes that for the swap chains it makes itself, not for one it is handed: without this, the page is drawn 1.25 times
+    /// too large at 125 %, and ink appears away from the pen, further the further it is from the top left corner.
+    /// </summary>
+    private static void UndoDisplayScale(IntPtr swap, float dpi)
+    {
+        Guid swapChain2 = new("a8be2ac4-199f-4946-b331-79599fb98de7");
+        Marshal.ThrowExceptionForHR(Marshal.QueryInterface(swap, in swapChain2, out IntPtr two));
+        try
+        {
+            float s = 96f / dpi;
+            float* matrix = stackalloc float[6] { s, 0, 0, s, 0, 0 };
+            Marshal.ThrowExceptionForHR(((delegate* unmanaged[Stdcall]<IntPtr, float*, int>)Slot(two, 34))(two, matrix)); // SetMatrixTransform
+        }
+        finally { Release(two); }
     }
 
     private static uint Pixels(float dips, float dpi) => (uint)Math.Max(1, (int)MathF.Round(dips * dpi / 96f));

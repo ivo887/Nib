@@ -415,6 +415,7 @@ $runner = "tests\Nib.PerfRunner\bin\Release\net10.0-windows\Nib.PerfRunner.exe"
 & $runner --app <Nib.exe> --frames --notes <notes-copy> --low-latency 75|off|150|200 --out <out>
 & $runner --app <Nib.exe> --startup 6 --notes <notes-copy> --low-latency off --out <out>
 & $runner --app <Nib.exe> --drawing --theme dark --low-latency 200 --out <out>
+& $runner --app <Nib.exe> --pen --settings <settings.json> --out <out>   # is the ink under the pen? run it with display scaling on
 & $runner --app <Nib.exe> --tools --low-latency 200 --out <out>
 & $runner --app <Nib.exe> --closing 30 --low-latency 200 --out <out>
 

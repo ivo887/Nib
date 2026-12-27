@@ -182,6 +182,17 @@ internal static unsafe class Injection
     }
 
     /// <summary>The pen along given screen points at ~240 Hz, with even pressure, after hovering in for <paramref name="hoverMs"/> like a hand does.</summary>
+    /// <summary>The pen moves in range without touching, from one place to another.</summary>
+    public static void PenHover(int x0, int y0, int x1, int y1, int steps)
+    {
+        CheckTarget();
+        for (int i = 0; i <= steps; i++)
+        {
+            PenEvent(x0 + (x1 - x0) * i / steps, y0 + (y1 - y0) * i / steps, POINTER_FLAG_INRANGE | POINTER_FLAG_UPDATE, 0, 0, 0);
+            Thread.Sleep(4);
+        }
+    }
+
     public static void PenPath((int X, int Y)[] pts, float pressure = 0.5f, int hoverMs = 120, bool tail = false, bool barrel = false)
     {
         uint hover = tail ? PEN_FLAG_INVERTED : barrel ? PEN_FLAG_BARREL : 0, contact = tail ? PEN_FLAG_ERASER : hover;

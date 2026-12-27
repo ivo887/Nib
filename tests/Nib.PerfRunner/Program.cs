@@ -15,7 +15,7 @@ using Nib.PerfRunner;
 // target. Exit code 0 = all targets met, 1 = a target was missed, 2 = the run could not complete.
 
 string? app = null, targets = null, outDir = "perf-results", label = Environment.MachineName;
-bool tools = false, drawing = false; int closing = 0; string? notes = null; bool frames = false; int rounds = 1; bool maximize = false; string? only = null; int startup = 0; var theme = Nib.Core.Model.ThemeMode.System; var lowLatency = Nib.Core.Model.LowLatencyMode.Off;
+bool tools = false, drawing = false, pen = false; string? penSettings = null; int closing = 0; string? notes = null; bool frames = false; int rounds = 1; bool maximize = false; string? only = null; int startup = 0; var theme = Nib.Core.Model.ThemeMode.System; var lowLatency = Nib.Core.Model.LowLatencyMode.Off;
 for (int i = 0; i < args.Length; i++)
 {
     switch (args[i])
@@ -26,6 +26,8 @@ for (int i = 0; i < args.Length; i++)
         case "--label": label = args[++i]; break;
         case "--tools": tools = true; break;
         case "--drawing": drawing = true; break;
+        case "--pen": pen = true; break;
+        case "--settings": penSettings = args[++i]; break;
         case "--frames": frames = true; break;
         case "--maximize": maximize = true; break;
         case "--rounds": rounds = int.Parse(args[++i]); break;
@@ -68,6 +70,12 @@ if (startup > 0) return StartupChecks.Run(app, outDir, notes, startup, lowLatenc
 if (frames && notes is not null) return FrameChecks.Run(app, outDir, notes, only, rounds, maximize, lowLatency, RunApp);
 if (notes is not null) return OwnNotes(app, outDir, notes);
 if (closing > 0) return CloseRepeatedly(app, outDir, closing, theme, lowLatency);
+if (pen)
+{
+    try { return PenChecks.Run(app, outDir, penSettings, only, RunApp); }
+    catch (Exception e) { Console.Error.WriteLine(e.Message); return 2; }
+    finally { Injection.Dispose(); }
+}
 if (tools || drawing)
 {
     try { return drawing ? DrawingChecks.Run(app, outDir, theme, only, lowLatency, RunApp) : ProfileTools(app, outDir, only, theme, lowLatency); }
